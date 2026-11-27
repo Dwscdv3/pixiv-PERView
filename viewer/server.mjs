@@ -873,6 +873,8 @@ const syncJob = {
   removed: 0,
   changed: 0,
   results: [],
+  // 总账核对不上时的提示（本地记录数 vs 服务端 total）。前端在结束时显示一条
+  warnings: [],
   log: [],
   error: '',
 };
@@ -889,6 +891,7 @@ function syncSnapshot() {
     ...syncJob,
     channels: [...syncJob.channels],
     results: [...syncJob.results],
+    warnings: [...syncJob.warnings],
     log: syncJob.log.slice(-10),
   };
 }
@@ -940,6 +943,10 @@ async function runSyncJob(channels, { full, dryRun }) {
       syncJob.changed += changed;
       syncJob.results.push({ label: entry.label, added, removed, changed, total: result.total });
       syncLog(`${entry.label}：新增 ${added}、移除 ${removed}、变更 ${changed}`);
+      if (result.warning) {
+        syncJob.warnings.push(`${entry.label}：${result.warning}`);
+        syncLog(`⚠ ${entry.label}：${result.warning}`);
+      }
 
       // 标签补抓：dry-run 不写文件，跳过；关掉的话照命令行的开关走
       if (state.config.bookmarkTags?.enabled && !dryRun && !syncJob.stopRequested) {
@@ -2428,6 +2435,7 @@ async function handleApi(req, res, url) {
       removed: 0,
       changed: 0,
       results: [],
+      warnings: [],
       log: [],
       error: '',
     });

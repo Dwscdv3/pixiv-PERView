@@ -279,6 +279,22 @@ export async function syncKind(client, options) {
 
   const diff = diffRecords(existing, merged);
 
+  // ---- 总账核对 ----
+  //
+  // 增量判「追平」靠的是「连续两页已知 + 本地数 ≥ 服务端 90%」，这有个盲区：
+  // 收藏可见性从私密改成公开时，**收藏时间不变**，作品还待在列表中间，
+  // 增量只翻头部永远够不到它 —— 而覆盖率又够高，于是每次都判追平，这条就再也补不上。
+  // 所以追平之后核一次账：差得太多就提示跑全量。抓不到零星几条，但能抓住大洞。
+  const caughtUp =
+    stoppedReason === '已翻到列表末尾' || stoppedReason === '连续两页均为已知收藏，判定已追平';
+  const activeAfter = merged.filter((record) => !record.removed).length;
+  const gap = total > 0 ? total - activeAfter : 0;
+  const warning =
+    !full && caughtUp && gap > Math.max(30, total * 0.01)
+      ? `本地 ${activeAfter} 条、服务端 ${total} 条，差 ${gap} 条。` +
+        `可能有收藏改了可见性（私密↔公开）—— 增量翻不到它们。建议跑一次全量。`
+      : '';
+
   // 「已移除」单独统计；把只含 removed 变化的条目从 changed 里剔除，避免数字虚高。
   const newlyRemoved = kept.filter((r) => !existingById.get(String(r.id))?.removed);
   const changed = diff.changed.filter((item) => item.fields.some((f) => f.key !== 'removed'));
@@ -308,6 +324,8 @@ export async function syncKind(client, options) {
     removed: newlyRemoved,
     changed,
     stoppedReason,
+    // 本地和服务端对不上账时的提示（只在增量追平后算），调用方负责显示
+    warning,
     elapsedMs: Date.now() - startedAt,
   };
 }

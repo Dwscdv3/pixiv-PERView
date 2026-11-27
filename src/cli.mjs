@@ -244,6 +244,9 @@ function printSummary(result) {
   out.push(`  服务端收藏总数 : ${result.total || '未知'}`);
   out.push(`  本次请求页数   : ${result.pages}（间隔限速下共 ${formatDurationMs(result.elapsedMs)}）`);
   out.push(`  停止原因       : ${result.stoppedReason}`);
+  if (result.warning) {
+    out.push(`  ⚠ ${result.warning}`);
+  }
   out.push(`  本地记录       : ${result.localBefore} → ${result.localAfter}`);
   if (result.unavailableCount > 0) {
     out.push(`  其中已失效     : ${result.unavailableCount} 条（作品被删除或转为不可见，已标记 status: unavailable）`);

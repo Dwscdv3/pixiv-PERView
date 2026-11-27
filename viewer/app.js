@@ -4343,12 +4343,17 @@ function renderSync(sync) {
     return;
   }
 
+  // 总账对不上时的提示：一行放不下完整原因，正文只给「建议全量」，全文挂在 title 上
+  const warnings = sync.warnings ?? [];
+  const warnTail = warnings.length > 0 ? ' · ⚠ 数据可能不完整，建议全量' : '';
+  els.syncMeta.title = warnings.join('\n');
+
   if (sync.error) {
     els.syncMeta.textContent = `同步失败：${sync.error}`;
   } else if (sync.dryRun) {
-    els.syncMeta.textContent = `演练结束：将新增 ${sync.added}、移除 ${sync.removed}、变更 ${sync.changed}`;
+    els.syncMeta.textContent = `演练结束：将新增 ${sync.added}、移除 ${sync.removed}、变更 ${sync.changed}${warnTail}`;
   } else {
-    els.syncMeta.textContent = `同步完成：新增 ${sync.added}、移除 ${sync.removed}、变更 ${sync.changed}`;
+    els.syncMeta.textContent = `同步完成：新增 ${sync.added}、移除 ${sync.removed}、变更 ${sync.changed}${warnTail}`;
   }
 }
 

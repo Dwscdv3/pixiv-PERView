@@ -390,6 +390,22 @@ await test('配置缺段时用默认值补齐（bookmarkTags 曾因此静默失�
   assert.equal('_说明' in merged, false, '下划线说明字段不进配置');
 });
 
+await test('增量误判追平（本地缺尾部）时提示总账对不上', async () => {
+  // 1000 条，先被页数上限截断、只落了头部 960 条。覆盖率 96% 刚好过「追平」的阈值，
+  // 于是下次增量在第二页就停了，尾部 40 条再也补不上 ——
+  // 这正是「收藏改了可见性、位置留在列表中间」那类洞的形状。
+  const bigIds = Array.from({ length: 1000 }, (_, i) => 5000 - i);
+  const gapFile = path.join(tempRoot, 'gap.json');
+
+  const first = await syncKind(makeFakeServer(bigIds), { ...baseOptions, filePath: gapFile, maxPages: 48 });
+  assert.equal(first.localAfter, 960, '截断后应只落 960 条');
+
+  const result = await syncKind(makeFakeServer(bigIds), { ...baseOptions, filePath: gapFile });
+  assert.equal(result.localAfter, 960, '这次确实没补上');
+  assert.ok(result.warning, '应该提示总账对不上');
+  assert.match(result.warning, /差 40 条/);
+});
+
 await test('旧数据缺 id 时拒绝增量同步，全量可完成迁移', async () => {
   const legacyFile = path.join(tempRoot, 'legacy.json');
   await fs.writeFile(
