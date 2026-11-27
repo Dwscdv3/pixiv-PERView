@@ -535,6 +535,20 @@ message 为空正是 `parseAjax` 报「未知错误」的来源 —— 光看错
   不写进 failed 列表；单页取图失败同样走一次探测。
 - 已知边界：探测会把一次失败的请求数放大一倍（失败才发生，可以接受）。
 
+**D1 回归修复**（2026-11-27 现场测试发现：失效作品仍进失败列表、且没被标记）
+- 根因在错误传播链上，不在探测逻辑：`downloadRecords` 的 catch 把 `WorkUnavailableError`
+  当普通失败吞进 `summary.errors`，`downloadByPid` 又把它包成普通 `Error` 抛出，
+  于是 `queueWorker` 的 `err?.unavailable` 永远拿不到。
+- 改法三处：
+  - `downloadRecords`：`summary` 增加 `unavailable[]` 单独收集，**不 throw** ——
+    批量下载里一条失效不该中断剩下几十条（`GuardTripped` 那种才必须中断）。
+  - `downloadByPid`：检测到 `summary.unavailable` 就抛 `WorkUnavailableError`，
+    让 `queueWorker` 走已有的标记分支。
+  - `downloadSinglePage`：包一层探测，点开大图扑空时同样标失效。
+  - 命令行：单独列「已失效 N 条」和明细，不计入失败（退出码也不因此为 1）。
+- 验证：pid `133555039` → 服务日志 `[失效] … 已标为 unavailable（illustPrivate）`，
+  数据文件 `status: unavailable`，标题「报复」与 `pages: 20` 均保留。
+
 **保留元数据与详情页**（2026-11-27 追加要求）
 - 标记失效只改 `status` 一个字段。核对过：`store.serialize()` 按 `FIELD_ORDER` 写文件，
   现有数据里没有白名单外的字段（两个文件都验过），所以重写不会丢任何元数据；已下载的图片也不会删。

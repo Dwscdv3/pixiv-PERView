@@ -35,7 +35,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 import { readDocument, writeRecords } from '../src/store.mjs';
-import { downloadRecords, downloadSinglePage, detectGone } from '../src/download.mjs';
+import { downloadRecords, downloadSinglePage, detectGone, WorkUnavailableError } from '../src/download.mjs';
 import { PixivClient } from '../src/pixiv.mjs';
 import {
   BOOKMARK_TAG_LIMIT,
@@ -684,6 +684,11 @@ async function downloadByPid(pid, mode = 'full') {
     firstPageOnly: mode !== 'full',
   });
 
+  // 失效抛专用错误：queueWorker 靠 err.unavailable 认它，标进数据文件而不是塞进失败列表。
+  // 顺序在 failed 之前 —— downloadRecords 已经把这两类分开了。
+  if (summary.unavailable?.length > 0) {
+    throw new WorkUnavailableError(summary.unavailable[0].message, { pid: key });
+  }
   if (summary.failed > 0) {
     throw new Error(summary.errors[0]?.message ?? '下载失败');
   }

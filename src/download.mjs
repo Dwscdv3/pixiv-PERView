@@ -328,6 +328,9 @@ export async function downloadRecords(client, options) {
     total: records.length,
     ok: 0,
     failed: 0,
+    // 作品已失效：不是「这次下载失败」，重试也不会变好。
+    // 单独收着交给上层标进数据文件，不混进 failed 让人反复点重试。
+    unavailable: [],
     skipped: 0,
     files: 0,
     filePaths: [],
@@ -370,6 +373,23 @@ export async function downloadRecords(client, options) {
         // 否则每日上限会用「每个作品都失败一次」的方式跑完剩余队列。
         if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') throw err;
 
+        // 作品没了：也不是「整个任务必须停」。批量下载里一条失效不该打断剩下几十条，
+        // 所以不 throw，单独记下来让上层去标；continue 会跳过下面的 failed 统计。
+        if (err?.unavailable) {
+          summary.unavailable.push({ record, message: err.message, pid: String(record.pid) });
+          if (onProgress) {
+            await onProgress({
+              phase: 'unavailable',
+              index: i,
+              total: records.length,
+              record,
+              label,
+              message: err.message,
+            });
+          }
+          continue;
+        }
+
         summary.failed += 1;
         summary.errors.push({ record, message: err.message });
         if (onProgress) {
@@ -393,7 +413,24 @@ export { formatBytes };
  * 配合「默认只下首张」使用：用户在大图里翻到第 N 页时，才去取那一页。
  * 和批量下载共用同一套限速、重试和压缩参数。
  */
+/**
+ * 单页取图。失败时先确认作品是不是没了 —— 点开一张大图扑空，
+ * 多半是作品被删，让人反复刷新同一个错误页没有意义。
+ */
 export async function downloadSinglePage(client, options) {
+  try {
+    return await downloadSinglePageInner(client, options);
+  } catch (err) {
+    if (!err.unavailable) {
+      if (await detectGone(client, { pid: options.pid, type: 'illust' })) {
+        throw new WorkUnavailableError(`${options.pid} 已失效：${err.message}`, { pid: options.pid });
+      }
+    }
+    throw err;
+  }
+}
+
+async function downloadSinglePageInner(client, options) {
   const {
     pid,
     page,

@@ -545,13 +545,21 @@ async function commandDownload(flags) {
       }
       if (event.phase === 'fail') {
         console.log(`失败：${event.message}`);
+        return;
+      }
+      if (event.phase === 'unavailable') {
+        console.log('作品已失效，跳过');
       }
     },
   });
 
   console.log('');
   console.log('── 下载结果 ──');
-  console.log(`  成功 ${summary.ok} 条 · 跳过已有文件 ${summary.skipped} 个 · 失败 ${summary.failed} 条`);
+  const goneCount = summary.unavailable?.length ?? 0;
+  console.log(
+    `  成功 ${summary.ok} 条 · 跳过已有文件 ${summary.skipped} 个 · 失败 ${summary.failed} 条` +
+      (goneCount > 0 ? ` · 已失效 ${goneCount} 条` : ''),
+  );
 
   if (summary.files > 0) {
     console.log(`  产出 ${summary.files} 个文件，耗时 ${formatDurationMs(Date.now() - startedAt)}`);
@@ -572,6 +580,14 @@ async function commandDownload(flags) {
       console.log(`    #${item.record.id} pid=${item.record.pid}：《${item.record.title || '无题'}》 ${item.message}`);
     }
     if (summary.errors.length > 8) console.log(`    … 另有 ${summary.errors.length - 8} 条`);
+  }
+
+  if (goneCount > 0) {
+    console.log('  已失效（作品已从 pixiv 移除，不计入失败）:');
+    for (const item of summary.unavailable.slice(0, 8)) {
+      console.log(`    #${item.record.id} pid=${item.record.pid}：《${item.record.title || '无题'}》`);
+    }
+    if (goneCount > 8) console.log(`    … 另有 ${goneCount - 8} 条`);
   }
 
   return summary.failed > 0 ? 1 : 0;
