@@ -1,7 +1,8 @@
 /* pixiv 收藏查看器 —— 单页应用
  *
  * 布局：顶栏 + 左栏（作者/标签）+ 网格 + 右栏（下载管理）。
- * 所有偏好（排序、封面比例、卡片宽度、标签显示）存 localStorage。
+ * 所有界面偏好（排序、封面比例、卡片宽度、标签显示）存服务端 data/viewer-settings.json，
+ * 换浏览器 / 换端口都跟着走；localStorage 留一份副本，服务没起来时兜底。
  */
 
 // ---------- 设置 ----------
@@ -30,20 +31,32 @@ const DEFAULT_SETTINGS = {
   rightOpen: false,
 };
 
-function loadSettings() {
+/** 老版本把默认过滤器存成 -is:unavailable；现在只藏「失效且没有图」的，跟着升级一次。 */
+function upgradeSettings(merged) {
+  if (merged.defaultFilter === '-is:unavailable') merged.defaultFilter = '-is:lost';
+  return merged;
+}
+
+/** 只认 DEFAULT_SETTINGS 里的键：文件里可能留着旧版本删掉的键，别让它跟着进来。 */
+function pickKnown(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    if (key in raw) out[key] = raw[key];
+  }
+  return out;
+}
+
+function readLocalSettings() {
   try {
     const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
-    const merged = { ...DEFAULT_SETTINGS, ...raw };
-    // 旧版默认过滤器是 -is:unavailable；现在只藏「失效且没有图」的，
-    // 存过旧默认值的人跟着升级一次（自己改过的值不动）。
-    if (merged.defaultFilter === '-is:unavailable') merged.defaultFilter = '-is:lost';
-    return merged;
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   } catch {
-    return { ...DEFAULT_SETTINGS };
+    return {};
   }
 }
 
-function saveSettings() {
+function writeLocalSettings() {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   } catch {
@@ -51,7 +64,108 @@ function saveSettings() {
   }
 }
 
-let settings = loadSettings();
+// 起步先给默认值：万一 loadSettings() 还没跑完就有人读 settings，读到的也是合法值
+let settings = { ...DEFAULT_SETTINGS };
+// 上一次成功同步到服务端的快照：saveSettings 靠它算出「这次到底改了什么」，
+// 只把变化的键发上去 —— 发整份的话，两个标签页同时改就会互相盖掉，浅合并等于白做
+let settingsSaved = { ...DEFAULT_SETTINGS };
+// server：已由服务端托管；local：服务端不可用，退到 localStorage
+let settingsSource = 'default';
+
+function adoptSettings(raw, source) {
+  settings = upgradeSettings({ ...DEFAULT_SETTINGS, ...pickKnown(raw) });
+  settingsSaved = { ...settings };
+  settingsSource = source;
+}
+
+/**
+ * 启动时拉一次设置。服务端是唯一权威，拿不到才退到本机副本兜底。
+ *
+ * 必须在任何渲染之前 await —— 否则会先用默认列数画一遍网格、再跳成用户设置，
+ * 那一下闪动比多等几毫秒难受得多。也因此不和 /api/state 并发：
+ * loadState() 会用 URL 里的 sort 覆盖 settings.sort，顺序反了 URL 参数就失效。
+ *
+ * 没有「把旧 localStorage 搬上来」这回事：项目还没有外部用户，
+ * 迁移路径只会带来一次额外的写盘和一类说不清的错误，直接不要。
+ * 文件不存在时就用默认值，等用户第一次改设置时自然建出来。
+ */
+async function loadSettings() {
+  let remote;
+  try {
+    remote = await api('/api/settings');
+  } catch {
+    // 服务没起来：用本机副本，界面至少能用
+    adoptSettings(readLocalSettings(), 'local');
+    return;
+  }
+
+  adoptSettings(remote.settings, 'server');
+}
+
+let settingsSaveTimer = null;
+let settingsDirty = false;
+let settingsFlushing = false;
+let settingsRetries = 0;
+
+function scheduleFlush(delay) {
+  clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = setTimeout(flushSettings, delay);
+}
+
+/** 这次相对上一次已同步状态，哪些键变了。 */
+function changedPatch() {
+  const patch = {};
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    if (JSON.stringify(settings[key]) !== JSON.stringify(settingsSaved[key])) {
+      patch[key] = settings[key];
+    }
+  }
+  return patch;
+}
+
+/** 改任何设置后调用。本地先写一份留底，再 debounce 200ms 推到服务端。 */
+function saveSettings() {
+  writeLocalSettings();
+  settingsDirty = true;
+  scheduleFlush(200);
+}
+
+async function flushSettings() {
+  if (settingsFlushing || !settingsDirty) return;
+
+  const patch = changedPatch();
+  if (Object.keys(patch).length === 0) {
+    settingsDirty = false;
+    return;
+  }
+
+  settingsFlushing = true;
+  settingsDirty = false;
+  try {
+    await api('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ patch }),
+    });
+    settingsSaved = { ...settings };
+    settingsSource = 'server';
+    settingsRetries = 0;
+  } catch {
+    // 服务不可用：localStorage 那份已经写了，界面照常；退避重试两次再放弃
+    settingsDirty = true;
+    if (settingsRetries === 0) {
+      console.warn('[settings] 保存失败，先用本机副本，稍后重试');
+    }
+    if (settingsRetries < 2) {
+      settingsRetries += 1;
+      scheduleFlush(1500 * settingsRetries);
+    }
+  } finally {
+    settingsFlushing = false;
+    // 发送期间用户又改了：补一次
+    if (settingsDirty && settingsRetries === 0) scheduleFlush(200);
+  }
+}
 
 // ---------- 状态 ----------
 
@@ -4649,6 +4763,18 @@ document.addEventListener('keydown', (event) => {
 });
 
 (async function init() {
+  // 设置先到手再渲染。本地请求通常几毫秒，超过 120ms 才显示加载态，免得闪一下
+  const bootTimer = setTimeout(() => document.body.classList.add('booting'), 120);
+  try {
+    await loadSettings();
+  } finally {
+    clearTimeout(bootTimer);
+    document.body.classList.remove('booting');
+  }
+  if (settingsSource === 'local') {
+    console.warn('[settings] 服务端不可用，正在用本机 localStorage 副本');
+  }
+
   applySettings();
   try {
     await loadState();

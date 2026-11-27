@@ -2679,3 +2679,18 @@ textarea.cfg-input {
   letter-spacing: .02em;
   pointer-events: none;
 }
+
+/* 启动时先等设置回来（GET /api/settings）。
+   延迟 120ms 才加这个类：本地请求通常几毫秒，抢在它前面闪现一屏字更烦人。 */
+body.booting::after {
+  content: '正在载入设置…';
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 13px;
+  letter-spacing: .02em;
+  z-index: 60;
+}

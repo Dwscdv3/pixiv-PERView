@@ -296,6 +296,77 @@ async function writeConfigFile(config) {
   await fsp.rename(tmp, CONFIG_PATH);
 }
 
+/* ── 界面设置：跨浏览器 ────────────────────────────────────
+ * 和 config.json 分开放，两者的分界不能混：
+ *   config.json        后端行为（代理、cookie、节奏、守卫）—— 敏感、跟机器走
+ *   viewer-settings.json 纯界面偏好（排序、列数、折叠状态）—— 换浏览器该跟着走
+ *
+ * 后端不解释键名。设置项随前端演进，在后端维护一份白名单只会两边打架，
+ * 所以这里只保证三件事：是个普通对象、挡住原型污染、别写太大。
+ */
+const SETTINGS_PATH = path.join(ROOT, 'data', 'viewer-settings.json');
+const SETTINGS_MAX_BYTES = 64 * 1024;
+const SETTINGS_BANNED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+let settingsCache = { mtimeMs: -1, size: -1, data: {} };
+
+/** 读设置文件。文件不存在时 exists: false —— 前端据此决定要不要把 localStorage 里的旧值推上来。 */
+async function readViewerSettings() {
+  let text;
+  try {
+    const stat = await fsp.stat(SETTINGS_PATH);
+    if (stat.mtimeMs === settingsCache.mtimeMs && stat.size === settingsCache.size) {
+      return { exists: true, data: settingsCache.data };
+    }
+    text = await fsp.readFile(SETTINGS_PATH, 'utf8');
+    const parsed = JSON.parse(text);
+    // 显式逐键复制：直接 { ...parsed } 遇到 __proto__ 会走 setter，等于给自己开个口子
+    const data = {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [key, value] of Object.entries(parsed)) {
+        if (SETTINGS_BANNED_KEYS.has(key)) continue;
+        data[key] = value;
+      }
+    }
+    settingsCache = { mtimeMs: stat.mtimeMs, size: stat.size, data };
+    return { exists: true, data };
+  } catch (err) {
+    if (err.code === 'ENOENT') return { exists: false, data: {} };
+    throw err;
+  }
+}
+
+async function writeViewerSettings(data) {
+  await fsp.mkdir(path.dirname(SETTINGS_PATH), { recursive: true });
+  const tmp = `${SETTINGS_PATH}.tmp`;
+  await fsp.writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  await fsp.rename(tmp, SETTINGS_PATH);
+  // mtime 置 -1：下次读时重新 stat，别让缓存和磁盘错开一档
+  settingsCache = { mtimeMs: -1, size: -1, data };
+}
+
+/** 写串行化：两个标签页同时保存时，串行的读-改-写才不会互相盖掉。 */
+let settingsWriteChain = Promise.resolve();
+
+function queueSettingsWrite(fn) {
+  const run = settingsWriteChain.then(fn, fn);
+  settingsWriteChain = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+/** 下划线开头的是文件自身的元数据，不下发给前端（现在没有这类键，留着当约定）。 */
+function publicSettings(data) {
+  const out = {};
+  for (const [key, value] of Object.entries(data ?? {})) {
+    if (key.startsWith('_')) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 /** 文件存在且不算明显损坏。只做大小判断，不碰内容（内容校验见 verify 流程）。 */
 async function isFileUsable(filePath) {
   try {
@@ -1914,6 +1985,53 @@ async function handleApi(req, res, url) {
       needsRestart: touched.filter((field) => field.effect === 'restart').map((field) => field.label),
       nextRun: touched.filter((field) => field.effect === 'cli').map((field) => field.label),
     });
+  }
+
+  if (url === '/api/settings' || url.startsWith('/api/settings?')) {
+    if (req.method === 'POST') {
+      let body;
+      try {
+        body = await readBody(req);
+      } catch {
+        return sendJson(res, 400, { error: '请求体不是合法 JSON' });
+      }
+
+      const patch = body?.patch;
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        return sendJson(res, 400, { error: '缺少 patch 对象' });
+      }
+
+      const entries = Object.entries(patch);
+      if (entries.length > 200) return sendJson(res, 400, { error: '一次提交的项太多' });
+      for (const [key, value] of entries) {
+        if (SETTINGS_BANNED_KEYS.has(key)) return sendJson(res, 400, { error: `非法键名：${key}` });
+        if (typeof value === 'string' && value.length > 8192) {
+          return sendJson(res, 400, { error: `${key} 的值过长` });
+        }
+      }
+
+      try {
+        const saved = await queueSettingsWrite(async () => {
+          const { data } = await readViewerSettings();
+          // 浅合并，不整体替换：两个标签页各改各的，不该互相盖掉
+          const next = { ...data };
+          for (const [key, value] of entries) next[key] = value;
+          if (Buffer.byteLength(JSON.stringify(next)) > SETTINGS_MAX_BYTES) {
+            const err = new Error('设置文件超过 64KB，拒绝写入');
+            err.statusCode = 400;
+            throw err;
+          }
+          await writeViewerSettings(next);
+          return next;
+        });
+        return sendJson(res, 200, { ok: true, settings: publicSettings(saved) });
+      } catch (err) {
+        return sendJson(res, err.statusCode ?? 500, { error: err.message });
+      }
+    }
+
+    const { exists, data } = await readViewerSettings();
+    return sendJson(res, 200, { exists, settings: publicSettings(data) });
   }
 
   if (url.startsWith('/api/state')) {
