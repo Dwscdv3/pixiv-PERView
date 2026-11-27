@@ -32,6 +32,7 @@ import { normalizeTags, parseEditorPage, writeLocalBookmark } from './bookmark-e
 import { applyRating, findRating, parseRatingTag, stripRating } from './rating.mjs';
 import { keepPreviousMeta, syncKind, SyncAbort } from './sync.mjs';
 import { RequestPacer } from './pacer.mjs';
+import { withDefaults } from './config.mjs';
 import { RateLimiter } from './http.mjs';
 import { planTagConversion } from './tag-convert.mjs';
 import { normalizeGroups } from '../viewer/tag-groups.mjs';
@@ -369,6 +370,24 @@ await test('本地被 --max-pages 截断后，增量能自愈补全而不是误�
   const result = await syncKind(srv, { ...baseOptions, filePath: partialFile });
   assert.equal(result.localAfter, 100, '应该补齐到 100 条');
   assert.equal(srv.calls, 5, `应该翻 5 页，实际 ${srv.calls} 页`);
+});
+
+await test('配置缺段时用默认值补齐（bookmarkTags 曾因此静默失效）', () => {
+  // config.json 里只写了两项，其余必须来自默认值 —— 查看器以前直接返回 JSON.parse 的结果，
+  // 没写的段就是 undefined，`config.bookmarkTags?.enabled` 恒为假，同步时永远不抓收藏标签。
+  const merged = withDefaults({
+    intervalMs: 3000,
+    output: { illustPublic: 'x.json' },
+    _说明: '给人看的，不该混进配置',
+  });
+
+  assert.equal(merged.intervalMs, 3000, '文件里的值优先');
+  assert.equal(merged.bookmarkTags.enabled, true, '缺这一段也要有默认开关');
+  assert.equal(merged.guard.enabled, true);
+  assert.equal(merged.pageSize.illust, 100, '整段缺失时用默认值');
+  assert.equal(merged.output.illustPublic, 'x.json', '写了半段，写的那个生效');
+  assert.equal(merged.output.novelPublic, 'data/bookmarks-novel.json', '没写的键不能被半段合并吃掉');
+  assert.equal('_说明' in merged, false, '下划线说明字段不进配置');
 });
 
 await test('旧数据缺 id 时拒绝增量同步，全量可完成迁移', async () => {

@@ -52,6 +52,7 @@ import { createTagGroupStore } from './tag-groups.mjs';
 import { planTagConversion } from '../src/tag-convert.mjs';
 import { createGuard, DEFAULT_GUARD } from '../src/guard.mjs';
 import { RequestPacer, DEFAULT_PACER } from '../src/pacer.mjs';
+import { withDefaults } from '../src/config.mjs';
 import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
 import { syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
@@ -136,9 +137,11 @@ const queue = {
 
 async function loadConfig() {
   try {
-    return JSON.parse(await fsp.readFile(CONFIG_PATH, 'utf8'));
+    // 必须叠默认值：config.json 里没写的段以前就是 undefined，
+    // bookmarkTags 因此静默失效过 —— 文件里没这一段，开关永远关着，还看不到报错。
+    return withDefaults(JSON.parse(await fsp.readFile(CONFIG_PATH, 'utf8')));
   } catch {
-    return {};
+    return withDefaults({});
   }
 }
 
@@ -2732,6 +2735,9 @@ async function main() {
   await fsp.mkdir(TMP_DIR, { recursive: true });
 
   state.config = await loadConfig();
+  // 这一行是特意留的：这个开关以前会「静默关闭」（config.json 没写 bookmarkTags 段），
+  // 同步进来的作品就是没有标签，界面上一点提示也没有。现在至少启动时能看见状态。
+  console.log(`  收藏标签：同步时${state.config.bookmarkTags.enabled ? '会' : '不会'}抓取`);
   await loadRecords();
   await refreshIndex();
   await loadDescCache();

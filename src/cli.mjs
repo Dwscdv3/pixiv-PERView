@@ -37,6 +37,7 @@ import { downloadRecords, formatBytes } from './download.mjs';
 import { buildChannels, syncTagsForChannel } from './channels.mjs';
 import { createGuard, GuardTripped, DailyLimitReached } from './guard.mjs';
 import { RequestPacer, DEFAULT_PACER } from './pacer.mjs';
+import { DEFAULT_CONFIG, withDefaults } from './config.mjs';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONFIG_PATH = path.join(PROJECT_ROOT, 'config.json');
@@ -56,47 +57,6 @@ function makeGuard(config, client = null) {
   });
 }
 
-const DEFAULT_CONFIG = {
-  proxy: 'http://127.0.0.1:7897',
-  intervalMs: 2000,
-  cookie: '',
-  cookieFile: '.secrets/cookies.txt',
-  userId: '',
-  includeNovels: true,
-  includePrivateBookmarks: true,
-  pageSize: { illust: 100, novel: 100 },
-  maxPagesPerRun: 0,
-  output: {
-    illustPublic: 'data/bookmarks-illust.json',
-    illustPrivate: 'data/bookmarks-illust-private.json',
-    novelPublic: 'data/bookmarks-novel.json',
-    novelPrivate: 'data/bookmarks-novel-private.json',
-  },
-  download: {
-    dir: 'images',
-    avifQuality: 50,
-    imageIntervalMs: 1000,
-    keepOriginal: false,
-  },
-
-  bookmarkTags: {
-    enabled: true,
-    cacheDir: '.cache',
-  },
-
-  // 防封号守卫：默认开启，额度按天算
-  guard: {
-    enabled: true,
-    checkEveryFiles: 100,
-    checkEveryRequests: 300,
-    minCheckIntervalMs: 200000,
-    dailyFileLimit: 2000,
-    dailyByteLimit: 0,
-  },
-
-  // 请求节奏：攒够若干次请求就整队随机休息一段，模拟真人的使用习惯
-  pacer: { ...DEFAULT_PACER },
-};
 
 function parseArgs(argv) {
   const flags = { _: [] };
@@ -133,27 +93,15 @@ async function loadConfig() {
     }
   }
 
-  // 顺手删掉以 _ 开头的说明字段，免得它们混进配置。
-  for (const key of Object.keys(raw)) {
-    if (key.startsWith('_')) delete raw[key];
-  }
+  const merged = withDefaults(raw);
 
-  return {
-    ...DEFAULT_CONFIG,
-    ...raw,
-    pageSize: { ...DEFAULT_CONFIG.pageSize, ...(raw.pageSize ?? {}) },
-    download: { ...DEFAULT_CONFIG.download, ...(raw.download ?? {}) },
-    bookmarkTags: { ...DEFAULT_CONFIG.bookmarkTags, ...(raw.bookmarkTags ?? {}) },
-    guard: { ...DEFAULT_CONFIG.guard, ...(raw.guard ?? {}) },
-    pacer: { ...DEFAULT_CONFIG.pacer, ...(raw.pacer ?? {}) },
-    // 兼容旧版配置：以前只有 illust / novel 两个输出路径，全部对应到公开收藏。
-    output: {
-      ...DEFAULT_CONFIG.output,
-      ...(raw.output?.illust ? { illustPublic: raw.output.illust } : {}),
-      ...(raw.output?.novel ? { novelPublic: raw.output.novel } : {}),
-      ...(raw.output ?? {}),
-    },
-  };
+  // 兼容旧版配置：以前只有 illust / novel 两个输出路径，全部对应到公开收藏。
+  // 放在 merged.output 之后展开，让新键（illustPublic 等）优先。
+  const legacyOutput = {};
+  if (raw.output?.illust) legacyOutput.illustPublic = raw.output.illust;
+  if (raw.output?.novel) legacyOutput.novelPublic = raw.output.novel;
+
+  return { ...merged, output: { ...legacyOutput, ...merged.output } };
 }
 
 async function resolveCookie(config) {
