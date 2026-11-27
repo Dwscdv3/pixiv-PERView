@@ -949,6 +949,8 @@ const syncJob = {
   removed: 0,
   changed: 0,
   results: [],
+  // 补抓收藏标签时的逐条进度（index/total）。null = 不在这个阶段。
+  tagProgress: null,
   // 总账核对不上时的提示（本地记录数 vs 服务端 total）。前端在结束时显示一条
   warnings: [],
   log: [],
@@ -1026,6 +1028,8 @@ async function runSyncJob(channels, { full, dryRun }) {
 
       // 标签补抓：dry-run 不写文件，跳过；关掉的话照命令行的开关走
       if (state.config.bookmarkTags?.enabled && !dryRun && !syncJob.stopRequested) {
+        // 全量是「逐标签反推」（几百个标签），差分是「逐作品补抓」（本次新增几条）
+        syncJob.current = `${entry.label} · ${full ? '反推收藏标签' : '补抓收藏标签'}`;
         await syncTagsForChannel(state.client, {
           entry,
           config: state.config,
@@ -1036,7 +1040,22 @@ async function runSyncJob(channels, { full, dryRun }) {
           result,
           guard: state.guard,
           log: syncLog,
+          // 每条（差分=每个作品，全量=每个标签）检查前更新进度，并给「停止」一个真正生效的位置。
+          // 没有这一步时，标签阶段点停止毫无反应 —— 每条要等两秒，几十条就是一分多钟。
+          onTagProgress: async (event) => {
+            syncJob.tagProgress = {
+              mode: event.mode ?? 'work',
+              index: event.index,
+              total: event.total,
+              changed: event.changed,
+              failed: event.failed,
+              tag: event.tag ?? '',
+              mapped: event.mapped ?? 0,
+            };
+            if (syncJob.stopRequested) throw new SyncStopRequested();
+          },
         });
+        syncJob.tagProgress = null;
       }
     }
   } catch (err) {
@@ -1050,6 +1069,8 @@ async function runSyncJob(channels, { full, dryRun }) {
       syncLog(`出错：${err.message}`);
     }
   } finally {
+    // 无论正常结束还是中断，标签阶段的进度都要清掉，否则界面会一直显示「补抓标签 12/32」
+    syncJob.tagProgress = null;
     // 同步只改磁盘 JSON，内存里还是启动时那一份 —— 不重载就会出现「同步了却看不到」
     if (!dryRun) {
       try {
@@ -2558,6 +2579,7 @@ async function handleApi(req, res, url) {
       removed: 0,
       changed: 0,
       results: [],
+      tagProgress: null,
       warnings: [],
       log: [],
       error: '',

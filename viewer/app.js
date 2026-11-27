@@ -2557,7 +2557,7 @@ async function pollQueue() {
     const snapshot = await api('/api/stats');
     applyQueueState(snapshot.queue);
     renderDownloadPanel(snapshot);
-    renderSync(snapshot.sync);
+    renderSync(snapshot.sync, snapshot.queue?.pacer);
     applyUnavailable(snapshot.unavailable);
 
     // 休息中也要继续轮询，否则横幅上的倒计时会停在原地不动
@@ -4436,7 +4436,7 @@ async function loadState() {
  */
 let syncWasRunning = false;
 
-function renderSync(sync) {
+function renderSync(sync, pacer) {
   if (!sync) return;
 
   const running = Boolean(sync.running);
@@ -4446,6 +4446,31 @@ function renderSync(sync) {
   els.syncBar.hidden = !running;
 
   if (running) {
+    // 标签阶段：翻页已经结束，正在逐条请求。
+    // 差分是「每个新增作品一次请求」，全量是「每个收藏标签一次（可能还翻页）」，
+    // 后者几百个标签能跑几十分钟 —— 不显示进度界面就像死机。
+    if (sync.tagProgress) {
+      const { index, total, changed, failed, tag, mapped, mode } = sync.tagProgress;
+      const percent = total > 0 ? Math.min(100, Math.round((index / total) * 100)) : 0;
+      els.syncFill.style.width = `${percent}%`;
+      const waiting = pacer?.paused ? ' · 等待随机休息' : '';
+      const failTail = failed ? ` · ${failed} 个失败` : '';
+
+      if (mode === 'scan') {
+        els.syncMeta.textContent =
+          `反推标签 ${index}/${total}` +
+          (tag ? `（${tag}）` : '') +
+          (mapped ? ` · 已映射 ${mapped}` : '') +
+          failTail + waiting;
+        els.syncMeta.title = `${sync.current}：按收藏标签逐个翻页，把标签映射回作品；缓存每 10 个标签落盘，中断可续`;
+      } else {
+        els.syncMeta.textContent =
+          `补抓标签 ${index}/${total}` + (changed ? `（已改 ${changed}）` : '') + failTail + waiting;
+        els.syncMeta.title = `${sync.current}：翻页已完成，正在逐条检查收藏标签`;
+      }
+      return;
+    }
+
     const percent =
       sync.serverTotal > 0 ? Math.min(100, Math.round((sync.fetched / sync.serverTotal) * 100)) : 0;
     els.syncFill.style.width = `${percent}%`;

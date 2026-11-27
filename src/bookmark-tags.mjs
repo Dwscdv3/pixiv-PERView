@@ -384,30 +384,34 @@ export async function refreshBookmarkTags(client, options) {
   let changed = 0;
   let failed = 0;
 
-  for (let index = 0; index < targets.length; index += 1) {
-    const pid = targets[index];
-    const record = byPid.get(pid);
+  try {
+    for (let index = 0; index < targets.length; index += 1) {
+      const pid = targets[index];
+      const record = byPid.get(pid);
 
-    const tags = await fetchWorkBookmarkTags(client, kind, pid).catch(() => null);
+      const tags = await fetchWorkBookmarkTags(client, kind, pid).catch(() => null);
 
-    if (tags === null) {
-      failed += 1;
-    } else {
-      const current = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
-      if (!sameTagSet(tags, current)) {
-        if (tags.length > 0) record.bookmark_tags = tags;
-        else delete record.bookmark_tags;
-        changed += 1;
+      if (tags === null) {
+        failed += 1;
+      } else {
+        const current = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
+        if (!sameTagSet(tags, current)) {
+          if (tags.length > 0) record.bookmark_tags = tags;
+          else delete record.bookmark_tags;
+          changed += 1;
+        }
+        checked += 1;
       }
-      checked += 1;
-    }
 
-    if (onProgress) {
-      await onProgress({ index: index + 1, total: targets.length, pid, tags, changed, failed });
+      if (onProgress) {
+        await onProgress({ index: index + 1, total: targets.length, pid, tags, changed, failed });
+      }
     }
+  } finally {
+    // 被「停止」打断时也要把已经查到的写回去 —— 每一条都是独立完整的，
+    // 不像下载那样会留下半截文件，没理由整批丢掉。
+    if (changed > 0) await writeRecords(filePath, records, meta);
   }
-
-  if (changed > 0) await writeRecords(filePath, records, meta);
 
   return { total: targets.length, checked, changed, failed };
 }

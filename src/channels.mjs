@@ -108,7 +108,19 @@ export function buildChannels(config, filters = {}) {
  */
 export async function syncTagsForChannel(
   client,
-  { entry, config, filePath, full = false, rebuildTags = false, sourceTotal, result, guard, log = () => {} },
+  {
+    entry,
+    config,
+    filePath,
+    full = false,
+    rebuildTags = false,
+    sourceTotal,
+    result,
+    guard,
+    log = () => {},
+    // 可选：每条标签检查前的回调，调用方可以在这里抛异常来中断（查看器用它响应「停止」）
+    onTagProgress,
+  },
 ) {
   const meta = {
     kindLabel: entry.label,
@@ -132,6 +144,9 @@ export async function syncTagsForChannel(
       pids,
       meta,
       onProgress: async (event) => {
+        // 先给调用方一次机会：查看器在这里检查「用户点了停止」，抛异常就能中断。
+        // 没有这一步的话，标签阶段点停止是没反应的 —— 每条都要等两秒，几十条就是一分多钟。
+        if (onTagProgress) await onTagProgress(event);
         if (event.index % 10 === 0 || event.index === event.total) {
           log(`    逐个检查标签 ${event.index}/${event.total}（已改 ${event.changed}）`);
         }
@@ -149,6 +164,7 @@ export async function syncTagsForChannel(
   // ---- 全量：逐标签反推 ----
   const cacheDir = path.resolve(PROJECT_ROOT, config.bookmarkTags.cacheDir);
 
+  let lastRequests = 1;
   const { map, stats } = await updateBookmarkTagMap(client, {
     kind: entry.kind,
     visibility: entry.visibility,
@@ -156,11 +172,20 @@ export async function syncTagsForChannel(
     limit: Number(config.pageSize[entry.kind] ?? 100),
     force: rebuildTags,
     onProgress: async (event) => {
-      // 868 个标签逐个打印太吵，每 20 个报一次进度
+      // 和差分一样，先给调用方一次机会：查看器在这里更新进度、检查「停止」。
+      // 全量反推是几百个标签、几十分钟，没有进度和停止入口看起来就是死机。
+      // 注意这里抛异常中断是安全的：缓存每 10 个标签落一次盘，下次能接着扫；
+      // 而且不会走到下面的 applyBookmarkTags —— 半张映射表会把未扫到的作品标签清空。
+      if (onTagProgress) {
+        await onTagProgress({ mode: 'scan', ...event, changed: 0, failed: 0 });
+      }
       if (event.index % 20 === 0 || event.index === event.total) {
         log(`    标签扫描 ${event.index}/${event.total}（当前「${event.tag}」）已映射 ${event.mapped} 个作品`);
       }
-      await guard.bump({ requests: 1 });
+      // scanTag 一个标签可能翻好几页，按实际增量记账，别只记 1 次
+      const delta = Math.max(1, (event.requests ?? lastRequests + 1) - lastRequests);
+      lastRequests = event.requests ?? lastRequests + delta;
+      await guard.bump({ requests: delta });
     },
   });
 
