@@ -1429,6 +1429,10 @@ body.right-open .edge-right { right: var(--side-right); }
   width: 340px;
   padding: 52px 18px 24px;
   overflow-y: auto;
+  /* 纵向 flex：媒体区用 margin-top:auto 就能贴住面板底边，
+     内容超长时再由 sticky 接管（见 .media-box） */
+  display: flex;
+  flex-direction: column;
   background: rgba(28, 33, 42, .62);
   backdrop-filter: blur(22px) saturate(150%);
   -webkit-backdrop-filter: blur(22px) saturate(150%);
@@ -1790,7 +1794,29 @@ body.right-open .edge-right { right: var(--side-right); }
   background: var(--line);
 }
 
-/* ---------- 详情面板：媒体版本 ---------- */
+/* ---------- 详情面板：媒体版本（吸底） ---------- */
+
+.media-box {
+  /* 吸在面板底部：简介再长也不用往上滚去找版本信息。
+     负边距用来抵消 .lb-panel 的左右/底部内边距，让底色铺满整条 */
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  /* 上 auto：内容不满一屏时把媒体区推到最底；左右/下负边距让底色铺满面板 */
+  margin: auto -18px -24px;
+  padding: 10px 18px 16px;
+  background: rgba(22, 26, 33, .94);
+  border-top: 1px solid rgba(255, 255, 255, .08);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.media-title {
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: 1px;
+  margin-bottom: 6px;
+}
 
 .media-seg {
   grid-template-columns: repeat(2, 1fr);

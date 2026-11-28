@@ -996,6 +996,28 @@ async function downloadOriginalNow(pid, page, { fast = false } = {}) {
   return { filePath, bytes: res.buffer.length, ext };
 }
 
+/**
+ * 用原图压一份 AVIF。压缩是派生动作，没有原图就不做（不能拿压缩版再压压缩版）。
+ * 写完后删掉旧缩略图，否则界面上还是旧画质的缓存。
+ */
+async function compressPage(pid, page, quality) {
+  const resolved = state.media.resolve(pid, page);
+  if (!resolved.hasOriginal) throw new Error('这一页没有原图，无法压缩');
+
+  const target = path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
+  await runProcess('magick', [resolved.origPath, '-quality', String(quality), target]);
+
+  for (const size of THUMB_SIZES) {
+    await fsp.rm(path.join(THUMB_DIR, `${pid}_p${page}_${size}s.jpg`), { force: true }).catch(() => {});
+  }
+
+  const stat = await fsp.stat(target).catch(() => null);
+  state.media.setCompressed(pid, page, { quality, bytes: stat?.size ?? 0 });
+  void generateThumbLevels(pid, page);
+
+  return target;
+}
+
 /** 所有任务完成后统一记额度，作品和单页不再各记一套。 */
 async function bumpQuota({ files = 0, bytes = 0 } = {}) {
   if (!state.guard) return;
@@ -2565,17 +2587,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 400, { error: '这一页没有原图，无法压缩' });
     }
 
-    const target = path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
-    await runProcess('magick', [resolved.origPath, '-quality', String(quality), target]);
-
-    // 缩略图是按旧压缩版生成的，重建前先删掉，否则滑动时还是旧画质
-    for (const size of THUMB_SIZES) {
-      await fsp.rm(path.join(THUMB_DIR, `${pid}_p${page}_${size}s.jpg`), { force: true }).catch(() => {});
-    }
-    const stat = await fsp.stat(target).catch(() => null);
-    state.media.setCompressed(pid, page, { quality, bytes: stat?.size ?? 0 });
-    void generateThumbLevels(pid, page);
-
+    await compressPage(pid, page, quality);
     return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
   }
 
@@ -3053,20 +3065,46 @@ async function serveImage(req, res, url, kind) {
     }
   }
 
-  // 大图：默认原图优先，没有原图才给压缩版；都没有就按配置现下
+  // 大图：默认原图优先；显式要某一版而本地没有时，按需补那一版（第 16 条）
   try {
-    const resolved = state.media?.resolve(pid, page);
     const want = searchParams(url).get('v'); // 'orig' | 'compressed' | null
 
-    if (want !== 'compressed' && resolved?.origPath) {
+    if (want === 'orig') {
+      const resolved = state.media?.resolve(pid, page);
+      if (resolved?.origPath) {
+        return sendFile(res, resolved.origPath, contentTypeOfPath(resolved.origPath), 'public, max-age=604800');
+      }
+      // 用户明确要原图：缺就下，别偷偷退回压缩版
+      const filePath = await ensurePage(pid, page, 'orig');
+      if (!filePath) return sendJson(res, 404, { error: '这一页拿不到原图' });
+      return sendFile(res, filePath, contentTypeOfPath(filePath), 'public, max-age=604800');
+    }
+
+    if (want === 'compressed') {
+      const resolved = state.media?.resolve(pid, page);
+      if (resolved?.avifPath) {
+        return sendFile(res, resolved.avifPath, 'image/avif', 'public, max-age=604800');
+      }
+      // 有原图就现压一份；没有原图才退回下载压缩版
+      if (resolved?.hasOriginal) {
+        const filePath = await compressPage(pid, page, Number(state.config?.download?.avifQuality) || 50);
+        return sendFile(res, filePath, 'image/avif', 'public, max-age=604800');
+      }
+      const filePath = await ensurePage(pid, page, 'avif');
+      if (!filePath) return sendJson(res, 404, { error: '这一页拿不到压缩版' });
+      return sendFile(res, filePath, 'image/avif', 'public, max-age=604800');
+    }
+
+    // 没指定版本：原图优先，其次压缩版，都没有就按 keepOriginal 决定下哪版
+    const resolved = state.media?.resolve(pid, page);
+    if (resolved?.origPath) {
       return sendFile(res, resolved.origPath, contentTypeOfPath(resolved.origPath), 'public, max-age=604800');
     }
     if (resolved?.avifPath) {
       return sendFile(res, resolved.avifPath, 'image/avif', 'public, max-age=604800');
     }
 
-    // 本地一版都没有：按 keepOriginal 决定下哪一版（want 只是「现在想看哪版」）
-    const version = want === 'orig' || (!want && state.config?.download?.keepOriginal) ? 'orig' : 'avif';
+    const version = state.config?.download?.keepOriginal ? 'orig' : 'avif';
     const filePath = await ensurePage(pid, page, version);
     if (!filePath) return sendJson(res, 404, { error: '这一页拿不到（作品已失效或页数不存在）' });
     return sendFile(res, filePath, contentTypeOfPath(filePath), 'public, max-age=604800');

@@ -3145,13 +3145,6 @@ function renderInfoPanel(record) {
       .join('')}</div>`;
   }
 
-  // 媒体版本与文件信息：原图 / 压缩各自多大、什么格式、压过没有
-  if (record.type !== 'novel' && record.status !== 'unavailable') {
-    html +=
-      '<div class="section">媒体</div>' +
-      '<div class="media-box" data-media-box><div class="empty-note">读取中…</div></div>';
-  }
-
   if (record.url) {
     html += `<a class="pid-link" href="${escapeHtml(record.url)}" target="_blank" rel="noopener">pid ${escapeHtml(
       record.pid,
@@ -3161,6 +3154,14 @@ function renderInfoPanel(record) {
   // 简介放在最底部，跟着面板一起滚动，不单独做成小滚动框
   if (!isPlaceholderText(record.description)) {
     html += `<div class="section">作品简介</div><div class="desc">${escapeHtml(record.description)}</div>`;
+  }
+
+  // 媒体区固定在面板底部（sticky），滚动看简介时也一直能看到版本与体积
+  if (record.type !== 'novel' && record.status !== 'unavailable') {
+    html +=
+      '<div class="media-box" data-media-box>' +
+      '<div class="media-title">媒体</div>' +
+      '<div class="empty-note">读取中…</div></div>';
   }
 
   els.lbPanel.innerHTML = html;
@@ -3214,7 +3215,16 @@ async function renderMediaBox(record, page) {
   // 等请求回来期间可能已经翻页或切走了
   if (!box.isConnected || lb.record !== record || Number(lb.index) !== Number(page)) return;
 
-  const active = lb.version === 'compressed' ? 'compressed' : 'orig';
+  // 显示哪一版以「实际拿到的那份」为准：
+  // 没手动切过时是原图优先，原图不存在就显示压缩版 —— 按钮必须跟着这个结果，不能恒亮原图
+  const active =
+    lb.version === 'compressed'
+      ? 'compressed'
+      : lb.version === 'orig'
+        ? 'orig'
+        : info.hasOriginal
+          ? 'orig'
+          : 'compressed';
   const ratio =
     info.origBytes > 0 && info.avifBytes > 0
       ? Math.max(0, Math.round((1 - info.avifBytes / info.origBytes) * 100))
@@ -3233,6 +3243,7 @@ async function renderMediaBox(record, page) {
   if (!lines.length) lines.push('本页还没有下载');
 
   box.innerHTML =
+    '<div class="media-title">媒体</div>' +
     '<div class="seg media-seg">' +
     `<button type="button" data-media-version="orig" class="${active === 'orig' ? 'on' : ''}">原图</button>` +
     `<button type="button" data-media-version="compressed" class="${active === 'compressed' ? 'on' : ''}">压缩</button>` +
@@ -3394,6 +3405,8 @@ function showLightboxPage() {
       // 解码后才有 naturalWidth/clientWidth，fit 的基准尺寸这时才有效
       if (lb.fitted) resetTransform();
       else applyTransform();
+      // 显式切到某一版时，服务端可能刚把这一页的另一版补出来 —— 图加载完再刷新一次信息
+      if (lb.version !== 'auto' && lb.record) void renderMediaBox(lb.record, lb.index);
     };
     els.lbImage.onerror = () => {
       // 这一页取不回来（作品失效/网络问题），保持画面不动，翻页仍然可用
