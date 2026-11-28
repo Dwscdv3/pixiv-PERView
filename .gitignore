@@ -26,3 +26,7 @@ node_modules/
 
 # 预留：图片下载目录（功能尚未实现，先占位避免误提交）
 images/
+
+# 托盘启动器：编译产物与运行日志
+Dollery.exe
+logs/

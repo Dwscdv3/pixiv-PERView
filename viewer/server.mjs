@@ -2859,8 +2859,14 @@ function listen(port, attempt = 0) {
     }
   });
   server.listen(port, '127.0.0.1', () => {
-    console.log(`服务已启动: http://127.0.0.1:${port}`);
-    if (!process.argv.includes('--no-open')) openBrowser(`http://127.0.0.1:${port}`);
+    const url = `http://127.0.0.1:${port}`;
+    console.log(`服务已启动: ${url}`);
+    // 机器可读的握手行：端口可能因占用自动 +1，launcher（PLAN 11.4）不许自己拼 URL，
+    // 只认这一行。改格式就等于改契约，两边要一起改。
+    console.log(`[launch] url=${url}`);
+    // 托盘按这一行决定「打开前端」用哪种方式；配置里改了会再补发一次
+    console.log(`[launch] browser=${state.config?.launch?.browser ?? 'edge-app'}`);
+    if (!process.argv.includes('--no-open')) openBrowser(url);
   });
 }
 
@@ -2872,15 +2878,135 @@ function findEdge() {
   return candidates.find((p) => fs.existsSync(p));
 }
 
-/** 用 Edge 的 --app 模式打开：没有地址栏和标签页，看着就是个独立程序。 */
+function findChrome() {
+  const candidates = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    path.join(process.env.LOCALAPPDATA ?? '', 'Google/Chrome/Application/chrome.exe'),
+  ];
+  return candidates.find((p) => p && fs.existsSync(p));
+}
+
+/**
+ * 按 launch.browser 打开前端：
+ *   edge-app / chrome-app  无地址栏的应用窗口（看着像独立程序）
+ *   default                系统默认浏览器的普通标签页
+ *   none                   只起服务，用户自己开
+ */
 function openBrowser(url) {
-  const edge = findEdge();
-  if (!edge) {
-    console.log(`没找到 Edge，请手动打开 ${url}`);
+  const mode = state.config?.launch?.browser ?? 'edge-app';
+
+  if (mode === 'none') {
+    console.log(`浏览器：none，请手动打开 ${url}`);
     return;
   }
-  spawn(edge, [`--app=${url}`, '--window-size=1500,950'], { detached: true, stdio: 'ignore' }).unref();
+
+  if (mode === 'default') {
+    // 复用上面的实现：rundll32 不经过 cmd 解析，URL 里的特殊字符不会被当成命令
+    openInDefaultBrowser(url);
+    console.log('已在默认浏览器中打开。');
+    return;
+  }
+
+  const isChrome = mode === 'chrome-app';
+  const exe = isChrome ? findChrome() : findEdge();
+  if (!exe) {
+    console.log(`没找到 ${isChrome ? 'Chrome' : 'Edge'}，请手动打开 ${url}`);
+    return;
+  }
+  spawn(exe, [`--app=${url}`, '--window-size=1500,950'], { detached: true, stdio: 'ignore' }).unref();
   console.log('已在应用窗口中打开。');
+}
+
+/* ── 优雅退出（PLAN 11.5） ────────────────────────────────
+ * 三个触发源：控制台 Ctrl+C（SIGINT）、stdin 收到 `shutdown` 一行（launcher 用）、
+ * stdin EOF（父进程死了，管道关闭 —— 顺带治「关掉窗口 node 还在跑」的孤儿问题）。
+ *
+ * 不新增 HTTP 接口：退出这种能力不该暴露在本地端口上，任何网页都能 POST 到 127.0.0.1。
+ * 跨进程退出也不用 SIGINT：Windows 上别的进程发 SIGINT 会被忽略，实际是 TerminateProcess。
+ */
+let shuttingDown = false;
+
+async function gracefulShutdown(reason) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[launch] shutting-down (${reason})`);
+
+  // 1. 不再领新任务。排队中的直接丢弃，在途的（最多 QUEUE_CONCURRENCY 个）等它自己跑完。
+  syncJob.stopRequested = true;
+  if (state.convert?.running) state.convert.stopRequested = true;
+  const dropped = queue.pending.splice(0);
+  for (const task of dropped) {
+    // 单页任务的 Promise 必须结掉，否则大图那边会一直等一个不会来的响应
+    if (task.page !== undefined) task.reject(new Error('正在退出'));
+  }
+  for (const key of [...queue.queued.keys()]) {
+    if (!queue.actives.has(key)) queue.queued.delete(key);
+  }
+  if (dropped.length > 0) console.log(`[launch] 丢弃 ${dropped.length} 个待办`);
+
+  // 2. 解除 pacer 的等待，否则「优雅退出」可能干等几十分钟。
+  //    只解除等待，不打断正在压制的 magick —— 那一步直接写目标 .avif，半途被杀会留破图。
+  try {
+    state.pacer?.skip?.();
+  } catch {
+    /* 节奏器没建好也无所谓，退出优先 */
+  }
+
+  // 3. 等在途任务落地。上限 20 秒：真卡住了也不能一直不退。
+  const deadline = Date.now() + 20000;
+  while (queue.actives.size > 0 && Date.now() < deadline) {
+    await sleep(100);
+  }
+  if (queue.actives.size > 0) {
+    console.log(`[launch] 还有 ${queue.actives.size} 个任务没跑完，等超时了，直接退`);
+  }
+
+  // 4. 关服务器。keep-alive 连接可能连着不放，所以自己也压一个上限。
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, 3000);
+    server.close(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
+  // 5. 握手行：「软退」和「崩溃」在 launcher 那边必须能区分开
+  console.log('[launch] bye');
+  process.exit(0);
+}
+
+/**
+ * stdin 是不是「管道」。只在管道上启用 shutdown 通道：
+ * 空设备（NUL / /dev/null，stdio:'ignore' 就是它）会立刻 EOF，监听 end 会让服务刚起来就退。
+ *
+ * 不能用 isFIFO()：Windows 的匿名管道 fstat 出来四个判断全是 false（mode 0x1），
+ * 所以改成排除法 —— 控制台（TTY）、普通文件、字符设备（空设备）、块设备都不算管道。
+ */
+function stdinIsPipe() {
+  try {
+    if (process.stdin.isTTY) return false;
+    const st = fs.fstatSync(0);
+    return !st.isFile() && !st.isCharacterDevice() && !st.isBlockDevice() && !st.isSocket();
+  } catch {
+    return false;
+  }
+}
+
+function setupExitHandlers() {
+  process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+
+  if (!stdinIsPipe()) return;
+
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    const lines = String(chunk).split(/\r?\n/);
+    if (lines.some((line) => line.trim() === 'shutdown')) void gracefulShutdown('stdin');
+  });
+  process.stdin.on('end', () => void gracefulShutdown('stdin-eof'));
+  process.stdin.on('error', () => void gracefulShutdown('stdin-error'));
+  process.stdin.resume();
 }
 
 async function main() {
@@ -2888,6 +3014,7 @@ async function main() {
   await fsp.mkdir(TMP_DIR, { recursive: true });
 
   state.config = await loadConfig();
+  setupExitHandlers();
   // 这一行是特意留的：这个开关以前会「静默关闭」（config.json 没写 bookmarkTags 段），
   // 同步进来的作品就是没有标签，界面上一点提示也没有。现在至少启动时能看见状态。
   console.log(`  收藏标签：同步时${state.config.bookmarkTags.enabled ? '会' : '不会'}抓取`);
@@ -2949,7 +3076,10 @@ async function main() {
     state.client.ajax('/ajax/user/extra', { lang: 'zh' }).catch(() => {});
   }
 
-  listen(BASE_PORT);
+  // 端口来自 config.launch.port（默认 7788）；占用时 listen() 自动 +1，
+  // 所以 launcher 必须认 [launch] url= 那行握手，不能自己拼。
+  const preferredPort = Number(state.config.launch?.port) || BASE_PORT;
+  listen(preferredPort);
 }
 
 main().catch((err) => {
