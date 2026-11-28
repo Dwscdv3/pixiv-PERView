@@ -93,8 +93,11 @@
 
 ### 11.4 托盘 GUI（源码已写，待编译验证）
 
-`launcher/Dollery.cs` + `build-launcher.cmd` 已就位。托盘三动作：打开前端 / 查看标准输出 / 退出。
-图标即状态灯（橙 = 启动中、绿 = 就绪、红 = 异常）。退出走 stdin `shutdown` + 等 `[launch] bye`，30 秒超时才 Kill。
+`launcher/Dollery.cs` + `build-launcher.cmd` 已就位。托盘动作：打开前端 / 查看标准输出 /
+**重启后端** / 退出。图标即状态灯（橙 = 启动中、绿 = 就绪、红 = 异常）。退出走 stdin `shutdown` + 等 `[launch] bye`，30 秒超时才 Kill。
+
+**重启**：与退出共用同一套优雅收尾（停 → 等 bye → 拉起），只换 node 进程，托盘与日志窗不动；
+后端意外挂掉时也会把「重启后端」保持可点，不用整个启动器重开。
 
 **分工说明**：助手环境禁止调用 `csc.exe`，所以 `.cs` 源码和编译脚本由助手写，
 **编译与实机验证必须由用户执行**（双击 `build-launcher.cmd`）。

@@ -93,6 +93,7 @@ namespace Dollery
         private NotifyIcon tray;
         private ToolStripMenuItem openItem;
         private ToolStripMenuItem logItem;
+        private ToolStripMenuItem restartItem;
         private ToolStripMenuItem exitItem;
         private LogForm logForm;
         private Process node;
@@ -101,6 +102,8 @@ namespace Dollery
         // 打开方式跟 node 保持一致：启动时和配置改动时都会收到 [launch] browser= 这行
         private string browserMode = "edge-app";
         private bool stopping;
+        // 点了「重启」：等 node 退干净再拉起一个新的，别和「退出」混在一起
+        private bool restartPending;
         private bool ready;
 
         public LauncherContext()
@@ -115,11 +118,13 @@ namespace Dollery
 
             openItem = new ToolStripMenuItem("打开前端", null, (s, e) => OpenFrontEnd()) { Enabled = false };
             logItem = new ToolStripMenuItem("查看标准输出", null, (s, e) => ShowLog());
+            restartItem = new ToolStripMenuItem("重启后端", null, (s, e) => Restart());
             exitItem = new ToolStripMenuItem("退出", null, (s, e) => Shutdown());
 
             var menu = new ContextMenuStrip();
             menu.Items.Add(openItem);
             menu.Items.Add(logItem);
+            menu.Items.Add(restartItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
 
@@ -197,6 +202,7 @@ namespace Dollery
                 Post(() =>
                 {
                     openItem.Enabled = true;
+                    restartItem.Enabled = true;
                     tray.Icon = TrayIcons.Running;
                     tray.Text = "Dollery 运行中";
                     tray.ShowBalloonTip(3000, "Dollery", "已就绪：" + url, ToolTipIcon.Info);
@@ -222,8 +228,23 @@ namespace Dollery
                     return;
                 }
 
+                if (restartPending)
+                {
+                    // 重启：先把旧进程释放掉，再起一个新的；托盘保持启动中的状态
+                    restartPending = false;
+                    AppendLog("[launcher] 后端已退出（码 " + code + "），重新启动");
+                    try { node.Dispose(); } catch { /* 已释放 */ }
+                    tray.Icon = TrayIcons.Starting;
+                    tray.Text = "Dollery 启动中…";
+                    restartItem.Enabled = false;
+                    StartNode();
+                    return;
+                }
+
                 AppendLog("[launcher] node 意外退出（码 " + code + "）");
-                Fail("后端已退出（码 " + code + "）。点「查看标准输出」看最后几行。");
+                // 挂了也还能点重启，不用整个启动器一起重开
+                restartItem.Enabled = true;
+                Fail("后端已退出（码 " + code + "）。点「查看标准输出」看最后几行，或右键重启后端。");
             });
         }
 
@@ -306,52 +327,90 @@ namespace Dollery
             logForm.BringToFront();
         }
 
+        /// <summary>
+        /// 退出：先让后端优雅收尾（stdin shutdown → 等 [launch] bye），收尾完再关启动器。
+        /// </summary>
         private void Shutdown()
         {
             if (stopping) return;
             stopping = true;
             exitItem.Enabled = false;
+            restartItem.Enabled = false;
             openItem.Enabled = false;
             tray.Text = "Dollery 正在退出…";
             AppendLog("[launcher] 请求退出");
 
-            // UI 线程不能卡 30 秒，等 bye 放到后台线程
+            if (node == null || node.HasExited)
+            {
+                DisposeTray();
+                ExitThread();
+                return;
+            }
+
+            RequestNodeStop();
+        }
+
+        /// <summary>
+        /// 重启后端：只换 node 进程，启动器（托盘图标、日志窗口）不动。
+        /// 走和退出同一套优雅收尾，Exited 事件里看到 restartPending 就重新拉起。
+        /// </summary>
+        private void Restart()
+        {
+            if (stopping || restartPending) return;
+
+            if (node == null || node.HasExited)
+            {
+                // 上次已经挂了：直接起一个新的，不用等
+                ready = false;
+                openItem.Enabled = false;
+                restartItem.Enabled = false;
+                tray.Icon = TrayIcons.Starting;
+                tray.Text = "Dollery 启动中…";
+                StartNode();
+                return;
+            }
+
+            restartPending = true;
+            openItem.Enabled = false;
+            restartItem.Enabled = false;
+            tray.Icon = TrayIcons.Starting;
+            tray.Text = "Dollery 正在重启…";
+            AppendLog("[launcher] 请求重启后端");
+            RequestNodeStop();
+        }
+
+        /// <summary>
+        /// 往 stdin 写 shutdown，并在后台等它退出；30 秒还没退才兜底 Kill。
+        /// 正常路径不该出现 Kill —— 那是 node 侧优雅退出失效的信号。
+        /// </summary>
+        private void RequestNodeStop()
+        {
+            // 必须抓住当前这个进程：重启时 node 字段很快会被新进程覆盖，
+            // 后台线程如果每次现读字段，守的会是新进程（永远不超时，也杀不到旧的）。
+            var target = node;
+
+            try
+            {
+                // 契约见 PLAN 11.5：stdin 一行 shutdown，node 收尾后打印 [launch] bye
+                target.StandardInput.WriteLine("shutdown");
+                target.StandardInput.Flush();
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[launcher] 发送退出指令失败：" + ex.Message);
+            }
+
             var worker = new Thread(() =>
             {
-                try
+                var deadline = DateTime.UtcNow.AddSeconds(ShutdownTimeoutSeconds);
+                while (DateTime.UtcNow < deadline && target != null && !target.HasExited) Thread.Sleep(100);
+
+                if (target != null && !target.HasExited)
                 {
-                    if (node != null && !node.HasExited)
-                    {
-                        // 契约见 PLAN 11.5：stdin 一行 shutdown，node 收尾后打印 [launch] bye
-                        node.StandardInput.WriteLine("shutdown");
-                        node.StandardInput.Flush();
-                    }
-
-                    var deadline = DateTime.UtcNow.AddSeconds(ShutdownTimeoutSeconds);
-                    while (DateTime.UtcNow < deadline && node != null && !node.HasExited)
-                    {
-                        Thread.Sleep(100);
-                    }
-
-                    if (node != null && !node.HasExited)
-                    {
-                        // 正常路径不该走到这里：真到超时才兜底硬杀
-                        AppendLog("[launcher] 等 bye 超时，强制结束 node");
-                        node.Kill();
-                    }
+                    AppendLog("[launcher] 等 bye 超时，强制结束 node");
+                    try { target.Kill(); } catch { /* 已经退了 */ }
                 }
-                catch (Exception ex)
-                {
-                    AppendLog("[launcher] 退出时出错：" + ex.Message);
-                }
-
-                Post(() =>
-                {
-                    DisposeTray();
-                    ExitThread();
-                });
             });
-
             worker.IsBackground = true;
             worker.Start();
         }
@@ -360,6 +419,8 @@ namespace Dollery
         {
             tray.Icon = TrayIcons.Failed;
             tray.Text = "Dollery 异常";
+            // 后端挂了也要能点「重启后端」救回来，不用整个启动器重开
+            restartItem.Enabled = true;
             tray.ShowBalloonTip(5000, "Dollery", message, ToolTipIcon.Error);
         }
 
