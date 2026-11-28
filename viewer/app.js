@@ -4332,9 +4332,25 @@ els.btnReshuffle.addEventListener('click', () => {
   toast('已换一批');
 });
 
+// 弹层按触发按钮的实际位置锚定：工具栏会 flex-wrap 换行，
+// 固定坐标在窗口变窄时必然错位，所以每次打开都现算。
+function positionViewPopover() {
+  const rect = els.btnView.getBoundingClientRect();
+  els.viewPopover.style.top = `${Math.round(rect.bottom + 8)}px`;
+  // 右边缘与按钮右边缘对齐；防止极端情况下越出屏幕左/右边界
+  const right = Math.max(8, Math.round(window.innerWidth - rect.right));
+  els.viewPopover.style.right = `${right}px`;
+}
+
 els.btnView.addEventListener('click', (event) => {
   event.stopPropagation();
-  els.viewPopover.hidden = !els.viewPopover.hidden;
+  const willShow = els.viewPopover.hidden;
+  if (willShow) positionViewPopover();
+  els.viewPopover.hidden = !willShow;
+});
+
+window.addEventListener('resize', () => {
+  if (!els.viewPopover.hidden) positionViewPopover();
 });
 
 document.addEventListener('click', (event) => {

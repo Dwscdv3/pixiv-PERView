@@ -153,13 +153,15 @@ body {
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
+  /* 工具栏控件统一高度基准：icon-btn 固定 32px，其余控件都对齐到它 */
+  --ctl-h: 32px;
 }
 
 .tabs {
   display: flex;
   gap: 3px;
   background: var(--panel-2);
-  padding: 3px;
+  padding: 2px;
   border-radius: var(--radius);
 }
 
@@ -167,7 +169,7 @@ body {
   border: 0;
   background: transparent;
   color: var(--muted);
-  padding: 5px 10px;
+  padding: 4px 10px;
   border-radius: 7px;
   cursor: pointer;
   font: inherit;
@@ -194,7 +196,8 @@ body {
   background: var(--panel-2);
   border: 1px solid var(--line);
   color: var(--text);
-  padding: 7px 11px;
+  padding: 5px 11px;
+  height: var(--ctl-h);
   border-radius: 8px;
   font: inherit;
   outline: none;
@@ -269,7 +272,7 @@ body {
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 33px;
+  height: var(--ctl-h);
   padding: 0 4px;
   border: 1px solid var(--line);
   border-radius: 999px;
@@ -367,7 +370,8 @@ body {
   background: var(--panel-2);
   border: 1px solid var(--line);
   color: var(--text);
-  padding: 7px 8px;
+  padding: 5px 8px;
+  height: var(--ctl-h);
   border-radius: 8px;
   font: inherit;
   outline: none;
@@ -1144,19 +1148,21 @@ body.overlay-info .card .card-tag.own {
 /* ---------- 视图设置弹层 ---------- */
 
 .popover {
+  /* top / right 由 JS 按触发按钮的位置动态锚定（openViewPopover），
+     不写死坐标：工具栏 flex-wrap 换行或高度变化时固定值会错位。 */
   position: fixed;
-  top: 54px;
-  right: 14px;
   width: 270px;
   background: #1d2129;
   border: 1px solid var(--line);
   border-radius: 12px;
   box-shadow: 0 16px 48px rgba(0, 0, 0, .6);
   padding: 14px;
-  z-index: 40;
+  z-index: 45; /* 主区自绘滚动条 z=41，不能让它们盖在弹层上 */
   display: flex;
   flex-direction: column;
   gap: 14px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
 }
 
 .popover[hidden] { display: none; }

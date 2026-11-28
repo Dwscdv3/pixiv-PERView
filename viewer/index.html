@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=37">
+<link rel="stylesheet" href="style.css?v=40">
 </head>
 <body>
 
@@ -35,7 +35,16 @@
       <option value="random">随机顺序</option>
     </select>
     <button id="btnReshuffle" class="icon-btn" title="换一批（重新抽取随机种子）" hidden>⟳</button>
-    <button id="btnView" class="icon-btn" title="视图设置">⚙</button>
+    <button id="btnView" class="icon-btn" title="视图设置">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+        <g stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none">
+          <line x1="2" y1="4.5" x2="14" y2="4.5"/>
+          <circle cx="6" cy="4.5" r="1.9"/>
+          <line x1="2" y1="11.5" x2="14" y2="11.5"/>
+          <circle cx="10" cy="11.5" r="1.9"/>
+        </g>
+      </svg>
+    </button>
     <button id="btnConfig" class="icon-btn cfg-open" title="后端配置（config.json）">配置</button>
   </div>
 
@@ -413,7 +422,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=61"></script>
+<script src="app.js?v=62"></script>
 <script src="edge-scroll.js?v=3"></script>
 </body>
 </html>
