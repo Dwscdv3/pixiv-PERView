@@ -29,6 +29,7 @@ const DEFAULT_SETTINGS = {
   filterOpen: false, // 默认过滤器输入框是否展开（纯 UI 状态，不影响过滤是否生效）
   leftOpen: false,
   rightOpen: false,
+  transMode: 'orig', // 详情面板标题 / 简介显示哪一版：orig | trans | both
 };
 
 /** 老版本把默认过滤器存成 -is:unavailable；现在只藏「失效且没有图」的，跟着升级一次。 */
@@ -220,9 +221,10 @@ for (const id of [
   'grid', 'sentinel', 'guardBanner', 'guardText', 'guardResume',
   'pacerBanner', 'pacerText', 'pacerSkip',
   'dlSummary', 'dlBar', 'dlMeta', 'dlMedia', 'dlAll', 'dlFirst', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
+  'dlBackfill', 'dlCleanup', 'dlMaintStatus', 'dlUgoira', 'dlUgoiraMeta', 'dlUgoiraAll', 'dlUgoiraStop', 'dlUgoiraJob',
   'viewPopover', 'optRatio', 'optWidth', 'optWidthVal', 'optShowOwnTags', 'optShowTags',
   'optShowRating', 'optAutoDownload', 'optOverlayInfo', 'optReset',
-  'lightbox', 'lbStage', 'lbImage', 'lbPages', 'lbPanel', 'lbPanelBody',
+  'lightbox', 'lbStage', 'lbImage', 'lbVideo', 'lbEmpty', 'lbPages', 'lbPanel', 'lbPanelBody',
   'lbClose', 'lbPrev', 'lbNext', 'lbCopy',
   'reader', 'rdCover', 'rdCoverBox', 'rdTitle', 'rdAuthor', 'rdTags', 'rdLink', 'rdBody', 'rdClose', 'rdEdit',
   'bmModal', 'bmClose', 'bmSub', 'bmThumb', 'bmWorkTitle', 'bmWorkAuthor', 'bmTagInput', 'bmTagEntry',
@@ -247,21 +249,203 @@ async function api(path, options) {
   return data;
 }
 
+function postJson(path, body) {
+  return api(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  });
+}
+
 /**
- * 用系统默认浏览器打开 pixiv 页面。
+ * 「去别处找找」的入口。
+ *
+ * 关键词用 pid + 标题 + 作者：pixiv 的 pid 常被转载站写进 source 字段，
+ * 标题和作者则适合喂给搜索引擎。没标题（dead-bare）时只留 pid，
+ * 别把占位符「(无标题)」也拼进去。
+ */
+function searchTargets(record) {
+  const pid = String(record.pid);
+  const title = isPlaceholderText(record.title) ? '' : String(record.title ?? '').trim();
+  const author = isPlaceholderText(record.author) ? '' : String(record.author ?? '').trim();
+  const query = [title, author, pid].filter(Boolean).join(' ') || `pixiv ${pid}`;
+  const artwork = `https://www.pixiv.net/artworks/${pid}`;
+
+  return [
+    { key: 'google', label: 'Google', url: `https://www.google.com/search?q=${encodeURIComponent(query)}` },
+    { key: 'bing', label: 'Bing', url: `https://www.bing.com/search?q=${encodeURIComponent(query)}` },
+    {
+      key: 'danbooru',
+      label: 'Danbooru',
+      // source: 反查转载：从 pixiv 搬来的图通常把作品页 URL 记在 source 里
+      url: `https://danbooru.donmai.us/posts?tags=${encodeURIComponent(`source:${artwork}`)}`,
+    },
+    { key: 'ehentai', label: 'E-Hentai', url: `https://e-hentai.org/?f_search=${encodeURIComponent(query)}` },
+    { key: 'wayback', label: 'Wayback', url: `https://web.archive.org/web/2024/${artwork}` },
+    { key: 'archive', label: 'archive.today', url: `https://archive.ph/newest/${artwork}` },
+  ];
+}
+
+/** 舞台没图可看时的面板：失效作品给搜索入口，动图未编码给编码按钮。 */
+function renderEmptyStage(record, kind) {
+  const box = els.lbEmpty;
+  box.hidden = false;
+  box.replaceChildren();
+
+  const wrap = document.createElement('div');
+  wrap.className = 'lb-empty-inner';
+
+  if (kind === 'ugoira') {
+    const title = document.createElement('div');
+    title.className = 'lb-empty-note';
+    title.textContent = '动图已下载，但还没编码成视频';
+    wrap.appendChild(title);
+
+    const hint = document.createElement('div');
+    hint.className = 'lb-empty-hint';
+    hint.textContent = '编码后可以直接在这里循环播放；画质在配置面板「动图」里调。';
+    wrap.appendChild(hint);
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'lb-empty-btn';
+    button.dataset.encodeUgoira = String(record.pid);
+    button.textContent = '编码为视频';
+    wrap.appendChild(button);
+
+    const status = document.createElement('div');
+    status.className = 'lb-empty-hint';
+    status.dataset.encodeStatus = '';
+    wrap.appendChild(status);
+    box.appendChild(wrap);
+    return;
+  }
+
+  const level = deadLevelOf(record);
+  const note =
+    level === 'dead-image'
+      ? ''
+      : level === 'dead-meta'
+        ? '作品已失效，图片没下载过，只剩标题与简介'
+        : level === 'dead-bare'
+          ? '作品已失效，本地只剩一条记录'
+          : record.removed === 'yes'
+            ? '已取消收藏，图片没下载过'
+            : '这张图还没下载';
+
+  if (note) {
+    const noteEl = document.createElement('div');
+    noteEl.className = 'lb-empty-note';
+    noteEl.textContent = note;
+    wrap.appendChild(noteEl);
+  }
+
+  if (record.removed !== 'yes' && record.status !== 'unavailable') {
+    const download = document.createElement('button');
+    download.type = 'button';
+    download.className = 'lb-empty-btn';
+    download.dataset.downloadRecord = String(record.pid);
+    download.textContent = '下载这张图';
+    wrap.appendChild(download);
+  }
+
+  const section = document.createElement('div');
+  section.className = 'lb-search';
+  const heading = document.createElement('div');
+  heading.className = 'lb-search-title';
+  heading.textContent = '去别处找找';
+  section.appendChild(heading);
+
+  const list = document.createElement('div');
+  list.className = 'lb-search-list';
+  for (const target of searchTargets(record)) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'lb-search-btn';
+    button.dataset.external = target.url;
+    button.textContent = target.label;
+    list.appendChild(button);
+  }
+  section.appendChild(list);
+  wrap.appendChild(section);
+  box.appendChild(wrap);
+}
+
+/** 把动图编码成视频，成功后重新渲染舞台。 */
+async function encodeUgoiraNow(record, statusEl, button) {
+  if (statusEl) statusEl.textContent = '正在编码…（一百来帧通常要一两分钟）';
+  try {
+    const info = await postJson('/api/ugoira/encode', { pid: record.pid });
+    record.localUgoiraVideo = true;
+    record.localUgoira = true;
+    toast(`编码完成 · ${formatBytes(info.videoBytes)}`);
+    if (lb.record === record) showLightboxPage();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `编码失败：${err.message}`;
+    if (button) button.disabled = false;
+    toast(`编码失败：${err.message}`, 'warn');
+  }
+}
+
+els.lbEmpty.addEventListener('click', (event) => {
+  const target = event.target.closest('button');
+  if (!target) return;
+
+  if (target.dataset.external) {
+    void openExternal(target.dataset.external);
+    return;
+  }
+
+  if (target.dataset.encodeUgoira && lb.record) {
+    target.disabled = true;
+    void encodeUgoiraNow(lb.record, els.lbEmpty.querySelector('[data-encode-status]'), target);
+    return;
+  }
+
+  if (target.dataset.downloadRecord && lb.record) {
+    const record = lb.record;
+    target.disabled = true;
+    startPolling();
+    postJson('/api/download', { pid: record.pid, mode: 'full' })
+      .then(() => {
+        toast('已加入下载队列');
+        // 下载是异步的：轮询到这一页真的落盘了再刷新舞台
+        const timer = setInterval(async () => {
+          try {
+            const data = await api(`/api/media/${record.pid}/0`);
+            if (data.hasCompressed || data.hasOriginal) {
+              clearInterval(timer);
+              record.hasImage = true;
+              record.localPages = [...new Set([...(record.localPages ?? []), 0])];
+              if (lb.record === record) showLightboxPage();
+            }
+          } catch {
+            clearInterval(timer);
+          }
+        }, 1500);
+      })
+      .catch((err) => {
+        target.disabled = false;
+        toast(err.message, 'warn');
+      });
+  }
+});
+
+/**
+ * 用系统默认浏览器打开链接。
  *
  * 查看器是 Edge `--app` 模式起的，页面里 window.open 只会在 Edge 里再开一个窗口，
  * 那就等于「用 Edge 打开」，和用户点链接的预期不符。所以统一走本地服务，
  * 由它调系统默认浏览器。
+ *
+ * pixiv 链接走 /api/open，第三方站点走 /api/open-external —— 后者有域名白名单，
+ * 不让网页随便指挥本地进程去启动任意 URL。
  */
 async function openExternal(url) {
   if (!url) return;
+  const isPixiv = /^https:\/\/(www\.)?pixiv\.net\//.test(url);
   try {
-    await api('/api/open', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url }),
-    });
+    await postJson(isPixiv ? '/api/open' : '/api/open-external', { url });
   } catch (err) {
     toast(`打开失败：${err.message}`, 'warn');
   }
@@ -2451,7 +2635,12 @@ function renderCardInner(card, record) {
     !isNovel && record.type !== 'ugoira' && totalPages > 1
       ? `<span class="badge pages" title="共 ${totalPages} 页">${PAGES_ICON}<b>${totalPages}</b></span>`
       : '';  let frame;
-  if (record.hasImage && downloadable) {
+  if (record.type === 'ugoira' && record.localUgoiraVideo) {
+    // 编码好的动图用首帧当封面，比一块「动图已下载」的占位好认
+    frame = `<img data-src="/api/ugoira/poster/${record.pid}" alt="">`;
+  } else if (record.type === 'ugoira' && record.localUgoira) {
+    frame = '<div class="placeholder"><span class="icon">🎞</span>动图待编码</div>';
+  } else if (record.hasImage && downloadable) {
     frame = `<img data-src="${thumbUrl(record, firstPage)}" alt="">`;
   } else if (isNovel && record.hasCover) {
     frame = `<img data-src="/api/cover/${record.pid}" alt="">`;
@@ -2706,10 +2895,69 @@ async function refreshMediaStats(force = false) {
   }
 }
 
+/** 右栏的动图区块：多少已编码、批量进度、停止。 */
+let lastUgoiraJob = null;
+
+function renderUgoiraPanel(info) {
+  if (!info) return;
+  const job = info.job ?? {};
+  lastUgoiraJob = job;
+
+  els.dlUgoira.hidden = info.total === 0;
+  els.dlUgoiraMeta.textContent =
+    `${info.encoded} / ${info.total} 已编码` + (info.pending > 0 ? ` · 待编码 ${info.pending}` : '');
+  els.dlUgoiraAll.disabled = Boolean(job.running) || info.pending === 0;
+  els.dlUgoiraStop.disabled = !job.running;
+
+  const show = Boolean(job.running) || Number(job.total) > 0;
+  els.dlUgoiraJob.hidden = !show;
+  if (!show) return;
+
+  if (job.running) {
+    const percent = job.total > 0 ? Math.round(((job.done + job.failed) / job.total) * 100) : 0;
+    els.dlUgoiraJob.textContent =
+      `编码中 ${job.done + job.failed}/${job.total}（${percent}%）` +
+      (job.current ? ` · ${job.current}` : '') +
+      (job.failed ? ` · 失败 ${job.failed}` : '');
+  } else {
+    els.dlUgoiraJob.textContent =
+      `上次编码：完成 ${job.done}，失败 ${job.failed}` + (job.lastError ? ` · ${job.lastError}` : '');
+  }
+}
+
+/** 右栏的媒体维护区块：补齐原图 / 清理原图的进度。 */
+let lastMediaJob = null;
+
+function renderMaintPanel(job) {
+  if (!job) return;
+  lastMediaJob = job;
+  const label = job.kind === 'cleanup' ? '清理原图' : '补齐原图';
+
+  els.dlBackfill.disabled = Boolean(job.running);
+  els.dlCleanup.disabled = Boolean(job.running);
+  els.dlMaintStatus.hidden = !job.running && !Number(job.total);
+  if (els.dlMaintStatus.hidden) return;
+
+  if (job.running) {
+    const percent = job.total > 0 ? Math.round(((job.done + job.failed) / job.total) * 100) : 0;
+    els.dlMaintStatus.textContent =
+      `${label} ${job.done + job.failed}/${job.total}（${percent}%）` +
+      (job.current ? ` · ${job.current}` : '') +
+      (job.bytes ? ` · ${formatBytes(job.bytes)}` : '');
+  } else {
+    els.dlMaintStatus.textContent =
+      `上次${label}：完成 ${job.done}，失败 ${job.failed}` +
+      (job.bytes ? ` · ${formatBytes(job.bytes)}` : '') +
+      (job.lastError ? ` · ${job.lastError}` : '');
+  }
+}
+
+let ugoiraWasRunning = false;
+let maintWasRunning = false;
+
 async function pollQueue() {
   try {
     const snapshot = await api('/api/stats');
-
     // 刚从「服务没起来」里恢复：把状态与列表重新拉一遍，别停在旧数据上
     if (pollRetry > 0) {
       console.debug(`[poll] 服务已恢复，之前重试了 ${pollRetry} 次`);
@@ -2725,6 +2973,8 @@ async function pollQueue() {
 
     applyQueueState(snapshot.queue);
     renderDownloadPanel(snapshot);
+    renderUgoiraPanel(snapshot.ugoira);
+    renderMaintPanel(snapshot.mediaJob);
     void refreshMediaStats();
     renderSync(snapshot.sync, snapshot.queue?.pacer);
     applyUnavailable(snapshot.unavailable);
@@ -2734,7 +2984,22 @@ async function pollQueue() {
     // 批量转换在跑时同样不能停轮询，否则顶部进度条会僵住
     const converting = Boolean(snapshot.convert?.running);
     const syncing = Boolean(snapshot.sync?.running);
-    if (converting || syncing) startPolling();
+
+    // 动图编码与媒体维护同样是后台任务，跑着就得继续轮询
+    const ugoiraBusy = Boolean(snapshot.ugoira?.job?.running);
+    const maintBusy = Boolean(snapshot.mediaJob?.running);
+    if (converting || syncing || ugoiraBusy || maintBusy) startPolling();
+
+    // 动图编码结束后卡片上的「待编码」徽标与本地标记要跟着变
+    if (ugoiraWasRunning && !ugoiraBusy) {
+      loadState()
+        .then(() => reloadAll())
+        .catch(() => {});
+    }
+    ugoiraWasRunning = ugoiraBusy;
+    // 批量维护改了磁盘，统计缓存要强制刷一次
+    if (maintWasRunning && !maintBusy) void refreshMediaStats(true);
+    maintWasRunning = maintBusy;
 
     // 同步刚结束：服务端已经把记录重载过，前端跟着拉一遍，别让界面停在旧数据上
     if (syncWasRunning && !syncing) {
@@ -2747,7 +3012,15 @@ async function pollQueue() {
     }
     syncWasRunning = syncing;
 
-    if (!snapshot.queue.running && inFlightCount(snapshot.queue) === 0 && !paused && !converting && !syncing) {
+    if (
+      !snapshot.queue.running &&
+      inFlightCount(snapshot.queue) === 0 &&
+      !paused &&
+      !converting &&
+      !syncing &&
+      !ugoiraBusy &&
+      !maintBusy
+    ) {
       idleTicks += 1;
       if (idleTicks >= 3) stopPolling();
     } else {
@@ -2939,6 +3212,68 @@ async function enqueueFirstPages(source, btn) {
 
 els.dlFirst.addEventListener('click', () => enqueueFirstPages(null, els.dlFirst));
 
+/**
+ * 媒体维护：补齐原图 / 清理原图。
+ *
+ * 跑着的时候按钮变成「停止」——批量补原图可能几千页，没有停止入口等于绑架。
+ */
+async function startMaintenance(kind) {
+  if (lastMediaJob?.running) {
+    try {
+      await postJson('/api/media/job/stop', {});
+      toast('已请求停止，当前这一页走完就停');
+    } catch (err) {
+      toast(err.message, 'warn');
+    }
+    return;
+  }
+
+  if (kind === 'cleanup' && !window.confirm('将删除所有「已有压缩版」的作品原图（压缩版保留），无法撤销。确定继续？')) {
+    return;
+  }
+
+  try {
+    await postJson(`/api/media/${kind}`, {});
+    toast(kind === 'cleanup' ? '开始清理原图' : '开始补齐原图');
+    startPolling();
+  } catch (err) {
+    toast(err.message, 'warn');
+  }
+}
+
+els.dlBackfill.addEventListener('click', () => void startMaintenance('backfill'));
+els.dlCleanup.addEventListener('click', () => void startMaintenance('cleanup'));
+
+els.dlUgoiraAll.addEventListener('click', async () => {
+  if (lastUgoiraJob?.running) {
+    try {
+      await postJson('/api/ugoira/batch/stop', {});
+      toast('已请求停止，当前这个编完就停');
+    } catch (err) {
+      toast(err.message, 'warn');
+    }
+    return;
+  }
+
+  if (!window.confirm('把所有还没编码的动图转成视频？编码很吃 CPU，可能要跑很久。')) return;
+  try {
+    await postJson('/api/ugoira/batch', {});
+    toast('开始编码动图');
+    startPolling();
+  } catch (err) {
+    toast(err.message, 'warn');
+  }
+});
+
+els.dlUgoiraStop.addEventListener('click', async () => {
+  try {
+    await postJson('/api/ugoira/batch/stop', {});
+    toast('已请求停止，当前这个编完就停');
+  } catch (err) {
+    toast(err.message, 'warn');
+  }
+});
+
 els.dlClear.addEventListener('click', async () => {
   try {
     const data = await api('/api/queue/clear', { method: 'POST' });
@@ -3027,7 +3362,8 @@ async function openLightbox(record, card) {
   document.body.style.overflow = 'hidden';
 
   if (hasImage) {
-    prefetchPages(record);
+    // 动图的 record.pages 是帧数，不能拿它去逐页预取 —— 那会请求上百个并不存在的「页」
+    if (record.type !== 'ugoira') prefetchPages(record);
     fetchDescription(record);
   }
 }
@@ -3154,9 +3490,41 @@ function renderInfoPanel(record) {
   const owned = record.bookmark_tags ?? [];
   const tags = record.tags ?? [];
 
+  // 译文三档：原文 / 译文 / 对照。译文本地永久保留，原文改过会标「原文已变」
+  const hasTranslation = Boolean(record.title_trans || record.desc_trans);
+  const transMode = settings.transMode === 'trans' || settings.transMode === 'both' ? settings.transMode : 'orig';
+  const showTrans = hasTranslation && transMode !== 'orig';
+  const titleText = displayTitle(record);
+  const titleTrans = record.title_trans || '';
+
   let html = `<h3 data-open="${escapeHtml(record.url ?? '')}" title="在 pixiv 打开">${escapeHtml(
-    displayTitle(record),
+    showTrans && transMode === 'trans' ? titleTrans || titleText : titleText,
   )}</h3>`;
+
+  if (showTrans && transMode === 'both' && titleTrans) {
+    html += `<div class="title-trans">${escapeHtml(titleTrans)}</div>`;
+  }
+
+  if (hasTranslation) {
+    const stale = record.trans_fresh === false;
+    html +=
+      '<div class="trans-bar">' +
+      '<div class="seg trans-seg">' +
+      `<button type="button" data-trans-mode="orig" class="${transMode === 'orig' ? 'on' : ''}">原文</button>` +
+      `<button type="button" data-trans-mode="trans" class="${transMode === 'trans' ? 'on' : ''}">译文</button>` +
+      `<button type="button" data-trans-mode="both" class="${transMode === 'both' ? 'on' : ''}">对照</button>` +
+      '</div>' +
+      (stale ? '<span class="trans-stale" title="翻译之后原文又改过，旧译文可能不准">原文已变</span>' : '') +
+      `<button type="button" class="trans-refresh" data-translate="${escapeHtml(record.pid)}">${
+        stale ? '重翻' : '重新翻译'
+      }</button>` +
+      '</div>';
+  } else if (record.status !== 'unavailable' && record.removed !== 'yes') {
+    html +=
+      '<div class="trans-bar">' +
+      `<button type="button" class="trans-cta" data-translate="${escapeHtml(record.pid)}">翻译标题与简介</button>` +
+      '</div>';
+  }
 
   if (record.author) {
     html += `<div class="author-row">${
@@ -3218,8 +3586,18 @@ function renderInfoPanel(record) {
   }
 
   // 简介放在最底部，跟着面板一起滚动，不单独做成小滚动框
-  if (!isPlaceholderText(record.description)) {
-    html += `<div class="section">作品简介</div><div class="desc">${escapeHtml(record.description)}</div>`;
+  const descText = isPlaceholderText(record.description) ? '' : String(record.description ?? '');
+  const descTrans = record.desc_trans || '';
+  if (descText || (showTrans && descTrans)) {
+    html += '<div class="section">作品简介</div>';
+    if (transMode === 'trans' && descTrans) {
+      html += `<div class="desc trans">${escapeHtml(descTrans)}</div>`;
+    } else {
+      if (descText) html += `<div class="desc">${escapeHtml(descText)}</div>`;
+      else if (descTrans) html += `<div class="desc trans">${escapeHtml(descTrans)}</div>`;
+      // 对照：原文在上、译文在下，用颜色区分，不做逐段穿插（原文与译文的段落切分不一定一致）
+      if (transMode === 'both' && descTrans) html += `<div class="desc trans">${escapeHtml(descTrans)}</div>`;
+    }
   }
 
   els.lbPanelBody.innerHTML = html;
@@ -3227,7 +3605,7 @@ function renderInfoPanel(record) {
   // 媒体条在详情滚动区之外：块常驻，换作品只换内容，
   // 这样两块各自滚动，媒体条不会被简介盖住
   let mediaBox = els.lbPanel.querySelector('[data-media-box]');
-  if (record.type !== 'novel' && record.status !== 'unavailable') {
+  if (record.type !== 'novel' && (record.status !== 'unavailable' || record.hasImage)) {
     if (!mediaBox) {
       mediaBox = document.createElement('div');
       mediaBox.className = 'media-box';
@@ -3248,7 +3626,8 @@ function renderInfoPanel(record) {
     );
   }
 
-  if (record.type !== 'novel') void renderMediaBox(record, lb.index);
+  if (record.type === 'ugoira') void renderUgoiraBox(record);
+  else if (record.type !== 'novel') void renderMediaBox(record, lb.index);
 }
 
 /* ── 媒体版本（原图 / 压缩） ───────────────────────────── */
@@ -3307,17 +3686,70 @@ async function renderMediaBox(record, page) {
   }
   if (!lines.length) lines.push('本页还没有下载');
 
+  const primary = info.hasOriginal
+    ? '<button type="button" data-media-action="compress">重新压缩…</button>'
+    : '<button type="button" data-media-action="original">下载原图</button>';
+
+  const danger = [];
+  if (info.hasOriginal) danger.push('<button type="button" data-media-action="delete-orig">删原图</button>');
+  if (info.hasCompressed) danger.push('<button type="button" data-media-action="delete-compressed">删压缩</button>');
+  if (info.hasOriginal || info.hasCompressed) {
+    danger.push('<button type="button" data-media-action="delete-work">删全部</button>');
+  }
+
   box.innerHTML =
     '<div class="seg media-seg">' +
     `<button type="button" data-media-version="orig" class="${active === 'orig' ? 'on' : ''}">原图</button>` +
     `<button type="button" data-media-version="compressed" class="${active === 'compressed' ? 'on' : ''}">压缩</button>` +
     '</div>' +
     `<div class="media-info">${lines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}</div>` +
-    '<div class="media-actions">' +
-    (info.hasOriginal
-      ? '<button type="button" data-media-action="compress">重新压缩…</button>'
-      : '<button type="button" data-media-action="original">下载原图</button>') +
-    '</div>';
+    `<div class="media-actions">${primary}</div>` +
+    (danger.length ? `<div class="media-actions media-danger">${danger.join('')}</div>` : '');
+}
+
+/** 动图的媒体区：帧数、时长、体积、CRF，以及编码 / 重编 / 删视频。 */
+async function renderUgoiraBox(record) {
+  const box = els.lbPanel.querySelector('[data-media-box]');
+  if (!box) return;
+
+  let info;
+  try {
+    info = await api(`/api/ugoira/info/${record.pid}`);
+  } catch (err) {
+    if (box.isConnected) box.innerHTML = `<div class="empty-note">读取失败：${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  if (!box.isConnected || lb.record !== record) return;
+
+  const lines = [];
+  if (info.hasVideo) {
+    const frames = info.frames ? ` · ${info.frames} 帧` : '';
+    const duration = info.durationMs ? ` · ${(info.durationMs / 1000).toFixed(1)} 秒` : '';
+    lines.push(`视频 mp4 · ${formatBytes(info.videoBytes)}${frames}${duration}`);
+    const dims = info.width && info.height ? ` · ${info.width}×${info.height}` : '';
+    if (info.crf) lines.push(`CRF ${info.crf}${dims}`);
+  }
+  if (info.hasZip) {
+    lines.push(`原 zip · ${formatBytes(info.zipBytes)}`);
+  }
+  if (!lines.length) lines.push('本作品还没有下载');
+
+  const actions = [];
+  if (info.hasZip) {
+    actions.push(
+      `<button type="button" data-ugoira-action="${info.hasVideo ? 'reencode' : 'encode'}">${
+        info.hasVideo ? '重编…' : '编码为视频'
+      }</button>`,
+    );
+  }
+  if (info.hasVideo) actions.push('<button type="button" data-ugoira-action="delete-video">删视频</button>');
+  if (info.hasVideo || info.hasZip) {
+    actions.push('<button type="button" data-ugoira-action="delete-work">删全部</button>');
+  }
+
+  box.innerHTML =
+    `<div class="media-info">${lines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}</div>` +
+    `<div class="media-actions">${actions.join('')}</div>`;
 }
 
 /** 切版本：缺哪一版就按需补，补完再换图。只在本次打开内有效。 */
@@ -3400,6 +3832,143 @@ async function compressWithQuality() {
   void renderMediaBox(record, page);
 }
 
+const DELETE_LABELS = { orig: '原图', compressed: '压缩版', 'delete-work': '全部媒体', video: '视频' };
+
+/**
+ * 手动翻译当前作品（标题 + 简介）。
+ *
+ * 译文会写进 data/ 永久保留，第二次打开直接读，不再花 token。
+ * 翻完自动切到「对照」——用户点翻译就是为了看译文，停在原文会让人以为没生效。
+ */
+async function runTranslation(record, button) {
+  if (!record) return;
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = '翻译中…';
+
+  try {
+    const res = await postJson(`/api/translate/${record.pid}`, {});
+    record.title_trans = res.title_trans ?? '';
+    record.desc_trans = res.desc_trans ?? '';
+    record.trans_hash = res.trans_hash ?? '';
+    record.trans_fresh = true;
+
+    if (settings.transMode === 'orig') {
+      settings.transMode = 'both';
+      saveSettings();
+    }
+    if (lb.record === record) renderInfoPanel(record);
+    toast(res.truncated ? '翻译完成（简介过长，只翻了前 4000 字）' : '翻译完成');
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = original;
+    toast(err.message, 'warn');
+  }
+}
+
+/** 详情面板里的删除：一次只删当前页（或整个作品），删完立刻刷新舞台。 */
+async function handleMediaDelete(action) {
+  const record = lb.record;
+  if (!record) return;
+
+  if (action === 'delete-work') {
+    if (!window.confirm(`确定删除这个作品的全部媒体？原图、压缩版、动图都会删掉，无法撤销。`)) return;
+    try {
+      const res = await postJson('/api/media/delete', { pid: record.pid, scope: 'work' });
+      toast(`已删除全部媒体 · 释放 ${formatBytes(res.bytes)}`);
+      record.hasImage = false;
+      record.localPages = [];
+      record.localUgoira = false;
+      record.localUgoiraVideo = false;
+      record.hasCover = false;
+      showLightboxPage();
+    } catch (err) {
+      toast(`删除失败：${err.message}`, 'warn');
+    }
+    return;
+  }
+
+  const what = action === 'delete-orig' ? 'orig' : 'compressed';
+  const label = DELETE_LABELS[what];
+  if (!window.confirm(`确定删除这一页的${label}？无法撤销。`)) return;
+
+  try {
+    const res = await postJson('/api/media/delete', {
+      pid: record.pid,
+      page: lb.index,
+      what,
+    });
+    toast(`已删除${label} · 释放 ${formatBytes(res.bytes)}`);
+
+    // 两版都没了，这一页就从「已下载」里去掉；否则换到还在的那一版
+    if (!res.hasOriginal && !res.hasCompressed) {
+      record.localPages = (record.localPages ?? []).filter((p) => Number(p) !== Number(lb.index));
+      record.hasImage = (record.localPages ?? []).length > 0;
+    } else {
+      lb.version = res.hasOriginal ? 'orig' : 'compressed';
+    }
+    showLightboxPage();
+  } catch (err) {
+    toast(`删除失败：${err.message}`, 'warn');
+  }
+}
+
+async function handleUgoiraAction(action) {
+  const record = lb.record;
+  if (!record) return;
+
+  if (action === 'encode' || action === 'reencode') {
+    const info = await api(`/api/ugoira/info/${record.pid}`).catch(() => null);
+    const fallback = info?.crf ?? 45;
+    const input = window.prompt('CRF（0–63，越高越小；动图默认 45）', String(fallback));
+    if (input === null) return;
+    const crf = Number(input);
+    if (!Number.isFinite(crf) || crf < 0 || crf > 63) {
+      toast('CRF 要在 0–63 之间', 'warn');
+      return;
+    }
+    toast('正在编码…');
+    try {
+      const res = await postJson('/api/ugoira/encode', { pid: record.pid, crf });
+      record.localUgoira = true;
+      record.localUgoiraVideo = true;
+      toast(`编码完成 · ${formatBytes(res.videoBytes)}`);
+      showLightboxPage();
+    } catch (err) {
+      toast(`编码失败：${err.message}`, 'warn');
+    }
+    return;
+  }
+
+  if (action === 'delete-video') {
+    if (!window.confirm('确定删除编码好的视频？zip 会留着，之后还能重编。')) return;
+    try {
+      const res = await postJson('/api/media/delete', { pid: record.pid, scope: 'ugoira', what: 'video' });
+      toast(`已删除视频 · 释放 ${formatBytes(res.bytes)}`);
+      record.localUgoiraVideo = false;
+      record.localUgoira = true;
+      showLightboxPage();
+    } catch (err) {
+      toast(`删除失败：${err.message}`, 'warn');
+    }
+    return;
+  }
+
+  if (action === 'delete-work') {
+    if (!window.confirm('确定删除这个动图的全部媒体（视频与 zip）？无法撤销。')) return;
+    try {
+      const res = await postJson('/api/media/delete', { pid: record.pid, scope: 'ugoira', what: 'all' });
+      toast(`已删除全部媒体 · 释放 ${formatBytes(res.bytes)}`);
+      record.localUgoira = false;
+      record.localUgoiraVideo = false;
+      record.hasImage = false;
+      showLightboxPage();
+    } catch (err) {
+      toast(`删除失败：${err.message}`, 'warn');
+    }
+  }
+}
+
 els.lbPanel.addEventListener('click', (event) => {
   // 原图 / 压缩 切换（第 16 条）：缺哪版就按需补
   const mediaVersion = event.target.closest('[data-media-version]');
@@ -3408,10 +3977,32 @@ els.lbPanel.addEventListener('click', (event) => {
     return;
   }
 
+  const ugoiraAction = event.target.closest('[data-ugoira-action]');
+  if (ugoiraAction) {
+    void handleUgoiraAction(ugoiraAction.dataset.ugoiraAction);
+    return;
+  }
+
+  const transMode = event.target.closest('[data-trans-mode]');
+  if (transMode) {
+    settings.transMode = transMode.dataset.transMode;
+    saveSettings();
+    if (lb.record) renderInfoPanel(lb.record);
+    return;
+  }
+
+  const translateBtn = event.target.closest('[data-translate]');
+  if (translateBtn) {
+    void runTranslation(lb.record, translateBtn);
+    return;
+  }
+
   const mediaAction = event.target.closest('[data-media-action]');
   if (mediaAction) {
-    if (mediaAction.dataset.mediaAction === 'original') void switchMediaVersion('orig');
-    else void compressWithQuality();
+    const action = mediaAction.dataset.mediaAction;
+    if (action === 'original') void switchMediaVersion('orig');
+    else if (action === 'compress') void compressWithQuality();
+    else void handleMediaDelete(action);
     return;
   }
   // 「编辑」按钮：改收藏标签 / 公开状态
@@ -3448,26 +4039,22 @@ function showLightboxPage() {
   // 切作品时 openLightbox 也会重置一次。
   lb.version = 'auto';
 
-  const totalPages = Math.max(1, Number(record.pages) || 1);
+  // 动图是一段视频，不分页；record.pages 对它是帧数，不能拿来当页码用
+  const isUgoira = record.type === 'ugoira';
+  const totalPages = isUgoira ? 1 : Math.max(1, Number(record.pages) || 1);
   const page = lb.index;
 
-  // 没有图（多半是失效作品）时把舞台清空、留一句说明，右侧信息面板照常渲染。
-  // 这样标题、作者、简介、标签都还在，只是看不了图。
-  const hasImage = Boolean(record.hasImage);
-  els.lbStage.classList.toggle('lb-empty', !hasImage);
-  const level = deadLevelOf(record);
-  els.lbStage.dataset.note =
-    level === 'dead-image'
-      ? ''
-      : level === 'dead-meta'
-        ? '作品已失效，图片未下载'
-        : level === 'dead-bare'
-          ? '作品已失效，本地只剩一条记录'
-          : record.removed === 'yes'
-            ? '已取消收藏，图片未下载'
-            : '这张图还没下载';
+  const hasVideo = isUgoira && Boolean(record.localUgoiraVideo);
+  const hasZip = isUgoira && Boolean(record.localUgoira);
+  const showImage = !isUgoira && Boolean(record.hasImage);
+  const showEmpty = !showImage && !hasVideo;
 
-  if (hasImage) {
+  els.lbStage.classList.toggle('lb-empty', showEmpty);
+  els.lbImage.hidden = !showImage;
+  els.lbVideo.hidden = !hasVideo;
+
+  if (showImage) {
+    els.lbEmpty.hidden = true;
     els.lbImage.style.visibility = '';
     els.lbImage.onload = () => {
       // 解码后才有 naturalWidth/clientWidth，fit 的基准尺寸这时才有效
@@ -3481,12 +4068,23 @@ function showLightboxPage() {
     };
     els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
     renderPageStrip(record, totalPages, page);
+    stopStageVideo();
+  } else if (hasVideo) {
+    els.lbEmpty.hidden = true;
+    els.lbImage.onload = null;
+    els.lbImage.onerror = null;
+    els.lbImage.removeAttribute('src');
+    els.lbImage.style.visibility = 'hidden';
+    els.lbPages.innerHTML = '';
+    playStageVideo(record);
   } else {
     els.lbImage.onload = null;
     els.lbImage.onerror = null;
     els.lbImage.removeAttribute('src');
     els.lbImage.style.visibility = 'hidden';
     els.lbPages.innerHTML = '';
+    stopStageVideo();
+    renderEmptyStage(record, hasZip ? 'ugoira' : 'plain');
   }
 
   renderInfoPanel(record);
@@ -3494,6 +4092,37 @@ function showLightboxPage() {
   els.lbPrev.disabled = lb.index === 0 && !hasPrevRecord();
   els.lbNext.disabled = lb.index === totalPages - 1 && !hasNextRecord();
   resetTransform();
+}
+
+/** 舞台上的动图：同一个 pid 不重复 load，切作品时才换源。 */
+function playStageVideo(record) {
+  const video = els.lbVideo;
+  const pid = String(record.pid);
+  if (video.dataset.pid !== pid) {
+    video.dataset.pid = pid;
+    video.src = `/api/video/${pid}`;
+    video.poster = `/api/ugoira/poster/${pid}`;
+    video.load();
+  }
+  video.onerror = () => {
+    // 视频坏了也要能退回到「重新编码」，而不是留一块黑
+    video.hidden = true;
+    renderEmptyStage(record, 'ugoira');
+  };
+  video.play().catch(() => {
+    // 自动播放被浏览器拦下：控件还在，用户点一下就能看
+  });
+}
+
+function stopStageVideo() {
+  const video = els.lbVideo;
+  if (!video) return;
+  // 注意不能按 hidden 判断：调用方通常刚把它设成 hidden，这时才最需要停掉并清源
+  if (!video.dataset.pid && !video.getAttribute('src')) return;
+  video.pause();
+  video.removeAttribute('src');
+  delete video.dataset.pid;
+  video.load();
 }
 
 /**
@@ -3601,6 +4230,8 @@ function stepRecord(delta) {
 function closeLightbox() {
   els.lightbox.hidden = true;
   els.lbImage.removeAttribute('src');
+  stopStageVideo();
+  els.lbEmpty.hidden = true;
   lb.record = null;
   document.body.style.overflow = '';
 }

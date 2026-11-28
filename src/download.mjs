@@ -238,6 +238,17 @@ async function downloadOneInner(client, record, ctx) {
       const stat = await fs.stat(target);
       result.finalBytes += stat.size;
     }
+
+    // 帧停留时间只在这份元数据里，丢了就再也算不出节奏（作品失效后连接口都没了）。
+    // 跟 zip 放一起，编码时直接读，不依赖网络。
+    if (Array.isArray(meta.frames) && meta.frames.length > 0) {
+      const metaPath = path.join(outDir, `${record.pid}_ugoira.json`);
+      await fs.writeFile(
+        metaPath,
+        `${JSON.stringify({ frames: meta.frames, mime_type: meta.mime_type ?? '', fetchedAt: Date.now() }, null, 2)}\n`,
+        'utf8',
+      );
+    }
     return result;
   }
 

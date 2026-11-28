@@ -43,6 +43,8 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
   let saveTimer = null;
 
   const keyOf = (pid, page) => `${pid}_p${page}`;
+  /** 动图的 key 不带页码：一个 pid 只有一段视频。 */
+  const ugoiraKeyOf = (pid) => `${pid}_ugoira`;
 
   function load() {
     try {
@@ -107,6 +109,15 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
       seen.add(key);
       const entry = files[key] ?? {};
       files[key] = { ...entry, ext };
+    }
+
+    // 动图视频：索引只记「有」，体积/CRF 这类信息在 setUgoira 时写入
+    for (const name of names) {
+      const match = name.match(/^(\d+)_ugoira\.mp4$/);
+      if (!match) continue;
+      const key = ugoiraKeyOf(match[1]);
+      seen.add(key);
+      files[key] = { ...(files[key] ?? {}) };
     }
 
     // 手动删过文件的条目要清掉，否则界面会显示一个不存在的版本
@@ -192,6 +203,63 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     save();
   }
 
+  /* ── 动图视频 ─────────────────────────────────────────── */
+
+  function resolveUgoira(pid) {
+    const key = ugoiraKeyOf(pid);
+    const videoPath = path.join(imagesDir, `${key}.mp4`);
+    const hasVideo = fs.existsSync(videoPath);
+    const entry = files[key] ?? null;
+
+    // 手动编码或索引没记过体积时，以磁盘为准
+    let bytes = entry?.bytes ?? null;
+    if (hasVideo && bytes === null) {
+      try {
+        bytes = fs.statSync(videoPath).size;
+      } catch {
+        /* 刚被删 */
+      }
+    }
+
+    return {
+      key,
+      hasVideo,
+      videoPath: hasVideo ? videoPath : null,
+      crf: entry?.crf ?? null,
+      bytes,
+      frames: entry?.frames ?? null,
+      durationMs: entry?.durationMs ?? null,
+      width: entry?.width ?? null,
+      height: entry?.height ?? null,
+      encodedAt: entry?.encodedAt ?? null,
+    };
+  }
+
+  function setUgoira(pid, { crf, bytes, frames, durationMs, width, height }) {
+    const key = ugoiraKeyOf(pid);
+    files[key] = {
+      ...files[key],
+      crf,
+      bytes,
+      frames,
+      durationMs,
+      width: width ?? files[key]?.width ?? null,
+      height: height ?? files[key]?.height ?? null,
+      encodedAt: Date.now(),
+    };
+    save();
+  }
+
+  function forgetUgoira(pid) {
+    delete files[ugoiraKeyOf(pid)];
+    save();
+  }
+
+  /** 给批量任务用：把索引摊平成一维，调用方自己过滤。 */
+  function list() {
+    return Object.entries(files).map(([key, value]) => ({ key, ...value }));
+  }
+
   function forget(pid, page) {
     delete files[keyOf(pid, page)];
     save();
@@ -207,5 +275,9 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     forget,
     flush: saveNow,
     has: (pid, page) => Boolean(files[keyOf(pid, page)]),
+    resolveUgoira,
+    setUgoira,
+    forgetUgoira,
+    list,
   };
 }

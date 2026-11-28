@@ -38,6 +38,8 @@ import { planTagConversion } from './tag-convert.mjs';
 import { normalizeGroups } from '../viewer/tag-groups.mjs';
 import { hasUsableMeta, isPlaceholderText } from './placeholder.mjs';
 import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
+import { buildTranslatePrompt, parseTranslation } from './ai.mjs';
+import { normalizeDelays } from '../viewer/ugoira.mjs';
 import { decodeHtmlEntities, htmlToText } from './html-text.mjs';
 
 let passed = 0;
@@ -1058,6 +1060,98 @@ await test('简介清洗：幂等，重复洗不会越洗越短', () => {
 await test('实体解码：无 & 的文本原样返回，不额外动空格', () => {
   assert.equal(decodeHtmlEntities('  纯文本  '), '  纯文本  ');
   assert.equal(decodeHtmlEntities('&nbsp;'), '\u00a0');
+});
+
+await test('翻译：能从不带修饰的 JSON 里取标题与简介', () => {
+  const out = parseTranslation('{"title":"夏日的少女","description":"画了一位少女。"}');
+  assert.equal(out.title, '夏日的少女');
+  assert.equal(out.description, '画了一位少女。');
+});
+
+await test('翻译：模型裹了 ```json 或前后加话也能解析', () => {
+  assert.deepEqual(parseTranslation('```json\n{"title":"标题"}\n```'), { title: '标题', description: '' });
+  assert.deepEqual(parseTranslation('好的，结果如下：\n{"title":"标题","description":"简介"}\n希望有帮助'), {
+    title: '标题',
+    description: '简介',
+  });
+});
+
+await test('翻译：拿不到 JSON 或全空时抛错，不要静默存空译文', () => {
+  assert.throws(() => parseTranslation('抱歉，我无法翻译。'), /没有返回可解析的 JSON/);
+  assert.throws(() => parseTranslation(''), /空内容/);
+  assert.throws(() => parseTranslation('{"title":"","description":""}'), /没有返回可解析的 JSON/);
+});
+
+await test('翻译：提示词里带目标语言和 JSON 格式要求', () => {
+  const prompt = buildTranslatePrompt({ title: 'テスト', description: '説明', targetLang: '繁體中文' });
+  assert.match(prompt, /繁體中文/);
+  assert.match(prompt, /"title"/);
+  assert.match(prompt, /テスト/);
+});
+
+await test('动图：帧时长按文件名对齐，缺帧按 100ms 兜底', () => {
+  const frames = [{ file: '000000.jpg', delay: 60 }, { file: '000001.jpg', delay: 120 }];
+  const exact = normalizeDelays(frames, ['000000.jpg', '000001.jpg']);
+  assert.deepEqual(exact.delays, [60, 120]);
+  assert.equal(exact.coverage, 1);
+  assert.equal(exact.uniform, false);
+
+  const partial = normalizeDelays([{ file: '000000.jpg', delay: 60 }], ['000000.jpg', '000001.jpg']);
+  assert.deepEqual(partial.delays, [60, 100]);
+  assert.equal(partial.uniform, true);
+});
+
+await test('动图：元数据与 zip 对不上时整条退成统一 100ms', () => {
+  const meta = [
+    { file: 'a.jpg', delay: 50 },
+    { file: 'b.jpg', delay: 50 },
+  ];
+  const out = normalizeDelays(meta, ['x1.jpg', 'x2.jpg', 'x3.jpg']);
+  assert.deepEqual(out.delays, [100, 100, 100]);
+  assert.equal(out.uniform, true);
+});
+
+await test('动图：越界帧时长被夹到 10ms–2000ms', () => {
+  const out = normalizeDelays(
+    [
+      { file: 'a.jpg', delay: 0 },
+      { file: 'b.jpg', delay: 99999 },
+    ],
+    ['a.jpg', 'b.jpg'],
+  );
+  assert.deepEqual(out.delays, [10, 2000]);
+});
+
+await test('配置：动图与 AI 的默认值', () => {
+  const config = withDefaults({});
+  assert.equal(config.video.crf, 45);
+  assert.equal(config.video.preset, 6);
+  assert.equal(config.video.keepZip, true);
+  assert.equal(config.ai.provider, 'google');
+  assert.equal(config.ai.model, 'gemma-4-31b-it');
+});
+
+await test('存储：译文与原文指纹能写进文件并读回来', () => {
+  const record = {
+    id: 1,
+    pid: '79988573',
+    type: 'ugoira',
+    title: '試作です',
+    description: '説明',
+    title_trans: '试作',
+    desc_trans: '说明',
+    trans_hash: 'abc123',
+    trans_at: 1795892503058,
+    trans_model: 'gemma-4-31b-it',
+  };
+  const text = serialize([record], {});
+  assert.match(text, /"title_trans": "试作"/);
+  assert.match(text, /"trans_hash": "abc123"/);
+  const back = parse(text).records[0];
+  assert.equal(back.title_trans, '试作');
+  assert.equal(back.desc_trans, '说明');
+  assert.equal(back.trans_hash, 'abc123');
+  assert.equal(back.trans_model, 'gemma-4-31b-it');
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

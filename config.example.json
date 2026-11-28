@@ -53,12 +53,20 @@
     "port": 7788
   },
 
-  "_ai说明": "第 15 条（LLM 翻译）用。默认 Google AI Studio 免费层级：provider=google，model 填 gemma-3-27b-it 这类模型名，免费层每日 14400 次请求。baseUrl 留空即用官方地址，换别的服务商时再填。",
+  "_video说明": "动图（ugoira）转 AV1/MP4。ffmpegPath 留空会自动探测，但必须带 libsvtav1（ffmpeg 6+ 的 full build）；系统 PATH 里的 ffmpeg 可能是 ImageMagick 附带的旧版，没有 SVT。crf 越大文件越小，默认 45。keepZip=false 时编码完就删原 zip。",
+  "video": {
+    "ffmpegPath": "",
+    "crf": 45,
+    "preset": 6,
+    "keepZip": true
+  },
+
+  "_ai说明": "翻译作品标题与简介，目前只接 Google AI Studio（官方 SDK @google/genai）。在 AI Studio 拿一个 API Key 填到 apiKey；留空时读环境变量 GEMINI_API_KEY。model 默认 gemma-4-31b-it，也可以填 gemini-2.5-flash。baseUrl 留空即官方地址，只在用中转时填。出站请求会走上面的 proxy。",
   "ai": {
     "provider": "google",
     "baseUrl": "",
     "apiKey": "",
-    "model": "",
+    "model": "gemma-4-31b-it",
     "targetLang": "简体中文"
   }
 }

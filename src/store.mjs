@@ -49,6 +49,13 @@ export const FIELD_ORDER = [
   'type',
   'title',
   'description',
+  // 译文：与原文一起存，翻一次留一辈子。trans_hash 是翻译时原文的指纹，
+  // 原文后来改过就能靠它提示「译文可能过期」，而不是悄悄展示旧译文。
+  'title_trans',
+  'desc_trans',
+  'trans_hash',
+  'trans_at',
+  'trans_model',
   'author',
   'author_id',
   'published',

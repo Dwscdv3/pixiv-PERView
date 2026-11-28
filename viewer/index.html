@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=48">
+<link rel="stylesheet" href="style.css?v=49">
 </head>
 <body>
 
@@ -135,6 +135,23 @@
       <button id="dlClear">清空</button>
       <button id="dlVerify" title="逐个读取文件头，检查图片是否损坏">校验</button>
     </div>
+    <div class="dl-keep" id="dlMaintain">
+      <div class="side-sub">媒体维护</div>
+      <div class="dl-actions">
+        <button id="dlBackfill" title="给已有压缩版、但缺原图的作品逐页补原图（按请求节奏走）">补齐原图</button>
+        <button id="dlCleanup" title="删除已有压缩版的原图，省出空间；压缩版不动">清理原图</button>
+      </div>
+      <div class="dl-job" id="dlMaintStatus" hidden></div>
+    </div>
+    <div class="dl-keep" id="dlUgoira" hidden>
+      <div class="side-sub">动图</div>
+      <div class="dl-ugoira-meta" id="dlUgoiraMeta"></div>
+      <div class="dl-actions">
+        <button id="dlUgoiraAll" title="把还没编码的动图 zip 逐个转成 AV1/MP4">全部编码</button>
+        <button id="dlUgoiraStop" disabled>停止</button>
+      </div>
+      <div class="dl-job" id="dlUgoiraJob" hidden></div>
+    </div>
     <div class="side-sub">按来源</div>
     <div class="dl-sources" id="dlSources"></div>
     <div id="dlFails"></div>
@@ -197,6 +214,9 @@
 <div id="lightbox" class="lightbox" hidden>
   <div class="lb-stage" id="lbStage">
     <img id="lbImage" alt="">
+    <video id="lbVideo" class="lb-video" loop muted playsinline controls hidden></video>
+    <!-- 没有图可看时的落点：失效作品的搜索菜单、动图未编码的入口都放这里 -->
+    <div class="lb-empty-panel" id="lbEmpty" hidden></div>
   </div>
 
   <aside class="lb-pages" id="lbPages"></aside>
@@ -425,7 +445,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=71"></script>
+<script src="app.js?v=72"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

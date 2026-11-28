@@ -32,6 +32,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
 import { readDocument, writeRecords } from '../src/store.mjs';
@@ -57,6 +58,8 @@ import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
 import { syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
 import { createMediaStore } from './media.mjs';
+import { encodeUgoira, resolveFfmpeg } from './ugoira.mjs';
+import { translateWithGoogle, AiError } from '../src/ai.mjs';
 import { htmlToText } from '../src/html-text.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -141,6 +144,33 @@ const queue = {
   pageJobs: new Map(), // "pid#page" -> Promise，同一页的并发请求合并
 };
 
+/** 动图编码任务：同一时间只跑一个，批量时串行。 */
+const ugoiraJob = {
+  running: false,
+  stopRequested: false,
+  total: 0,
+  done: 0,
+  failed: 0,
+  current: null,
+  crf: null,
+  startedAt: 0,
+  lastError: '',
+};
+
+/** 媒体维护任务（批量补原图 / 批量清理原图），两个共用一个槽位。 */
+const mediaJob = {
+  kind: '',
+  running: false,
+  stopRequested: false,
+  total: 0,
+  done: 0,
+  failed: 0,
+  bytes: 0,
+  current: null,
+  startedAt: 0,
+  lastError: '',
+};
+
 async function loadConfig() {
   try {
     // 必须叠默认值：config.json 里没写的段以前就是 undefined，
@@ -203,11 +233,17 @@ const CONFIG_FIELDS = [
   // 标签
   { path: 'bookmarkTags.enabled', group: '标签', label: '同步时抓收藏标签', type: 'bool', effect: 'live', def: true, help: '几乎应该一直开着：关掉后新同步进来的作品就没有收藏标签' },
 
-  // AI（第 15 条 LLM 翻译用；provider 默认 Google AI Studio 免费层级）
-  { path: 'ai.provider', group: 'AI', label: '服务商', type: 'select', options: ['google', 'openai', 'deepseek', 'anthropic', 'custom'], effect: 'live', def: 'google' },
-  { path: 'ai.baseUrl', group: 'AI', label: '接口地址', type: 'url', effect: 'live', help: '留空用服务商默认地址；Google AI Studio 默认 https://generativelanguage.googleapis.com/v1beta' },
-  { path: 'ai.apiKey', group: 'AI', label: 'API Key', type: 'text', effect: 'live' },
-  { path: 'ai.model', group: 'AI', label: '模型名称', type: 'string', effect: 'live', help: '例如 gemma-3-27b-it；免费层每日 14400 次请求' },
+  // 动图（ugoira → AV1/MP4）
+  { path: 'video.ffmpegPath', group: '动图', label: 'ffmpeg 路径', type: 'string', effect: 'live', help: '留空自动探测；必须带 libsvtav1（ffmpeg 6+ 的 full build）。PATH 里那个可能是 ImageMagick 自带的 4.2.3，没有 SVT。填绝对路径，如 C:\\Standalone\\ffmpeg.exe' },
+  { path: 'video.crf', group: '动图', label: '编码质量 CRF（越高越小）', type: 'int', min: 0, max: 63, effect: 'live', def: 45, help: '0–63，默认 45。动图帧间冗余大，45 通常还看不出差别；调到 50+ 会明显省空间' },
+  { path: 'video.preset', group: '动图', label: 'SVT-AV1 预设（0 最慢最好）', type: 'int', min: 0, max: 13, effect: 'live', def: 6, help: '默认 6；数字越大越快、同 CRF 下体积略大' },
+  { path: 'video.keepZip', group: '动图', label: '编码后保留原 zip', type: 'bool', effect: 'live', def: true, help: '关掉后编码完成即删 zip，能省不少空间；但换 CRF 重编就得重新下载' },
+
+  // AI（第 15 条翻译；目前只接 Google AI Studio 官方 SDK）
+  { path: 'ai.provider', group: 'AI', label: '服务商', type: 'select', options: ['google'], effect: 'live', def: 'google', help: '目前只支持 Google AI Studio（Gemini API）' },
+  { path: 'ai.baseUrl', group: 'AI', label: '接口地址', type: 'url', effect: 'live', help: '留空用官方地址 https://generativelanguage.googleapis.com；只在用中转时填' },
+  { path: 'ai.apiKey', group: 'AI', label: 'API Key', type: 'text', effect: 'live', help: 'Google AI Studio → Get API Key。留空时读环境变量 GEMINI_API_KEY / GOOGLE_API_KEY' },
+  { path: 'ai.model', group: 'AI', label: '模型名称', type: 'string', effect: 'live', def: 'gemma-4-31b-it', help: '默认 gemma-4-31b-it（Gemma 4 31B 指令版）；也可填 gemini-2.5-flash 等' },
   { path: 'ai.targetLang', group: 'AI', label: '翻译目标语言', type: 'string', effect: 'live', def: '简体中文' },
 ];
 
@@ -428,6 +464,15 @@ async function scanImages() {
       const pid = ugoiraMatch[1];
       if (!index.has(pid)) index.set(pid, { pages: new Set(), ugoira: false });
       index.get(pid).ugoira = true;
+      continue;
+    }
+    // 编码过的动图视频：有视频就算「有图可看」，即使 zip 已被清理
+    const ugoiraVideoMatch = name.match(/^(\d+)_ugoira\.mp4$/);
+    if (ugoiraVideoMatch) {
+      const pid = ugoiraVideoMatch[1];
+      if (!index.has(pid)) index.set(pid, { pages: new Set(), ugoira: true });
+      index.get(pid).ugoira = true;
+      index.get(pid).video = true;
       continue;
     }
     const novelMatch = name.match(/^(\d+)\.txt$/);
@@ -701,6 +746,36 @@ function isPixivUrl(raw) {
   try {
     const target = new URL(String(raw));
     return target.protocol === 'https:' && ['www.pixiv.net', 'pixiv.net'].includes(target.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 允许从界面上用系统浏览器打开的第三方站点。
+ *
+ * 白名单而不是「任意 http」：这个接口等于「让本地进程替网页启动任意 URL」，
+ * 放开就等于把协议处理器的解析面全暴露出去。列表只放失效作品搜索会用到的几家。
+ */
+const EXTERNAL_OPEN_HOSTS = new Set([
+  'www.google.com',
+  'google.com',
+  'www.bing.com',
+  'bing.com',
+  'danbooru.donmai.us',
+  'e-hentai.org',
+  'web.archive.org',
+  'archive.ph',
+  'archive.today',
+  'saucenao.com',
+  'www.saucenao.com',
+  'ascii2d.net',
+]);
+
+function isAllowedExternalUrl(raw) {
+  try {
+    const target = new URL(String(raw));
+    return target.protocol === 'https:' && EXTERNAL_OPEN_HOSTS.has(target.hostname);
   } catch {
     return false;
   }
@@ -1029,6 +1104,337 @@ async function compressPage(pid, page, quality) {
 
   return target;
 }
+
+/* ── 动图：zip → AV1/MP4 ─────────────────────────────────
+ * 编码很吃 CPU，全局只允许一个任务在跑；批量时串行，中途可以停。
+ */
+
+const UGOIRA_POSTER_PREFIX = 'ugoira-';
+
+function ugoiraZipPath(pid) {
+  return path.join(IMAGES_DIR, `${pid}_ugoira.zip`);
+}
+function ugoiraMetaPath(pid) {
+  return path.join(IMAGES_DIR, `${pid}_ugoira.json`);
+}
+function ugoiraVideoPath(pid) {
+  return path.join(IMAGES_DIR, `${pid}_ugoira.mp4`);
+}
+function ugoiraPosterPath(pid) {
+  return path.join(THUMB_DIR, `${UGOIRA_POSTER_PREFIX}${pid}.jpg`);
+}
+
+/** 读本地保存的 ugoira_meta；没有就向 pixiv 要一次并落盘。 */
+async function ensureUgoiraMeta(pid) {
+  try {
+    return JSON.parse(await fsp.readFile(ugoiraMetaPath(pid), 'utf8'));
+  } catch {
+    /* 没存过 */
+  }
+
+  if (!state.client) return { frames: [] };
+  try {
+    const meta = await state.client.ajax(`/ajax/illust/${pid}/ugoira_meta`, { lang: 'zh' });
+    if (Array.isArray(meta?.frames) && meta.frames.length > 0) {
+      await fsp.writeFile(
+        ugoiraMetaPath(pid),
+        `${JSON.stringify({ frames: meta.frames, mime_type: meta.mime_type ?? '', fetchedAt: Date.now() }, null, 2)}\n`,
+        'utf8',
+      );
+    }
+    return meta ?? { frames: [] };
+  } catch (err) {
+    // 作品失效后接口不再返回 meta，此时只能按 100ms 兜底编码
+    console.warn(`拿不到 ${pid} 的动图元数据：${err.message}`);
+    return { frames: [] };
+  }
+}
+
+/** 与编码无关的展示信息：有没有 zip、有没有视频、索引里记的质量与体积。 */
+function ugoiraInfo(pid) {
+  const key = String(pid);
+  const media = state.media.resolveUgoira(key);
+  const zipPath = ugoiraZipPath(key);
+  const hasZip = fs.existsSync(zipPath);
+  let zipBytes = null;
+  if (hasZip) {
+    try {
+      zipBytes = fs.statSync(zipPath).size;
+    } catch {
+      /* 刚被删 */
+    }
+  }
+  return {
+    hasZip,
+    zipBytes,
+    hasVideo: media.hasVideo,
+    videoBytes: media.bytes,
+    crf: media.crf,
+    frames: media.frames,
+    durationMs: media.durationMs,
+    width: media.width,
+    height: media.height,
+    encodedAt: media.encodedAt,
+    hasPoster: fs.existsSync(ugoiraPosterPath(key)),
+  };
+}
+
+function ugoiraSnapshot() {
+  let total = 0;
+  let encoded = 0;
+  let pending = 0;
+  for (const record of state.records) {
+    if (record.type !== 'ugoira') continue;
+    total += 1;
+    const entry = state.imageIndex.get(String(record.pid));
+    if (entry?.video) encoded += 1;
+    else if (entry?.ugoira) pending += 1;
+  }
+  return { total, encoded, pending, job: ugoiraJob };
+}
+
+async function encodeOneUgoira(pid, crfOverride) {
+  const key = String(pid);
+  const zipPath = ugoiraZipPath(key);
+  if (!fs.existsSync(zipPath)) throw new Error('这个动图还没有 zip，先下载');
+
+  const video = state.config?.video ?? {};
+  const { path: ffmpegPath } = await resolveFfmpeg(video.ffmpegPath ?? '');
+  const crf = Math.min(63, Math.max(0, Number(crfOverride ?? video.crf ?? 45)));
+  const preset = Math.min(13, Math.max(0, Number(video.preset ?? 6)));
+
+  const meta = await ensureUgoiraMeta(key);
+  const out = await encodeUgoira({
+    pid: key,
+    zipPath,
+    meta,
+    videoPath: ugoiraVideoPath(key),
+    posterPath: ugoiraPosterPath(key),
+    tmpRoot: TMP_DIR,
+    ffmpegPath,
+    crf,
+    preset,
+  });
+
+  const record = state.byPid.get(key);
+  state.media.setUgoira(key, {
+    crf,
+    bytes: out.bytes,
+    frames: out.frames,
+    durationMs: out.durationMs,
+    width: Number(record?.width) || null,
+    height: Number(record?.height) || null,
+  });
+
+  const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: true };
+  entry.ugoira = true;
+  entry.video = true;
+  state.imageIndex.set(key, entry);
+
+  // 关掉「保留 zip」时编完就删：视频已经能看，留着只是多占一份空间
+  if (video.keepZip === false) {
+    await fsp.rm(zipPath, { force: true }).catch(() => {});
+  }
+
+  return {
+    ok: true,
+    ...ugoiraInfo(key),
+    delaysReliable: out.delaysReliable,
+  };
+}
+
+async function runUgoiraBatch(crf) {
+  const targets = state.records
+    .filter((record) => {
+      if (record.type !== 'ugoira') return false;
+      const entry = state.imageIndex.get(String(record.pid));
+      return Boolean(entry?.ugoira) && !entry?.video;
+    })
+    .map((record) => String(record.pid));
+
+  Object.assign(ugoiraJob, {
+    running: true,
+    stopRequested: false,
+    total: targets.length,
+    done: 0,
+    failed: 0,
+    current: null,
+    crf: crf ?? state.config?.video?.crf ?? 45,
+    startedAt: Date.now(),
+    lastError: '',
+  });
+
+  for (const pid of targets) {
+    if (ugoiraJob.stopRequested) break;
+    ugoiraJob.current = pid;
+    try {
+      await encodeOneUgoira(pid, ugoiraJob.crf);
+      ugoiraJob.done += 1;
+    } catch (err) {
+      ugoiraJob.failed += 1;
+      ugoiraJob.lastError = `${pid}：${err.message}`;
+      console.warn(`动图编码失败 ${pid}: ${err.message}`);
+    }
+  }
+
+  ugoiraJob.running = false;
+  ugoiraJob.current = null;
+}
+
+/* ── 媒体维护任务：批量补原图 / 批量清理原图 ────────────────
+ * 两个任务同一时间只跑一个，共用一份进度；都按 pacer / guard 的节奏走。
+ */
+
+function mediaJobSnapshot() {
+  return { ...mediaJob };
+}
+
+function startMediaJob(kind) {
+  if (mediaJob.running) throw new Error('已经有一个媒体任务在跑');
+  if (ugoiraJob.running) throw new Error('动图编码正在跑，等它结束再试');
+  Object.assign(mediaJob, {
+    kind,
+    running: true,
+    stopRequested: false,
+    total: 0,
+    done: 0,
+    failed: 0,
+    bytes: 0,
+    current: null,
+    startedAt: Date.now(),
+    lastError: '',
+  });
+  void runMediaJob(kind);
+  return mediaJobSnapshot();
+}
+
+async function removeFile(filePath) {
+  if (!filePath) return 0;
+  const stat = await fsp.stat(filePath).catch(() => null);
+  if (!stat) return 0;
+  await fsp.rm(filePath, { force: true }).catch(() => {});
+  return stat.size;
+}
+
+function mediaEntriesOf(kind) {
+  const out = [];
+  for (const entry of state.media.list()) {
+    const match = entry.key.match(/^(\d+)_p(\d+)$/);
+    if (!match) continue;
+    const pid = match[1];
+    const page = Number(match[2]);
+    const resolved = state.media.resolve(pid, page);
+    if (kind === 'backfill' && resolved.hasCompressed && !resolved.hasOriginal) {
+      out.push({ pid, page });
+    }
+    if (kind === 'cleanup' && resolved.hasCompressed && resolved.hasOriginal) {
+      out.push({ pid, page, origPath: resolved.origPath });
+    }
+  }
+  return out;
+}
+
+async function runMediaJob(kind) {
+  let targets = [];
+  try {
+    targets = mediaEntriesOf(kind);
+  } catch (err) {
+    mediaJob.running = false;
+    mediaJob.lastError = err.message;
+    return;
+  }
+
+  mediaJob.total = targets.length;
+
+  for (const target of targets) {
+    if (mediaJob.stopRequested) break;
+    mediaJob.current = `${target.pid} 第 ${target.page + 1} 页`;
+    try {
+      if (kind === 'backfill') {
+        const got = await downloadOriginalNow(target.pid, target.page, { fast: false });
+        await bumpQuota({ files: 1, bytes: got.bytes });
+        mediaJob.bytes += got.bytes ?? 0;
+      } else {
+        mediaJob.bytes += await removeFile(target.origPath);
+        // 索引里还留着 ext，但 resolve() 以文件是否存在为准，界面不会误报
+      }
+      mediaJob.done += 1;
+    } catch (err) {
+      mediaJob.failed += 1;
+      mediaJob.lastError = `${target.pid} 第 ${target.page + 1} 页：${err.message}`;
+    }
+  }
+
+  mediaStatsCache.at = 0;
+  mediaJob.running = false;
+  mediaJob.current = null;
+}
+
+/** 删掉一页的某一版或全部；返回释放的字节数。 */
+async function deletePageMedia(pid, page, what) {
+  const key = String(pid);
+  const resolved = state.media.resolve(key, page);
+  let bytes = 0;
+
+  if (what === 'orig' || what === 'all') {
+    bytes += await removeFile(resolved.origPath);
+  }
+  if (what === 'compressed' || what === 'all') {
+    bytes += await removeFile(resolved.avifPath);
+    for (const size of THUMB_SIZES) {
+      bytes += await removeFile(path.join(THUMB_DIR, `${key}_p${page}_${size}s.jpg`));
+    }
+  }
+
+  const stillOrig = what === 'orig' || what === 'all' ? false : resolved.hasOriginal;
+  const stillAvif = what === 'compressed' || what === 'all' ? false : resolved.hasCompressed;
+  if (!stillOrig && !stillAvif) state.media.forget(key, page);
+
+  const entry = state.imageIndex.get(key);
+  if (entry) {
+    // 只删原图时页还在（压缩版仍可看）；两版都没了才从索引里去掉
+    if (!stillOrig && !stillAvif) entry.pages.delete(page);
+    if (entry.pages.size === 0 && !entry.ugoira && !entry.novel) state.imageIndex.delete(key);
+  }
+
+  mediaStatsCache.at = 0;
+  return bytes;
+}
+
+/** 彻底删除一个作品的全部媒体：所有页的两个版本、缩略图、动图 zip / 视频 / 封面。 */
+async function deleteWorkMedia(pid) {
+  const key = String(pid);
+  const entry = state.imageIndex.get(key);
+  const pages = new Set(entry?.pages ?? []);
+
+  // 索引里没有的页（比如手动放进来的文件）也扫一遍，别漏
+  for (const item of state.media.list()) {
+    const match = item.key.match(/^(\d+)_p(\d+)$/);
+    if (match && match[1] === key) pages.add(Number(match[2]));
+  }
+
+  let bytes = 0;
+  for (const page of pages) {
+    bytes += await deletePageMedia(key, page, 'all');
+  }
+
+  bytes += await removeFile(ugoiraVideoPath(key));
+  bytes += await removeFile(ugoiraZipPath(key));
+  bytes += await removeFile(ugoiraMetaPath(key));
+  bytes += await removeFile(ugoiraPosterPath(key));
+  state.media.forgetUgoira(key);
+
+  if (entry) {
+    entry.pages.clear();
+    entry.ugoira = false;
+    entry.video = false;
+    if (!entry.novel) state.imageIndex.delete(key);
+  }
+
+  mediaStatsCache.at = 0;
+  return bytes;
+}
+
 
 /**
  * 原图 / 压缩版的整体统计（下载管理面板用）。
@@ -1745,6 +2151,66 @@ function sendFile(res, filePath, contentType, cacheControl = 'no-cache') {
   fs.createReadStream(filePath).pipe(res);
 }
 
+/**
+ * 下发动图视频。
+ *
+ * 必须支持 Range：<video> 在拖动进度、甚至某些浏览器的首次加载里都会先发
+ * `Range: bytes=0-`，只回 200 全量虽然也能放，但每次都要从头读一遍。
+ */
+function serveVideo(req, res, url) {
+  const pid = url.split('?')[0].split('/').pop();
+  if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
+
+  const filePath = ugoiraVideoPath(pid);
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return sendJson(res, 404, { error: '这个动图还没编码' });
+  }
+
+  const headers = {
+    'Content-Type': 'video/mp4',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'public, max-age=604800',
+  };
+
+  const range = req.headers.range;
+  if (!range) {
+    res.writeHead(200, { ...headers, 'Content-Length': stat.size });
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+  if (!match) return sendJson(res, 416, { error: 'Range 不合法' });
+
+  const start = match[1] === '' ? 0 : Number(match[1]);
+  const end = match[2] === '' ? stat.size - 1 : Math.min(Number(match[2]), stat.size - 1);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= stat.size) {
+    res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` });
+    res.end();
+    return;
+  }
+
+  res.writeHead(206, {
+    ...headers,
+    'Content-Length': end - start + 1,
+    'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+  });
+  fs.createReadStream(filePath, { start, end }).pipe(res);
+}
+
+/** 动图封面（首帧）。编码时顺手生成，网格与视频 poster 都用它。 */
+function serveUgoiraPoster(res, url) {
+  const pid = url.split('?')[0].split('/').pop();
+  if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
+
+  const filePath = ugoiraPosterPath(pid);
+  if (!fs.existsSync(filePath)) return sendJson(res, 404, { error: '还没有封面' });
+  return sendFile(res, filePath, 'image/jpeg', 'public, max-age=604800');
+}
+
 const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -1876,15 +2342,18 @@ function queueDescriptionSave(pid) {
 }
 
 /**
- * 把攒下的简介写回 data/。
+ * 把攒下的简介与译文写回 data/。
  *
- * 只动 description 一个字段，其余字段以文件里的为准 —— 收藏标签的编辑走的是
+ * 只动这几个字段，其余字段以文件里的为准 —— 收藏标签的编辑走的是
  * 「读文件 → 改 → 写」，这里若拿内存整份覆盖，会把刚写进去的标签改动冲掉。
  */
 async function flushDescriptionSaves() {
   const pids = [...pendingDescPids];
   pendingDescPids.clear();
   if (pids.length === 0) return;
+
+  // 简介和译文都挂在这条队列上：两者都是「抓一次就该落盘」的作品数据
+  const SYNC_FIELDS = ['description', 'title_trans', 'desc_trans', 'trans_hash', 'trans_at', 'trans_model'];
 
   // 按来源分组，一个文件只读写一遍
   const bySource = new Map();
@@ -1905,16 +2374,24 @@ async function flushDescriptionSaves() {
         const key = String(record.pid);
         if (!wanted.has(key)) continue;
         const current = state.byPid.get(key);
-        // 记录在这段时间里被同步移除了：别拿空值把文件里的简介抹掉
+        // 记录在这段时间里被同步移除了：别拿空值把文件里的内容抹掉
         if (!current) continue;
-        const fresh = String(current.description ?? '');
-        if (String(record.description ?? '') === fresh) continue;
-        record.description = fresh;
-        changed += 1;
+
+        let touched = false;
+        for (const field of SYNC_FIELDS) {
+          const fresh = current[field];
+          if (fresh === undefined) continue;
+          const before = record[field];
+          const same = typeof fresh === 'number' ? Number(before) === fresh : String(before ?? '') === String(fresh ?? '');
+          if (same) continue;
+          record[field] = fresh;
+          touched = true;
+        }
+        if (touched) changed += 1;
       }
       if (changed > 0) await writeRecords(filePath, doc.records, doc.meta);
     } catch (err) {
-      console.warn(`简介写回 ${source} 失败: ${err.message}`);
+      console.warn(`简介写回 ${source} 失败：${err.message}`);
     }
   }
 }
@@ -1928,6 +2405,16 @@ async function flushDescriptionSaves() {
  */
 function cleanDescription(raw) {
   return htmlToText(raw);
+}
+
+/**
+ * 翻译对应的原文指纹。
+ *
+ * 不用它做缓存键，只用它判断「译文是不是还给现在这段原文」——
+ * 同步更新了标题或简介之后，界面能提示「原文已变，建议重翻」，而不是悄悄展示旧译文。
+ */
+function translationHash(title, description) {
+  return crypto.createHash('sha1').update(`${title}\n${description}`, 'utf8').digest('hex').slice(0, 16);
 }
 
 async function ensureDescription(pid) {
@@ -2090,6 +2577,16 @@ function decorate(record) {
     localPages: pages,
     localNovel: Boolean(entry?.novel),
     localUgoira: Boolean(entry?.ugoira),
+    localUgoiraVideo: Boolean(entry?.video),
+    // 译文：原文变了（hash 不一致）时前端可以提示「建议重翻」，不自动覆盖
+    title_trans: record.title_trans ?? '',
+    desc_trans: record.desc_trans ?? '',
+    trans_hash: record.trans_hash ?? '',
+    trans_at: record.trans_at ?? 0,
+    // 原文在翻译之后改过没有：界面据此提示「原文已变」，不擅自丢掉旧译文
+    trans_fresh: record.trans_hash
+      ? record.trans_hash === translationHash(String(record.title ?? ''), description === '-----' ? '' : description)
+      : false,
     downloading: queue.queued.has(String(record.pid)),
   };
 }
@@ -2287,7 +2784,9 @@ async function handleApi(req, res, url) {
     }
 
     await writeConfigFile(next);
-    state.config = next; // 运行时读 state.config 的地方（AVIF 质量、同步参数）立刻跟上
+    // 运行时状态要叠默认值：文件里只写用户改过的项，
+    // 直接拿 next 会让 video / ai / guard 这些整段变成 undefined
+    state.config = withDefaults(next);
 
     /* 热应用：能改字段就生效的就地改，别让用户为了改个间隔去重启。
      * 原则是「改不动的才需要重启」——现在只剩 launch.port（要重新监听）。 */
@@ -2664,6 +3163,17 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+  // 失效作品的搜索菜单：只放行白名单里的站点（见 EXTERNAL_OPEN_HOSTS）
+  if (url === '/api/open-external' && req.method === 'POST') {
+    const body = await readBody(req);
+    const target = String(body.url ?? '');
+    if (!isAllowedExternalUrl(target)) {
+      return sendJson(res, 400, { error: '这个地址不在允许打开的站点列表里' });
+    }
+    openInDefaultBrowser(new URL(target).toString());
+    return sendJson(res, 200, { ok: true });
+  }
+
   /* ── 右键菜单：本地文件 ──────────────────────────────────
    * 只暴露「某一页对应的本地文件在哪」，路径由服务端算，前端不拼路径。
    * 顺便为第 16 条（原图/压缩双版本）留好口子：先找压缩版，再找 orig/ 下的任意扩展名。
@@ -2708,7 +3218,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, await computeMediaStats());
   }
 
-  if (url.startsWith('/api/media/') && req.method === 'GET') {
+  if (url.startsWith('/api/media/') && req.method === 'GET' && !url.startsWith('/api/media/job')) {
     const [pid, pageRaw] = url.split('?')[0].split('/').slice(3);
     if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
     const info = await state.media.info(pid, Number(pageRaw) || 0);
@@ -2748,6 +3258,155 @@ async function handleApi(req, res, url) {
 
     await compressPage(pid, page, quality);
     return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+  }
+
+  /* ── 媒体维护：批量补原图 / 批量清理原图 / 删除 ──────────
+   * 批量任务同一时间只允许一个，进度靠 /api/media/job 轮询。
+   */
+  if (url === '/api/media/job' && req.method === 'GET') {
+    return sendJson(res, 200, mediaJobSnapshot());
+  }
+
+  if ((url === '/api/media/backfill' || url === '/api/media/cleanup') && req.method === 'POST') {
+    const kind = url.endsWith('backfill') ? 'backfill' : 'cleanup';
+    try {
+      return sendJson(res, 200, { ok: true, job: startMediaJob(kind) });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  if (url === '/api/media/job/stop' && req.method === 'POST') {
+    if (mediaJob.running) mediaJob.stopRequested = true;
+    return sendJson(res, 200, { ok: true, job: mediaJobSnapshot() });
+  }
+
+  if (url === '/api/media/delete' && req.method === 'POST') {
+    const body = await readBody(req);
+    const pid = String(body.pid ?? '').replace(/[^\d]/g, '');
+    if (!pid) return sendJson(res, 400, { error: '缺少 pid' });
+
+    if (body.scope === 'work') {
+      const bytes = await deleteWorkMedia(pid);
+      return sendJson(res, 200, { ok: true, bytes });
+    }
+
+    if (body.scope === 'ugoira') {
+      if (body.what === 'video') {
+        const bytes = await removeFile(ugoiraVideoPath(pid)) + (await removeFile(ugoiraPosterPath(pid)));
+        state.media.forgetUgoira(pid);
+        const entry = state.imageIndex.get(pid);
+        if (entry) {
+          entry.video = false;
+          entry.ugoira = fs.existsSync(ugoiraZipPath(pid));
+          if (!entry.ugoira && entry.pages.size === 0 && !entry.novel) state.imageIndex.delete(pid);
+        }
+        mediaStatsCache.at = 0;
+        return sendJson(res, 200, { ok: true, bytes });
+      }
+      const bytes = await deleteWorkMedia(pid);
+      return sendJson(res, 200, { ok: true, bytes });
+    }
+
+    const what = String(body.what ?? '');
+    if (!['orig', 'compressed', 'all'].includes(what)) {
+      return sendJson(res, 400, { error: 'what 只能是 orig / compressed / all' });
+    }
+    const page = Math.max(0, Number(body.page) || 0);
+    const bytes = await deletePageMedia(pid, page, what);
+    return sendJson(res, 200, { ok: true, bytes, ...(await state.media.info(pid, page)) });
+  }
+
+  /* ── 动图：zip → AV1/MP4 ───────────────────────────────── */
+  if (url.startsWith('/api/ugoira/info/') && req.method === 'GET') {
+    const pid = url.split('?')[0].split('/').pop();
+    if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
+    return sendJson(res, 200, ugoiraInfo(pid));
+  }
+
+  if (url === '/api/ugoira/encode' && req.method === 'POST') {
+    const body = await readBody(req);
+    const pid = String(body.pid ?? '').replace(/[^\d]/g, '');
+    if (!pid) return sendJson(res, 400, { error: '缺少 pid' });
+    if (ugoiraJob.running) return sendJson(res, 409, { error: '动图编码已经在跑，等它结束' });
+
+    ugoiraJob.running = true;
+    ugoiraJob.current = pid;
+    try {
+      const result = await encodeOneUgoira(pid, body.crf);
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message });
+    } finally {
+      ugoiraJob.running = false;
+      ugoiraJob.current = null;
+    }
+  }
+
+  if (url === '/api/ugoira/batch' && req.method === 'POST') {
+    if (ugoiraJob.running) return sendJson(res, 409, { error: '动图编码已经在跑' });
+    if (mediaJob.running) return sendJson(res, 409, { error: '批量媒体任务在跑，等它结束' });
+
+    const body = await readBody(req).catch(() => ({}));
+    void runUgoiraBatch(body.crf);
+    return sendJson(res, 200, { ok: true, ...ugoiraSnapshot() });
+  }
+
+  if (url === '/api/ugoira/batch/stop' && req.method === 'POST') {
+    if (ugoiraJob.running) ugoiraJob.stopRequested = true;
+    return sendJson(res, 200, { ok: true, ...ugoiraSnapshot() });
+  }
+
+  /* ── AI 翻译 ─────────────────────────────────────────────
+   * 只翻标题与简介，结果写进记录（title_trans / desc_trans）永久保留。
+   * 手动触发，不排队、不批量 —— 想翻哪条点哪条。
+   */
+  if (url.startsWith('/api/translate/') && req.method === 'POST') {
+    const pid = url.split('?')[0].split('/').pop();
+    if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
+
+    const record = state.byPid.get(String(pid));
+    if (!record) return sendJson(res, 404, { error: '找不到这条收藏' });
+    if (record.status === 'unavailable' || !hasUsableMeta(record)) {
+      return sendJson(res, 400, { error: '失效作品的元数据是占位值，没有可翻译的内容' });
+    }
+
+    const title = String(record.title ?? '');
+    const description = cleanDescription(record.description);
+    if (!title && !description) return sendJson(res, 400, { error: '这条作品没有标题和简介' });
+
+    const ai = state.config?.ai ?? {};
+    const apiKey = String(ai.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '');
+
+    try {
+      const result = await translateWithGoogle({
+        apiKey,
+        model: ai.model || 'gemma-4-31b-it',
+        targetLang: ai.targetLang || '简体中文',
+        baseUrl: ai.baseUrl || '',
+        proxy: state.config?.proxy || '',
+        title,
+        description,
+      });
+
+      record.title_trans = result.title || '';
+      record.desc_trans = result.description || '';
+      record.trans_hash = translationHash(title, description);
+      record.trans_at = Date.now();
+      record.trans_model = result.model;
+      queueDescriptionSave(pid); // 和简介共用同一条写回队列
+
+      return sendJson(res, 200, {
+        ok: true,
+        title_trans: record.title_trans,
+        desc_trans: record.desc_trans,
+        trans_hash: record.trans_hash,
+        truncated: result.truncated,
+      });
+    } catch (err) {
+      const status = err instanceof AiError ? 400 : 500;
+      return sendJson(res, status, { error: err.message });
+    }
   }
 
   /* ── 编辑收藏 ──────────────────────────────────────────────
@@ -3090,6 +3749,8 @@ async function handleApi(req, res, url) {
       guard: state.guard ? state.guard.status() : null,
       convert: convertSnapshot(),
       sync: syncSnapshot(),
+      ugoira: ugoiraSnapshot(),
+      mediaJob: mediaJobSnapshot(),
       unavailable: [...state.unavailable],
       pages: { total: allPagesTotal, done: allPagesDone, missing: allPagesTotal - allPagesDone },
     });
@@ -3308,6 +3969,9 @@ const server = http.createServer(async (req, res) => {
       return await serveImage(req, res, url, kind);
     }
 
+    if (url.startsWith('/api/video/')) return serveVideo(req, res, url);
+    if (url.startsWith('/api/ugoira/poster/')) return serveUgoiraPoster(res, url);
+
     if (url.startsWith('/api/')) {
       return await handleApi(req, res, url);
     }
@@ -3369,6 +4033,12 @@ function findMediaFile(pid, page) {
   } catch {
     /* 还没有 orig 目录 */
   }
+
+  // 动图没有页码，右键要的是视频本身（没编码时才退回 zip）
+  const video = path.join(IMAGES_DIR, `${safePid}_ugoira.mp4`);
+  if (fs.existsSync(video)) return { filePath: video, kind: 'video' };
+  const zip = path.join(IMAGES_DIR, `${safePid}_ugoira.zip`);
+  if (fs.existsSync(zip)) return { filePath: zip, kind: 'archive' };
 
   return null;
 }

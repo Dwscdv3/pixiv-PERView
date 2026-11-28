@@ -74,12 +74,21 @@ export const DEFAULT_CONFIG = {
     port: 7788,
   },
 
-  // LLM（第 15 条翻译用）：默认 Google AI Studio 免费层级（Gemma，14400 次/日）
+  // 动图编码：pixiv 的 ugoira zip 转 AV1/MP4。
+  // ffmpegPath 留空时自动探测（需要带 libsvtav1 的 ffmpeg 6+）。
+  video: {
+    ffmpegPath: '',
+    crf: 45,
+    preset: 6,
+    keepZip: true,
+  },
+
+  // LLM（第 15 条翻译用）：目前只接 Google AI Studio，官方 SDK @google/genai
   ai: {
     provider: 'google',
     baseUrl: '',
     apiKey: '',
-    model: '',
+    model: 'gemma-4-31b-it',
     targetLang: '简体中文',
   },
 };
@@ -108,6 +117,7 @@ export function withDefaults(raw) {
     guard: { ...DEFAULT_CONFIG.guard, ...(source.guard ?? {}) },
     pacer: { ...DEFAULT_CONFIG.pacer, ...(source.pacer ?? {}) },
     launch: { ...DEFAULT_CONFIG.launch, ...(source.launch ?? {}) },
+    video: { ...DEFAULT_CONFIG.video, ...(source.video ?? {}) },
     ai: { ...DEFAULT_CONFIG.ai, ...(source.ai ?? {}) },
   };
 }

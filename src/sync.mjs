@@ -56,6 +56,26 @@ function keepDescription(incoming, previous) {
 }
 
 /**
+ * 译文同样是「本地算不出来的作品数据」。
+ *
+ * 全量同步会用列表接口的新记录整条替换旧记录，而列表接口从不给译文 ——
+ * 不在这里捞一把，每同步一次就得把所有翻译重新花钱买一遍。
+ * 原文变了也不清空：旧的至少能看，界面上会按 trans_hash 提示「建议重翻」。
+ */
+function keepTranslations(incoming, previous) {
+  if (!previous) return incoming;
+  const fields = ['title_trans', 'desc_trans', 'trans_hash', 'trans_at', 'trans_model'];
+  let out = incoming;
+  for (const field of fields) {
+    if (out[field] !== undefined && out[field] !== '') continue;
+    if (previous[field] === undefined || previous[field] === '') continue;
+    if (out === incoming) out = { ...incoming };
+    out[field] = previous[field];
+  }
+  return out;
+}
+
+/**
  * 失效作品的元数据保全。
  *
  * 作品被删之后，收藏接口会把整条记录的文本字段换成一套占位值
@@ -65,7 +85,7 @@ function keepDescription(incoming, previous) {
  * 只对 `status: 'unavailable'` 的记录生效；正常作品照旧以服务端为准。
  */
 export function keepPreviousMeta(incoming, previous) {
-  const carried = keepDescription(incoming, previous);
+  const carried = keepTranslations(keepDescription(incoming, previous), previous);
   if (!previous || carried.status !== 'unavailable') return carried;
 
   const out = { ...carried };
