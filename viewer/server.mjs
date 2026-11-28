@@ -2359,6 +2359,40 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+  /* ── 右键菜单：本地文件 ──────────────────────────────────
+   * 只暴露「某一页对应的本地文件在哪」，路径由服务端算，前端不拼路径。
+   * 顺便为第 16 条（原图/压缩双版本）留好口子：先找压缩版，再找 orig/ 下的任意扩展名。
+   */
+  if (url.startsWith('/api/localpath/') && req.method === 'GET') {
+    const [pid, pageRaw] = url.split('?')[0].split('/').slice(3);
+    const found = findMediaFile(pid, Number(pageRaw) || 0);
+    if (!found) return sendJson(res, 404, { error: '本地还没有这个文件' });
+    return sendJson(res, 200, {
+      path: found.filePath,
+      name: path.basename(found.filePath),
+      kind: found.kind,
+    });
+  }
+
+  if (url === '/api/reveal' && req.method === 'POST') {
+    const body = await readBody(req);
+    const found = findMediaFile(body.pid, Number(body.page) || 0);
+    if (!found) return sendJson(res, 404, { error: '本地还没有这个文件' });
+
+    const options = { detached: true, stdio: 'ignore' };
+    const child =
+      process.platform === 'win32'
+        ? // 注意是 `/select,` 带逗号，explorer 的参数解析就认这个写法
+          spawn('explorer.exe', [`/select,${found.filePath}`], options)
+        : process.platform === 'darwin'
+          ? spawn('open', ['-R', found.filePath], options)
+          : spawn('xdg-open', [path.dirname(found.filePath)], options);
+    child.on('error', (err) => console.error(`在文件夹中显示失败: ${err.message}`));
+    child.unref();
+
+    return sendJson(res, 200, { ok: true });
+  }
+
   /* ── 编辑收藏 ──────────────────────────────────────────────
    * 三个接口：本地选项、从 pixiv 读最新状态、保存。
    * 保存的顺序由 src/bookmark-edit.mjs 保证：写 pixiv 成功 → 改本地。
@@ -2917,6 +2951,31 @@ function findEdge() {
     'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
   ];
   return candidates.find((p) => fs.existsSync(p));
+}
+
+/**
+ * 某一页在本地对应的文件：先找压缩版，再找原图目录里任意扩展名。
+ * 第 16 条落地后原图会是 images/orig/<pid>_p<n>.<ext>，扩展名不固定，所以得扫目录。
+ */
+function findMediaFile(pid, page) {
+  const safePid = String(pid ?? '').replace(/[^\d]/g, '');
+  const safePage = Math.max(0, Number(page) || 0);
+  if (!safePid) return null;
+
+  const avif = path.join(IMAGES_DIR, `${safePid}_p${safePage}.avif`);
+  if (fs.existsSync(avif)) return { filePath: avif, kind: 'compressed' };
+
+  const origDir = path.join(IMAGES_DIR, 'orig');
+  const prefix = `${safePid}_p${safePage}.`;
+  try {
+    for (const name of fs.readdirSync(origDir)) {
+      if (name.startsWith(prefix)) return { filePath: path.join(origDir, name), kind: 'original' };
+    }
+  } catch {
+    /* 还没有 orig 目录 */
+  }
+
+  return null;
 }
 
 function findChrome() {

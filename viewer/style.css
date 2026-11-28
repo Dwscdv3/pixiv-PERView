@@ -1729,6 +1729,60 @@ body.right-open .edge-right { right: var(--side-right); }
 
 .toast[hidden] { display: none; }
 .toast.ok { border-color: rgba(106, 169, 255, .55); }
+
+/* ---------- 右键菜单 ---------- */
+
+.ctx-menu {
+  position: fixed;
+  z-index: 90;
+  min-width: 190px;
+  padding: 5px;
+  background: rgba(29, 33, 41, .98);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 16px 44px rgba(0, 0, 0, .6);
+  backdrop-filter: blur(10px);
+  font-size: 12px;
+  color: var(--text);
+  user-select: none;
+}
+
+.ctx-menu[hidden] { display: none; }
+
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ctx-item:hover,
+.ctx-item:focus-visible {
+  background: var(--accent);
+  color: #0b1220;
+  outline: none;
+}
+
+.ctx-item .ctx-key {
+  margin-left: auto;
+  opacity: .55;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--line);
+}
 .toast.warn { border-color: rgba(224, 164, 88, .6); color: #f0d3a8; }
 
 @keyframes toast-in {

@@ -210,7 +210,7 @@ for (const id of [
   'syncModal', 'syncClose', 'syncCancel', 'syncGo', 'syncDryRun', 'syncNovels', 'syncPrivate',
   'reload', 'sideLeft', 'sideTabs', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
-  'onlyGroupsWrap', 'onlyGroups', 'sideMenu',
+  'onlyGroupsWrap', 'onlyGroups', 'sideMenu', 'ctxMenu',
   'tagSettingsToggle', 'tagSettings', 'ratingFilter', 'hidePopularWrap', 'hidePopularTags',
   'convertBanner', 'convertText', 'convertFill', 'convertStop', 'pacerFill',
   'tgModal', 'tgTitle', 'tgSub', 'tgClose', 'tgCount', 'tgMembers', 'tgHint',
@@ -381,6 +381,128 @@ async function copyImage(record, page = 0) {
       'warn',
     );
   }
+}
+
+// ---------- 右键菜单 ----------
+
+const CTX_MENU_GROUPS = [
+  [
+    { label: '复制 PID', run: (record) => copyPid(record) },
+    { label: '复制 pixiv 链接', run: (record) => copyLink(record) },
+    { label: '复制图片', run: (record, page) => copyImage(record, page) },
+    { label: '复制作品信息', run: (record) => copyWorkInfo(record) },
+    { label: '复制本地文件路径', run: (record, page) => copyLocalPath(record, page) },
+  ],
+  [{ label: '在文件夹中显示', run: (record, page) => revealInFolder(record, page) }],
+];
+
+const ctx = { record: null, page: 0 };
+
+async function copyPid(record) {
+  const ok = await copyText(String(record.pid ?? ''));
+  toast(ok ? `已复制 PID：${record.pid}` : '复制失败', ok ? 'ok' : 'warn');
+}
+
+/** 作品信息：标题 + 作者 + 链接，粘到聊天窗口里能直接看懂。 */
+function workInfoText(record) {
+  const lines = [record.title || '（无标题）'];
+  if (record.author) lines.push(`作者：${record.author}`);
+  const link = recordLink(record);
+  if (link) lines.push(link);
+  return lines.join('\n');
+}
+
+async function copyWorkInfo(record) {
+  const ok = await copyText(workInfoText(record));
+  toast(ok ? '已复制作品信息' : '复制失败', ok ? 'ok' : 'warn');
+}
+
+async function copyLocalPath(record, page) {
+  try {
+    const data = await api(`/api/localpath/${encodeURIComponent(record.pid)}/${page}`);
+    const ok = await copyText(data.path);
+    toast(ok ? `已复制路径：${data.name}` : '复制失败', ok ? 'ok' : 'warn');
+  } catch {
+    toast('本地还没有这个文件', 'warn');
+  }
+}
+
+async function revealInFolder(record, page) {
+  try {
+    await api('/api/reveal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid: record.pid, page }),
+    });
+  } catch {
+    toast('本地还没有这个文件', 'warn');
+  }
+}
+
+function openContextMenu(record, page, clientX, clientY) {
+  if (!record || !els.ctxMenu) return;
+  ctx.record = record;
+  ctx.page = Math.max(0, Number(page) || 0);
+
+  els.ctxMenu.innerHTML = CTX_MENU_GROUPS.map(
+    (group, gi) =>
+      (gi ? '<div class="ctx-sep"></div>' : '') +
+      group
+        .map(
+          (item, ii) =>
+            `<button type="button" class="ctx-item" role="menuitem" data-g="${gi}" data-i="${ii}">` +
+            `${escapeHtml(item.label)}</button>`,
+        )
+        .join(''),
+  ).join('');
+
+  els.ctxMenu.hidden = false;
+  // 先渲染再量尺寸，超出视口的往回收
+  const rect = els.ctxMenu.getBoundingClientRect();
+  const x = Math.max(8, Math.min(clientX, window.innerWidth - rect.width - 8));
+  const y = Math.max(8, Math.min(clientY, window.innerHeight - rect.height - 8));
+  els.ctxMenu.style.left = `${x}px`;
+  els.ctxMenu.style.top = `${y}px`;
+}
+
+function closeContextMenu() {
+  if (!els.ctxMenu || els.ctxMenu.hidden) return;
+  els.ctxMenu.hidden = true;
+  ctx.record = null;
+}
+
+els.ctxMenu?.addEventListener('click', (event) => {
+  const btn = event.target.closest('.ctx-item');
+  if (!btn) return;
+  const item = CTX_MENU_GROUPS[Number(btn.dataset.g)]?.[Number(btn.dataset.i)];
+  const record = ctx.record;
+  const page = ctx.page;
+  closeContextMenu();
+  if (item && record) item.run(record, page);
+});
+
+document.addEventListener('click', closeContextMenu);
+document.addEventListener('scroll', closeContextMenu, true);
+window.addEventListener('resize', closeContextMenu);
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeContextMenu();
+});
+
+// 网格封面：卡片对象上挂着 _record
+els.grid.addEventListener('contextmenu', (event) => {
+  const card = event.target.closest('.card');
+  if (!card?._record) return;
+  event.preventDefault();
+  openContextMenu(card._record, 0, event.clientX, event.clientY);
+});
+
+// 作品页：大图与右侧详情面板都能右键，页号取当前正在看的那一页
+for (const el of [els.lbImage, els.lbPanel]) {
+  el?.addEventListener('contextmenu', (event) => {
+    if (!lb.record) return;
+    event.preventDefault();
+    openContextMenu(lb.record, Math.max(0, Number(lb.index) || 0), event.clientX, event.clientY);
+  });
 }
 
 // ---------- 设置应用 ----------
