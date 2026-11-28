@@ -3380,6 +3380,10 @@ function showLightboxPage() {
   const record = lb.record;
   if (!record) return;
 
+  // 翻页就重新计算：本地有哪一版就用哪一版（原图优先），不把上一页的选择带过来。
+  // 切作品时 openLightbox 也会重置一次。
+  lb.version = 'auto';
+
   const totalPages = Math.max(1, Number(record.pages) || 1);
   const page = lb.index;
 
