@@ -96,6 +96,7 @@ const DATA_FILES = Object.fromEntries(
 
 const state = {
   records: [], // 全部记录，带 source 标记
+  byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
   imageIndex: new Map(), // `${pid}` -> { pages: Set<number>, ugoira: bool }
   thumbJobs: new Map(), // 缩略图生成去重
@@ -133,6 +134,7 @@ const queue = {
   failed: new Map(), // key -> 错误信息
   running: false,
   processed: 0, // 已完成任务数（作品和单页一起算，不再分两本账）
+  pagesDone: 0, // 本次运行实际落盘的页数（界面按页显示，不按作品）
   pageCount: new Map(), // pid -> 页数，用于让短作品先下
   doneMode: new Map(), // pid -> 完成时的模式，决定还能不能因为「要全页」再入队一次
   pageJobs: new Map(), // "pid#page" -> Promise，同一页的并发请求合并
@@ -475,6 +477,7 @@ async function loadRecords() {
 
   state.records = all;
   state.bySource = counts;
+  state.byPid = new Map(all.map((record) => [String(record.pid), record]));
 }
 
 async function refreshIndex() {
@@ -768,6 +771,7 @@ async function downloadByPid(pid, mode = 'full') {
     for (const page of targetPages) {
       if (state.media?.resolve(key, page)?.origPath) continue;
       const got = await downloadOriginalNow(key, page, { fast: false });
+      notePageProgress(key, page, stats.total);
       files += 1;
       bytes += got.bytes;
       filePaths.push(got.filePath);
@@ -786,6 +790,8 @@ async function downloadByPid(pid, mode = 'full') {
     dryRun: false,
     imageLimiter: state.imageLimiter,
     proxy: state.config?.proxy,
+    // 队列界面按「第几页 / 共几页」显示，不再只说一个 pid
+    onPage: (pidDone, pageDone, totalDone) => notePageProgress(pidDone, pageDone, totalDone),
     // 复用同一个临时目录，队列连续下载时不反复建删
     tempDir: TMP_DIR,
     // 已存在的页在下载层会自己跳过，所以 full 也是幂等的
@@ -896,6 +902,8 @@ async function downloadPageNow(pid, page) {
     // 也不排后台队列：pacer 休息时点开大图不该跟着等
     fast: true,
   });
+
+  notePageProgress(pid, page, 1);
 
   const entry = state.imageIndex.get(pid) ?? { pages: new Set(), ugoira: false };
   entry.pages.add(page);
@@ -1094,6 +1102,16 @@ async function computeMediaStats() {
   return data;
 }
 
+/** 记一页的进度：更新当前 worker 的页码，并累加「本次完成页数」。 */
+function notePageProgress(pid, page, total) {
+  const task = queue.actives.get(String(pid));
+  if (task) {
+    task.currentPage = page;
+    task.totalPages = total;
+  }
+  queue.pagesDone += 1;
+}
+
 /** 所有任务完成后统一记额度，作品和单页不再各记一套。 */
 async function bumpQuota({ files = 0, bytes = 0 } = {}) {
   if (!state.guard) return;
@@ -1103,8 +1121,31 @@ async function bumpQuota({ files = 0, bytes = 0 } = {}) {
 function queueSnapshot() {
   const actives = [...queue.actives.values()];
 
+  // 待下载页数：作品任务按「还缺几页」算，单页任务按 1 页算。
+  // 只读映射与索引，不 stat 磁盘，轮询开销可以忽略。
+  let pendingPages = 0;
+  for (const task of queue.pending) {
+    if (task.page !== undefined) {
+      pendingPages += 1;
+      continue;
+    }
+    const record = state.byPid.get(String(task.pid));
+    if (!record) continue;
+    const stats = pageStats(record);
+    pendingPages += Math.max(0, stats.total - stats.have);
+  }
+
   return {
     pending: queue.pending.length,
+    pendingPages,
+    pagesDone: queue.pagesDone,
+    // 一个 worker 一行：pid + 当前页（0-based，前端显示时 +1）
+    workers: actives.map((task) => ({
+      pid: task.pid,
+      page: task.currentPage ?? task.page ?? null,
+      total: task.totalPages ?? null,
+      mode: task.mode ?? 'first',
+    })),
     active: actives[0]?.pid ?? null,
     activeCount: actives.length,
     // 只回作品 pid：卡片上的「下载中」角标要用，单页任务不算作品在下载
@@ -1319,7 +1360,7 @@ async function runSyncJob(channels, { full, dryRun }) {
  * 所以一个已经用 first 下过的作品，遇到 full 请求时仍然要再排一次；
  * 反过来 full 下完的作品，再收到 first 请求直接忽略。
  */
-function enqueue(pids, { mode = 'first', priority = false } = {}) {
+function enqueue(pids, { mode = 'first', priority = false, retryFailed = false } = {}) {
   // 守卫拦着的时候一个都不放行，前端据此显示提示
   if (state.guard) {
     const g = state.guard.status();
@@ -1329,12 +1370,21 @@ function enqueue(pids, { mode = 'first', priority = false } = {}) {
 
   const wants = (m) => (m === 'full' ? 'full' : 'first');
 
-  // 某个 pid 是否已经满足了这次请求的范围
+  /**
+   * 某个 pid 是否已经满足了这次请求的范围。
+   *
+   * 只看磁盘实况，不看 queue.done —— done 只说明「跑过一次」，
+   * 中途失败的 full 任务也会被记成 full，导致缺页的作品再也进不了队。
+   */
   const satisfied = (pid) => {
-    if (queue.failed.has(pid)) return true;
-    if (!queue.done.has(pid)) return false;
-    if (wants(mode) === 'first') return true; // 只下首张，下过一次就够
-    return (queue.doneMode.get(pid) ?? 'first') === 'full';
+    if (!retryFailed && queue.failed.has(pid)) return true;
+    const record = state.byPid.get(pid);
+    if (!record) return false;
+
+    const stats = pageStats(record);
+    const hasDesc = Boolean(record.description) || descCache.has(pid) || record.type === 'novel';
+    if (wants(mode) === 'first') return stats.have > 0 && hasDesc;
+    return stats.have >= stats.total && hasDesc;
   };
 
   let added = 0;
@@ -1354,6 +1404,7 @@ function enqueue(pids, { mode = 'first', priority = false } = {}) {
       continue;
     }
 
+    if (retryFailed) queue.failed.delete(pid);
     if (satisfied(pid)) continue;
 
     // 重新入队意味着它现在算「未完成」—— 之前可能只用 first 下过首张
@@ -3044,7 +3095,7 @@ async function handleApi(req, res, url) {
       pids.push(record.pid);
     }
 
-    const { added, blocked } = enqueue(pids, { mode: wantMode });
+    const { added, blocked } = enqueue(pids, { mode: wantMode, retryFailed: true });
     return sendJson(res, 200, {
       candidates: pids.length,
       added,

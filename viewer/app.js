@@ -2830,24 +2830,42 @@ function renderDownloadPanel(data) {
   `;
 
   const q = data.queue;
-  // 队列里作品任务和单页任务混在一起，计数只有一个 —— 不再区分「补页」
   const inFlight = inFlightCount(q);
+  // 计数按「页」走：一个 12 页的作品只下了首张，按作品算会说它完成
+  const pagesDone = Number(q.pagesDone) || 0;
+  const pendingPages = Number(q.pendingPages) || 0;
 
-  // 进度条按已完成 /（已完成 + 在飞）算
-  const base = q.processed + inFlight;
-  els.dlBar.style.width = `${base > 0 ? Math.round((q.processed / base) * 100) : 0}%`;
+  // 进度条按「已完成页 /（已完成页 + 待下载页）」算
+  const base = pagesDone + pendingPages;
+  els.dlBar.style.width = `${base > 0 ? Math.round((pagesDone / base) * 100) : 0}%`;
+
+  const lines = [];
+  // 休息中先说这件事，否则「没有进度」看着像卡住了
+  if (q.pacer?.paused) {
+    lines.push(`<div class="dl-line now">☾ 休息 ${formatCountdown(q.pacer.remainingMs)}</div>`);
+  }
+
+  // 一个 worker 一行：作品 ID + 第几页
+  for (const worker of q.workers ?? []) {
+    const page =
+      worker.page === null || worker.page === undefined
+        ? '取页…'
+        : `第 ${Number(worker.page) + 1}${worker.total ? `/${worker.total}` : ''} 页`;
+    lines.push(
+      `<div class="dl-line dl-worker">● ${escapeHtml(String(worker.pid))} · ${escapeHtml(page)}</div>`,
+    );
+  }
 
   const bits = [];
-  // 休息中先说这件事，否则「没有进度」看着像卡住了
-  if (q.pacer?.paused) bits.push(`<span class="now">☾ 休息 ${formatCountdown(q.pacer.remainingMs)}</span>`);
-  if (q.active) bits.push(`<span class="now">● ${q.active}</span>`);
-  if (q.pending > 0) bits.push(`队列 ${q.pending}`);
-  if (q.processed > 0) bits.push(`本次完成 ${q.processed} 项`);
+  if (pendingPages > 0) bits.push(`队列 ${pendingPages} 页`);
+  if (pagesDone > 0) bits.push(`本次完成 ${pagesDone} 页`);
   if (q.failedCount > 0) bits.push(`失败 ${q.failedCount}`);
-  els.dlMeta.innerHTML = bits.length ? bits.join(' · ') : '队列空闲';
+  if (bits.length) lines.push(`<div class="dl-line">${bits.join(' · ')}</div>`);
+
+  els.dlMeta.innerHTML = lines.length ? lines.join('') : '队列空闲';
 
   els.queueState.classList.toggle('busy', Boolean(inFlight));
-  els.queueState.textContent = inFlight ? `队列 ${inFlight}` : '';
+  els.queueState.textContent = inFlight ? `队列 ${pendingPages || inFlight} 页` : '';
 
   els.dlAll.disabled = inFlight > 0;
   const anyFirstMissing = data.sources.some((s) => (s.firstMissing ?? 0) > 0);

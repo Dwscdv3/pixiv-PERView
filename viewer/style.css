@@ -701,6 +701,18 @@ body {
 
 .dl-media-row.warn b { color: #e0a100; }
 
+/* 队列里一个 worker 一行，pid 与页码都要能看清 */
+.dl-line { line-height: 1.6; }
+
+.dl-line.now { color: var(--text); }
+
+.dl-worker {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
 .dl-meta .now { color: var(--accent); }
 
 .dl-actions {

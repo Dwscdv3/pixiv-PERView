@@ -293,6 +293,9 @@ async function downloadOneInner(client, record, ctx) {
     const stat = await fs.stat(target);
     result.finalBytes += stat.size;
     result.files.push(target);
+
+    // 每落盘一页报一次，队列界面才能显示「第几页 / 共几页」
+    if (ctx.onPage) ctx.onPage(record.pid, index, pages.length);
   }
 
   return result;
@@ -314,6 +317,8 @@ export async function downloadRecords(client, options) {
     imageLimiter,
     proxy,
     onProgress,
+    // 单页进度：作品任务里每写完一页回调一次，界面按「第几页 / 共几页」显示
+    onPage,
     tempDir,
     firstPageOnly = false,
   } = options;
@@ -356,6 +361,7 @@ export async function downloadRecords(client, options) {
           keepOriginal,
           dryRun,
           firstPageOnly,
+          onPage,
         });
 
         summary.ok += 1;
