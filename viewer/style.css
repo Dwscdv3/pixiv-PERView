@@ -1083,7 +1083,7 @@ body {
   font-size: 10px;
   padding: 1px 5px;
   border-radius: 4px;
-  background: var(--panel-2);
+  background: rgba(255, 255, 255, .08);
   color: #9aa4b3;
   max-width: 100%;
   overflow: hidden;
@@ -1573,7 +1573,7 @@ body.right-open .edge-right { right: var(--side-right); }
 }
 
 .lb-panel .tag {
-  background: var(--panel-2);
+  background: rgba(255, 255, 255, .07);
   border-radius: 5px;
   padding: 2px 6px;
   font-size: 11px;
@@ -1596,8 +1596,8 @@ body.right-open .edge-right { right: var(--side-right); }
 .lb-btn {
   position: absolute;
   z-index: 3;
-  background: rgba(20, 24, 30, .72);
-  border: 1px solid rgba(255, 255, 255, .14);
+  background: rgba(20, 24, 30, .34);
+  border: 1px solid rgba(255, 255, 255, .2);
   color: #fff;
   width: 38px;
   height: 38px;
@@ -1674,7 +1674,7 @@ body.right-open .edge-right { right: var(--side-right); }
   font-size: 10px;
   padding: 2px 6px;
   border-radius: 5px;
-  background: var(--panel-2);
+  background: rgba(255, 255, 255, .08);
   color: #9aa4b3;
 }
 
