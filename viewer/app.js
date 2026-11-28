@@ -3193,13 +3193,6 @@ function formatBytes(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function formatTime(ms) {
-  if (!Number.isFinite(ms)) return '';
-  const d = new Date(ms);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 async function renderMediaBox(record, page) {
   const box = els.lbPanel.querySelector('[data-media-box]');
   if (!box) return;
@@ -3237,7 +3230,6 @@ async function renderMediaBox(record, page) {
     const quality = info.quality ? ` · 质量 ${info.quality}` : '';
     const saved = ratio === null ? '' : ` · 省 ${ratio}%`;
     lines.push(`压缩 avif · ${formatBytes(info.avifBytes)}${quality}${saved}`);
-    if (info.avifAt) lines.push(`压缩于 ${formatTime(info.avifAt)}`);
   }
   if (!lines.length) lines.push('本页还没有下载');
 
