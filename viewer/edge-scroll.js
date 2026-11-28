@@ -36,7 +36,8 @@
 
     // —— 作品大图 ——
     { sel: '#lbPages', side: 'left', z: 52 },
-    { sel: '.lb-panel', side: 'right', z: 52 },
+    // 详情面板自己不再滚动，滚的是里面的详情区（媒体条在外层，不参与）
+    { sel: '.lb-panel-body', side: 'right', z: 52 },
 
     // —— 小说阅读器 ——
     { sel: '#reader .rd-side', side: 'left', z: 62 },

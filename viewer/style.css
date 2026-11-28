@@ -1466,11 +1466,10 @@ body.right-open .edge-right { right: var(--side-right); }
   top: 0;
   bottom: 0;
   width: 340px;
-  /* 底部内边距交给媒体区自己处理：它要贴到面板最底边，留 24px 会露一条缝 */
-  padding: 52px 18px 0;
-  overflow-y: auto;
-  /* 纵向 flex：媒体区用 margin-top:auto 就能贴住面板底边，
-     内容超长时再由 sticky 接管（见 .media-box） */
+  padding: 0;
+  /* 面板自己不再滚动：里面分成「详情滚动区 + 底部媒体条」两块，
+     媒体条固定占高，详情在自己那块里滚，不会从媒体条底下穿过去 */
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: rgba(28, 33, 42, .62);
@@ -1481,10 +1480,19 @@ body.right-open .edge-right { right: var(--side-right); }
   line-height: 1.7;
 }
 
-/* 没有媒体区的记录（小说 / 失效）还是要有底部留白 */
-.lb-panel:not(:has(.media-box)) { padding-bottom: 24px; }
+/* 详情滚动区：顶部 52px 留给关闭按钮，底部留白由媒体条顶上来 */
+.lb-panel-body {
+  flex: 1 1 auto;
+  /* flex 子项默认 min-height:auto，不加这条 overflow 不会真的生效 */
+  min-height: 0;
+  overflow-y: auto;
+  padding: 52px 18px 18px;
+}
 
-.lb-panel:empty { display: none; }
+/* 没有媒体条的记录（小说 / 失效）补回底部留白 */
+.lb-panel:not(:has(.media-box)) .lb-panel-body { padding-bottom: 24px; }
+
+.lb-panel:not(:has(.lb-panel-body > *)) { display: none; }
 
 /* 左右浮层和底部信息条都压在半透明背景（甚至直接压在图上），
    统一加一层阴影，否则深色画面上的文字会糊成一片 */
@@ -1660,7 +1668,8 @@ body.right-open .edge-right { right: var(--side-right); }
 .lb-next { right: 352px; top: 50%; margin-top: -19px; }
 
 .lightbox:has(.lb-pages:empty) .lb-prev { left: 12px; }
-.lightbox:has(.lb-panel:empty) .lb-next { right: 12px; }
+/* 面板是否「有内容」看详情区：面板本身常驻着空的 body 与可能的媒体条 */
+.lightbox:not(:has(.lb-panel-body > *)) .lb-next { right: 12px; }
 
 /* ---------- 小说阅读器 ---------- */
 
@@ -1837,17 +1846,12 @@ body.right-open .edge-right { right: var(--side-right); }
   background: var(--line);
 }
 
-/* ---------- 详情面板：媒体版本（吸底） ---------- */
+/* ---------- 详情面板：媒体版本（独立的底部一条） ---------- */
 
 .media-box {
-  /* 贴在面板最底边：内容不满一屏时 margin-top:auto 推到底，
-     简介很长时 sticky 负责吸底。
-     底色完全交给面板本身，这里只留一条分界线 —— 不再叠一层遮罩，
-     否则会像贴了一块深色板子。 */
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
-  margin: auto -18px 0;
+  /* 面板的第二块区域，不参与上面那块滚动：固定占住底部，
+     内容再多也只会在自己这里溢出（正常不会），详情区让出高度 */
+  flex: 0 0 auto;
   padding: 10px 18px 16px;
   background: transparent;
   border-top: 1px solid rgba(255, 255, 255, .1);
@@ -2559,7 +2563,7 @@ body.bm-open { overflow: hidden; }
 .rd-side,
 .grid-wrap,
 .side-right,
-.lb-panel,
+.lb-panel-body,
 .rd-body,
 .dl-fails,
 .search-suggest,
@@ -2578,7 +2582,7 @@ body.bm-open { overflow: hidden; }
 .rd-side::-webkit-scrollbar,
 .grid-wrap::-webkit-scrollbar,
 .side-right::-webkit-scrollbar,
-.lb-panel::-webkit-scrollbar,
+.lb-panel-body::-webkit-scrollbar,
 .rd-body::-webkit-scrollbar,
 .dl-fails::-webkit-scrollbar,
 .search-suggest::-webkit-scrollbar,

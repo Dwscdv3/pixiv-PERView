@@ -222,7 +222,7 @@ for (const id of [
   'dlSummary', 'dlBar', 'dlMeta', 'dlMedia', 'dlAll', 'dlFirst', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
   'viewPopover', 'optRatio', 'optWidth', 'optWidthVal', 'optShowOwnTags', 'optShowTags',
   'optShowRating', 'optAutoDownload', 'optOverlayInfo', 'optReset',
-  'lightbox', 'lbStage', 'lbImage', 'lbPages', 'lbPanel',
+  'lightbox', 'lbStage', 'lbImage', 'lbPages', 'lbPanel', 'lbPanelBody',
   'lbClose', 'lbPrev', 'lbNext', 'lbCopy',
   'reader', 'rdCover', 'rdCoverBox', 'rdTitle', 'rdAuthor', 'rdTags', 'rdLink', 'rdBody', 'rdClose', 'rdEdit',
   'bmModal', 'bmClose', 'bmSub', 'bmThumb', 'bmWorkTitle', 'bmWorkAuthor', 'bmTagInput', 'bmTagEntry',
@@ -3222,14 +3222,22 @@ function renderInfoPanel(record) {
     html += `<div class="section">作品简介</div><div class="desc">${escapeHtml(record.description)}</div>`;
   }
 
-  // 媒体区固定在面板底部（sticky），滚动看简介时也一直能看到版本与体积
-  if (record.type !== 'novel' && record.status !== 'unavailable') {
-    html +=
-      '<div class="media-box" data-media-box>' +
-      '<div class="empty-note">读取中…</div></div>';
-  }
+  els.lbPanelBody.innerHTML = html;
 
-  els.lbPanel.innerHTML = html;
+  // 媒体条在详情滚动区之外：块常驻，换作品只换内容，
+  // 这样两块各自滚动，媒体条不会被简介盖住
+  let mediaBox = els.lbPanel.querySelector('[data-media-box]');
+  if (record.type !== 'novel' && record.status !== 'unavailable') {
+    if (!mediaBox) {
+      mediaBox = document.createElement('div');
+      mediaBox.className = 'media-box';
+      mediaBox.setAttribute('data-media-box', '');
+      els.lbPanel.appendChild(mediaBox);
+    }
+    mediaBox.innerHTML = '<div class="empty-note">读取中…</div>';
+  } else if (mediaBox) {
+    mediaBox.remove();
+  }
 
   // 星星在面板里是常驻的；记录不可编辑时才退化成只读展示
   if (editable) {
@@ -3524,7 +3532,7 @@ function availRect() {
   const H = els.lbStage.clientHeight;
 
   const left = els.lbPages && els.lbPages.childElementCount > 0 ? els.lbPages.offsetWidth : 0;
-  const right = els.lbPanel && els.lbPanel.childElementCount > 0 ? els.lbPanel.offsetWidth : 0;
+  const right = els.lbPanelBody && els.lbPanelBody.childElementCount > 0 ? els.lbPanel.offsetWidth : 0;
 
   return { W, H, left, right, width: Math.max(120, W - left - right), height: H };
 }
