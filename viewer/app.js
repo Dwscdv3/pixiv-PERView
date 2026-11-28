@@ -3160,7 +3160,6 @@ function renderInfoPanel(record) {
   if (record.type !== 'novel' && record.status !== 'unavailable') {
     html +=
       '<div class="media-box" data-media-box>' +
-      '<div class="media-title">媒体</div>' +
       '<div class="empty-note">读取中…</div></div>';
   }
 
@@ -3243,7 +3242,6 @@ async function renderMediaBox(record, page) {
   if (!lines.length) lines.push('本页还没有下载');
 
   box.innerHTML =
-    '<div class="media-title">媒体</div>' +
     '<div class="seg media-seg">' +
     `<button type="button" data-media-version="orig" class="${active === 'orig' ? 'on' : ''}">原图</button>` +
     `<button type="button" data-media-version="compressed" class="${active === 'compressed' ? 'on' : ''}">压缩</button>` +

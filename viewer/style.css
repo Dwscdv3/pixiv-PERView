@@ -1427,7 +1427,8 @@ body.right-open .edge-right { right: var(--side-right); }
   top: 0;
   bottom: 0;
   width: 340px;
-  padding: 52px 18px 24px;
+  /* 底部内边距交给媒体区自己处理：它要贴到面板最底边，留 24px 会露一条缝 */
+  padding: 52px 18px 0;
   overflow-y: auto;
   /* 纵向 flex：媒体区用 margin-top:auto 就能贴住面板底边，
      内容超长时再由 sticky 接管（见 .media-box） */
@@ -1440,6 +1441,9 @@ body.right-open .edge-right { right: var(--side-right); }
   font-size: 12px;
   line-height: 1.7;
 }
+
+/* 没有媒体区的记录（小说 / 失效）还是要有底部留白 */
+.lb-panel:not(:has(.media-box)) { padding-bottom: 24px; }
 
 .lb-panel:empty { display: none; }
 
@@ -1797,30 +1801,24 @@ body.right-open .edge-right { right: var(--side-right); }
 /* ---------- 详情面板：媒体版本（吸底） ---------- */
 
 .media-box {
-  /* 吸在面板底部：简介再长也不用往上滚去找版本信息。
-     负边距用来抵消 .lb-panel 的左右/底部内边距，让底色铺满整条 */
+  /* 贴在面板最底边：内容不满一屏时 margin-top:auto 推到底，
+     简介很长时 sticky 负责吸底。背景只加一层很淡的遮罩 + 模糊，
+     和面板本身一样透出后面的图，不糊成一块不透明的板子。 */
   position: sticky;
   bottom: 0;
   z-index: 2;
-  /* 上 auto：内容不满一屏时把媒体区推到最底；左右/下负边距让底色铺满面板 */
-  margin: auto -18px -24px;
+  margin: auto -18px 0;
   padding: 10px 18px 16px;
-  background: rgba(22, 26, 33, .94);
+  background: rgba(22, 26, 33, .32);
   border-top: 1px solid rgba(255, 255, 255, .08);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-}
-
-.media-title {
-  font-size: 11px;
-  color: var(--muted);
-  letter-spacing: 1px;
-  margin-bottom: 6px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 
 .media-seg {
   grid-template-columns: repeat(2, 1fr);
   margin-bottom: 8px;
+  background: rgba(0, 0, 0, .22);
 }
 
 .media-info {
@@ -1839,9 +1837,9 @@ body.right-open .edge-right { right: var(--side-right); }
 .media-actions button {
   flex: 1 1 auto;
   padding: 6px 8px;
-  border: 1px solid var(--line);
+  border: 1px solid rgba(255, 255, 255, .14);
   border-radius: 7px;
-  background: var(--panel-2);
+  background: rgba(255, 255, 255, .06);
   color: var(--text);
   font: inherit;
   font-size: 11px;
