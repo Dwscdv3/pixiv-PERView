@@ -16,7 +16,7 @@
 - ✅ **11.3** 界面设置搬到服务端 `data/viewer-settings.json` — `47eb9f1`（决定：不做 localStorage 迁移）
 - ✅ **13** 失效作品自动标记 + 四档细分 + 占位元数据修正 + D1 回归修复 — `48a3d9c` / `a20a4c3`
 - 🔶 **8** 全量改名：显示文案（bin 键 / 横幅 / bat 抬头 / description）已改完，**剩目录改名**（见第 8 条）
-- 🔶 **11** 启动改造：11.3 已完成，**剩 11.1 / 11.2 / 11.4 / 11.5**
+- 🔶 **11** 启动改造：11.1 / 11.2 / 11.3 / 11.5 已完成，**剩 11.4 的编译与实机验证**（源码已写好）
 - 🔶 **12** 本地请求塞车：三个错位已修，剩两件（见第 12 条）
 - ⏳ **10** README 重写：未做
 - 🕗 **14** 从网络补全失效作品数据：远期，可能不做
@@ -73,42 +73,33 @@
 
 ---
 
-## 11. 启动方式改造（剩余：11.1 / 11.2 / 11.4 / 11.5）
+## 11. 启动方式改造（剩余：11.4 编译与实机验证）
 
-背景事实：`viewer.bat` 有一条硬规矩——**bat 里不能出现中文**（cmd 用系统 ANSI 代码页，UTF-8 会乱码），
-中文输出一律交给 Node；全仓没有退出逻辑，关掉窗口后 node 进程还活着（孤儿问题，11.5 治它）。
+**已完成**
 
-### 11.1 只留一个启动器
+- ✅ **11.5 优雅退出**：三个触发源 = 控制台 SIGINT / stdin 一行 `shutdown` / stdin EOF（治孤儿进程）。
+  收尾顺序：停派新任务 → `pacer.skip()` → 等在途任务（上限 20s）→ `server.close()` → 打印 `[launch] bye`。
+  细节坑：**stdin 只在管道上监听**——Windows 匿名管道的 `fstat` 四个判断全是 false（mode 0x1），
+  `isFIFO()` 认不出来，改用排除法（TTY / 普通文件 / 字符设备 / 块设备 / socket 之外才算管道），
+  否则以空设备启动时 `end` 立刻触发，服务刚起来就自己退。
+- ✅ **11.2 launch 配置**：`launch.browser`（`edge-app` / `default` / `chrome-app` / `none`）+ `launch.port`
+  （默认 7788，占用自动 +1）；已进配置面板「启动」组（effect: restart）；`config.example.json` 补说明。
+  启动日志多一行机器可读握手 `[launch] url=…`，端口漂移后 launcher 不必自己拼。
+- ✅ **11.1 单一启动器**：`dollery.cmd`（纯 ASCII + CRLF）为唯一入口；删掉 `viewer.bat` / `sync.bat` /
+  `sync-full.bat` / `download.bat` / `status.bat`。`open-app.bat` + `open-app.mjs` 暂时保留 ——
+  等 11.4 托盘验证通过后一起删。
 
-- 目标：一个脚本同时起后端 + 前端，并改名。
-- 依赖已满足：第 7 条（前端同步）已落地，`sync.bat` 可以删；`download.bat` 已被右栏「全部下载」替代；
-  `status.bat` 的信息要在界面里找到对应展示（`/api/stats` 已有大部分）。
-- 名字：建议 ASCII（`dollery.cmd` / `start.cmd`）。中文文件名在 NTFS 上没问题，但 `chcp 65001` 和中文路径
-  混用是现成的坑，少一个变量少一次排查。
-- 文件内容必须保持纯 ASCII，中文提示一律由 Node 打印。
-- 若最终入口换成托盘 exe（见 11.4），用户双击的就是 `Dollery.exe`，**启动脚本可以一个都不留**；
-  仓库里只保留 `build-launcher.cmd` 用来编译（那是构建入口，不是启动入口）。
+### 11.4 托盘 GUI（源码已写，待编译验证）
 
-### 11.2 启动方式可配置
+`launcher/Dollery.cs` + `build-launcher.cmd` 已就位。托盘三动作：打开前端 / 查看标准输出 / 退出。
+图标即状态灯（橙 = 启动中、绿 = 就绪、红 = 异常）。退出走 stdin `shutdown` + 等 `[launch] bye`，30 秒超时才 Kill。
 
-`config.json` 增加 `launch` 段：
+**分工说明**：助手环境禁止调用 `csc.exe`，所以 `.cs` 源码和编译脚本由助手写，
+**编译与实机验证必须由用户执行**（双击 `build-launcher.cmd`）。
+验证通过后：删掉 `open-app.bat` / `open-app.mjs`，`dollery.cmd` 也可以不再作为主入口。
 
-```json
-"launch": {
-  "browser": "edge-app",
-  "open": true,
-  "port": 7788
-}
-```
-
-- `browser`：`edge-app`（现状，无地址栏，像原生程序）/ `default`（系统默认浏览器普通标签页，
-  Windows 用 `start "" url`，macOS `open`，Linux `xdg-open`）/ `chrome-app` / `none`（只起服务，用户自己开）。
-- `open: false` 与 `browser: none` 的区别要说清：前者是不自动打开但仍按 browser 记偏好，后者是彻底不管。
-  （二选一即可，别两个都留，容易歧义。）
-- `port`：现在 `BASE_PORT = 7788` 写死，占用时自动 +1，但用户无法指定。
-- 这块直接并进第 6 条的配置面板，加一个下拉就够，不要另立接口。
-
-### 11.4 托盘 GUI（Windows 优先）
+<details>
+<summary>11.4 原始设计与选型记录（留档）</summary>
 
 **需求**：Windows 上以托盘形式常驻，点一下能「打开前端 / 查看标准输出 / 退出」。
 VBS 只藏得住窗口，藏不住「日志没地方看」和「没法退出」这两个真问题；
@@ -124,66 +115,20 @@ VBS 只藏得住窗口，藏不住「日志没地方看」和「没法退出」�
 | Node 原生模块（`systray` 等） | npm + node-gyp | 小 | 为个图标引入 C++ 构建链，不值 |
 | 服务化（nssm / winsw） | 第三方 exe | 小 | 没有托盘，退出只能命令行 |
 
-**倾向 C# 单文件 + `/target:winexe`**：唯一能同时做到「无控制台、托管子进程、抓 stdout、三动作齐全」
-又不引入构建依赖的路子。`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` 每台 Windows 都有。
+**launcher 与 node 的契约**
+- launcher 起 node，接管 stdout / stderr / stdin；**不传 `--no-open`** ——
+  浏览器由 node 按 `launch.browser` 打开，双击 exe 就该看到界面，launcher 不重复实现浏览器选择。
+- node 起来后打印 `[launch] url=http://127.0.0.1:7788`；端口可能 +1，URL 必须由 node 给出。
+- 抓到这行才算启动成功；抓不到就当启动失败，图标标红 + 气泡里贴最后几行 stderr。
+- 退出：往子进程 stdin 写一行 `shutdown`，等 `bye`；30 秒不退才 `Kill`。正常路径不允许出现 `Kill`。
 
-**launcher 与 node 的契约**（这条是关键，别让两边互相猜）
+**浏览器由谁开**：node 按 `launch.browser` 打开，launcher 不重复实现一份浏览器选择逻辑
+（一个配置只有一个读法）。launcher 只负责「起进程 / 认握手 / 收输出 / 三动作」。
 
-- launcher 用 `--no-open` 起 node，接管 stdout / stderr。
-- node 起来后打印一行机器可读的握手：`[launch] url=http://127.0.0.1:7788`。
-  **端口可能因占用自动 +1，所以 URL 必须由 node 给出**，launcher 不许自己拼。
-- 抓到这行才算启动成功，然后按 `launch.browser` 决定怎么开（`default` = `Process.Start(url)`）；
-  抓不到就当启动失败，图标标红 + 气泡里贴最后几行 stderr。
-- 退出：往子进程 stdin 写一行 `shutdown`（见 11.5），等它自己退；30 秒不退才 `Kill` 兜底。
+**跨平台**：先只做 Windows；macOS / Linux 以后按需补。
 
-**三个动作**：打开前端（URL 来自握手行）；查看标准输出（环形缓冲 + `logs/viewer.log`，
-弹小窗实时 tail）；退出（stdin 指令，不提供 HTTP 接口）。
+</details>
 
-**跨平台**：先只做 Windows。launcher 职责卡死在「起进程 / 读握手行 / 收输出 / 三个动作」，
-接口留清楚即可；macOS（`NSStatusItem`）和 Linux（libappindicator）以后按需补。
-
-**要接受的代价**：多一个需要维护的 C# 文件；多一步编译（仓库放 `build-launcher.cmd`）。
-**分工说明**：助手环境禁止调用 `csc.exe`，所以 `.cs` 源码和编译脚本由助手写，
-**编译与实机验证必须由用户执行**（双击 `build-launcher.cmd`）。
-
-### 11.5 优雅退出（不加 HTTP 接口）
-
-**已定**：不新增 `/api/shutdown`。收尾走 `process.on` + 标准输入通道，托盘点「退出」不许硬杀。
-
-**三个触发源**
-- `SIGINT`：控制台里 Ctrl+C。现在没有 handler，是硬杀——队列里的任务会丢，日志可能断在半截。
-- **stdin 指令**：launcher 退出时写一行 `shutdown\n`；node 读 `process.stdin`，收到就走优雅退出。
-  零端口、零接口、跨平台。
-- **stdin EOF**：父进程被杀或崩溃，管道自动关闭，node 收到 `end` 跟着退。
-  这顺带治好孤儿问题：关掉窗口后 node 还在跑、端口一直占着。
-
-**为什么不能用「别的进程发 SIGINT」**：Windows 上 `process.kill(pid, 'SIGINT'/'SIGTERM')` 会被忽略，
-实际执行的是 `TerminateProcess`。原生路子 `GenerateConsoleCtrlEvent` 要 C# 侧 P/Invoke、
-独立进程组，还容易闪黑窗。**结论：SIGINT 只用于「自己在控制台按 Ctrl+C」，跨进程退出走 stdin。**
-
-**收尾顺序**（对着现有模块来）
-1. 停止领取新任务：`queue.running = false`；正在跑的迁移任务置 `stopRequested = true`。
-2. **解除 pacer 的等待**：`state.pacer.skip()`，让还没发出去的请求不再干等（否则「优雅退出」可能等几十分钟）。
-   只解除「等待」，**不打断已经在跑的任务**——正在压制的 `magick` 要让它写完，否则产出破图（见下）。
-3. 等极短的临界区落地：`tag-groups` / 书签编辑的原子写（tmp + rename），等 Promise 兑现即可。
-4. `server.close()`，让 `/api/*` 的连接自然结束。
-5. 打印 `[launch] bye`，让 launcher 确知是「软退」而不是崩溃。
-6. `process.exit(0)`。
-
-**退出时队列里剩下的任务**
-- 在途任务（最多 `QUEUE_CONCURRENCY` = 2 个）等它跑完，别打断——`downloadSinglePage` 用 magick 直接写目标
-  `.avif`（不是 tmp + rename），途中被杀会留下**截断的坏图**。
-- `pending` 里的任务直接丢弃，但要把数量打出来（`[launch] 丢弃 N 个待办`）。
-- **暂不做队列持久化**：重建成本很低（再点一次「全部下载」，已下的会跳过），持久化的版本兼容不划算。
-  以后批量经常几千条时，再考虑「快照式恢复」（只存 pid + mode）。
-- **启动时清空 `images/.tmp/`**：单页路径下载的原图不删，可能残留（每张几百 KB 到几 MB）。
-
-**握手而非秒表**
-- node 收到退出请求立刻打印 `[launch] shutting-down`，收尾完打印 `[launch] bye`。
-- launcher **等 `bye` 那一行**；兜底上限 30 秒，真到 30 秒还没 `bye` 才 `Kill`。
-- **正常路径不允许出现 `Kill`**，这条要写进注释里。
-
----
 
 ## 12. 本地请求「塞车」（剩余两件）
 
@@ -228,13 +173,86 @@ VBS 只藏得住窗口，藏不住「日志没地方看」和「没法退出」�
 
 ---
 
+## 15. LLM 翻译作品标题与简介
+
+**目标**：调用 LLM API 翻译作品的标题和简介，看不懂的日文/外文内容直接出译文。
+
+**核心要求**
+- **译文永久保留**：翻完写进本地记录（记录里加 `title_trans` / `caption_trans` 一类字段），
+  之后每次打开直接用缓存，绝不重复请求。原文更新时才考虑重翻（可按原文 hash 变化判断）。
+- **显示开关三档**：
+  1. 显示原文
+  2. 显示翻译
+  3. 原文和翻译按段落穿插
+- 穿插模式下，**翻译文本要加颜色**与原文区分（可参考收藏标签 `.own` 高亮的思路）。
+- 适用界面待定：卡片悬浮 / 详情查看器，动手前先定。
+
+**提供商**
+- **默认提供商：Google AI Studio 免费层级**（Gemma 模型，每日 14400 次请求，无需绑卡）。
+- 现有 `ai.*` 5 个占位字段（provider / baseUrl / apiKey / model / targetLang，配置面板「AI」组，
+  见 viewer/server.mjs 字段表）正好接上：provider 选项加 `google` 并设为默认；
+  `targetLang` 默认「简体中文」已有。openai / deepseek / anthropic / custom 保留可选。
+
+**实现要点**
+- 批量场景（上千条标题），必须走 guard / pacer 记账控节奏；简介可能超长，请求前截断。
+- 失效作品是占位元数据（`-----`），没有可翻内容，跳过。
+- 增量原则：只翻还没有译文的记录；翻译入口做在查看器，也可挂到同步完成后自动补翻（待定）。
+
+---
+
+## 16. 媒体双版本：原图 + 压缩（保留原图的新语义）
+
+**背景**：原来 `keepOriginal` 是「压完别删原图」，价值不大。改成双版本存储：
+**有原图就显示原图，没有才显示压缩版**；压缩变成一个可选、可重做的派生版本。
+
+**存储**
+- 原图：`images/orig/<pid>_p<n>.<ext>`。**扩展名不固定**（jpg / png / gif / webp…），
+  按实际下载结果记录，索引里存 `ext`，不靠猜、也不统一转格式。
+- 压缩版：`images/<pid>_p<n>.avif`（现状不动）。
+- 索引：`images/media.json` 记录每页的 `{ ext, quality, origBytes, avifBytes, origAt, avifAt }`；
+  启动时扫描目录校正。**现有 AVIF 一律按 quality=50 记账**（用户确认没改过全局质量）。
+
+**行为**
+- `download.keepOriginal` 开启后：新下载**只存原图，不压 AVIF**（"默认禁用压缩"）。
+- 打开作品默认**原图优先**；没有原图就用压缩版，不自动下载。
+- 详情面板加「原图 / 压缩」切换：**临时生效、不记忆**（退出详情就回到默认）。
+- 切换时缺哪一版就按需补：缺原图 → 去 pixiv 下原图；缺压缩 → 用原图压一份。
+- 支持**指定质量重新压缩**，前提是有原图（没有则先下原图再压）；写回索引的 quality。
+- 详情面板显示文件信息：格式与扩展名、体积与压缩比、压缩质量与时间。
+- 另设「批量补齐原图」按钮（手动触发）：给只有压缩版的作品逐个补原图，走 pacer / guard 记账。
+
+**存储清理（下一轮，先记着）**
+- 有压缩版时删除原图；没有压缩版时先压再删；直接彻底删除一个作品的全部媒体。
+- 删除要二次确认，并同步更新索引。
+
+---
+
+## 17. 右键菜单（网格封面 / 作品页大图 / 详情面板缩略图）
+
+- 三处共用一套菜单，**分组 + 分隔线**（复制类 / 文件类）。
+- **复制 PID**、**复制 pixiv 链接**、**复制图片（位图写入剪贴板）**、**复制本地文件路径**、
+  **在文件夹中显示**（`explorer /select`）、**复制作品信息**（标题 + 作者）。
+- 复制图片按**当前显示的版本**解码成 PNG 再写剪贴板（原图或压缩版）。
+- 后续可加：指定质量重压、删除媒体（等第 16 条的清理功能落地再进菜单）。
+
+---
+
+## 18. 多账号切换（不合并）
+
+- **数据隔离**：每账号一套 `data/<账号>/bookmarks-*.json`，切号即切数据。
+  现有数据要按当前账号归位一次（迁移脚本，一次性）。
+- **凭据仓库**：`.secrets/accounts.json` 存 `[{ name, cookie }]` + 当前选中项；
+  面板里可新增 / 重命名 / 删除账号。
+- **切换行为**：热换 cookie 与 userId（`PixivClient.setCredentials` 已支持）→ 重读数据 → 重建索引与缓存 →
+  页面自动刷新。**不重启服务**，也**不合并**多个账号的记录。
+- **userId 展示**：不再手填。右上角账号下拉显示头像、昵称、uid（数据来自 `/ajax/user/extra`）。
+
+---
+
 ## 待办零项（复核 / 确认类）
 
-- **配置面板 12 个标「暂未接入」的字段复核**：第 7 条已落地，凡同步会用到的都要改回 `live` 或 `restart`，
-  界面文案跟着换——`pageSize.*` / `maxPagesPerRun` / `includeNovels` / `bookmarkTags.*` /
-  `download.dir` / `download.keepOriginal`（`output.*` 仍只有命令行在用）。别忘了。
-- **`ai.*` 5 个字段**：面板里标「功能未实现」并锁住输入框（全仓无人读取，占位）。
-  `config.example.json` 里也没有 `ai` 段说明，与 `launch` 段（11.2）一起补进模板。
+- **`ai.*` 5 个字段**：已解锁并设为 `live`，provider 默认 `google`（Google AI Studio 免费层，Gemma，14400 次/日）。
+  目前还没有代码读它们，等第 15 条开工时接上。
 - **README**：由用户自己维护；第 10 条的免责/Credit 要不要写进去、什么时候写，先问。
 
 ---
@@ -255,13 +273,11 @@ VBS 只藏得住窗口，藏不住「日志没地方看」和「没法退出」�
 
 ## 通用注意
 
-- **配置项尽量热更新**（用户定的方向）：现在标「需重启」的（`proxy` / `intervalMs` / `userId` /
-  `cookie` / `cookieFile` / `download.imageIntervalMs`）以后都要往「立即生效」上靠：
-  - `intervalMs`、`imageIntervalMs` 好办 —— 给 `RateLimiter` 加 `applySettings()`，改字段即可；
-  - `proxy` 次之 —— 每次请求都从 client 的 agent 上取，可以重建 agent 而不重建 client；
-  - `cookie` / `userId` 要重建 client（连带限速器与 pacer 引用），改起来牵连多。
-  - 实在不好热改的，**等托盘 daemon（11.4/11.5）做好后自动重启后端**，不要让用户自己去点重启。
-    自动重启的前提是 11.5 的优雅退出能真的收尾干净（队列、原子写、pacer）。
+- **配置热更新（2026-11-28 已完成）**：除 `launch.port` 外全部即改即生效——
+  `proxy` / `cookie` / `cookieFile` / `userId` 热改 client（换 cookie 会丢 CSRF 缓存），
+  `intervalMs` / `download.imageIntervalMs` 热改限速器，pacer / 守卫 / 同步参数本来就在用时现读。
+  端口仍是唯一需要重启的项，保存后旧页面会自动轮询新端口并跳过去。
+  配置面板已去掉「暂未接入」「需重启」徽标，只留端口一项的「需重启」。
 - 改前端记得同步 `index.html` 里的 `app.js?v=` / `style.css?v=`。
 - 改 `viewer/server.mjs` 或 `src/*` 要重启查看器。
 - `config.example.json` 是给人抄的模板：`config.json` 结构有变动时要跟着更新。
