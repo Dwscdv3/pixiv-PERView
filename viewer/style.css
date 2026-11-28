@@ -1789,6 +1789,43 @@ body.right-open .edge-right { right: var(--side-right); }
   margin: 5px 6px;
   background: var(--line);
 }
+
+/* ---------- 详情面板：媒体版本 ---------- */
+
+.media-seg {
+  grid-template-columns: repeat(2, 1fr);
+  margin-bottom: 8px;
+}
+
+.media-info {
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.media-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.media-actions button {
+  flex: 1 1 auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.media-actions button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .toast.warn { border-color: rgba(224, 164, 88, .6); color: #f0d3a8; }
 
 @keyframes toast-in {

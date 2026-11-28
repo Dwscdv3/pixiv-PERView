@@ -56,11 +56,13 @@ import { withDefaults } from '../src/config.mjs';
 import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
 import { syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
+import { createMediaStore } from './media.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const IMAGES_DIR = path.join(ROOT, 'images');
 // 队列连续下载时复用同一个临时目录，由服务端负责生命周期
 const TMP_DIR = path.join(IMAGES_DIR, '.tmp');
+const ORIG_DIR = path.join(IMAGES_DIR, 'orig');
 const THUMB_DIR = path.join(ROOT, 'viewer', '.thumbs');
 const VIEWER_DIR = path.join(ROOT, 'viewer');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
@@ -103,6 +105,7 @@ const state = {
   guard: null, // 防封号守卫，见 src/guard.mjs
   pacer: null, // 请求节奏（随机长休息），见 src/pacer.mjs
   tagGroups: null, // 标签组，见 viewer/tag-groups.mjs
+  media: null, // 原图 / 压缩版的索引，见 viewer/media.mjs
   convert: null, // 正在跑的「组内标签批量转换」任务
   // 本次运行里新标成失效的 pid：前端靠它把卡片就地改成「已失效」，不用整页重载
   unavailable: new Set(),
@@ -432,6 +435,22 @@ async function scanImages() {
     }
   }
 
+  // 只有原图、还没压过的页也算「已下载」，否则界面会一直当成没图反复排队
+  let origNames = [];
+  try {
+    origNames = await fsp.readdir(ORIG_DIR);
+  } catch {
+    origNames = [];
+  }
+  for (const name of origNames) {
+    const match = name.match(/^(\d+)_p(\d+)\.([a-z0-9]+)$/i);
+    if (!match) continue;
+    const pid = match[1];
+    const page = Number(match[2]);
+    if (!index.has(pid)) index.set(pid, { pages: new Set(), ugoira: false });
+    index.get(pid).pages.add(page);
+  }
+
   return index;
 }
 
@@ -738,6 +757,27 @@ async function downloadByPid(pid, mode = 'full') {
     return { skipped: true, files: 0, filePaths: [] };
   }
 
+  /* 开了「保留原图」：新下载只存原图，不压 AVIF（第 16 条）。
+   * 压缩变成按需动作 —— 详情面板里切到压缩版时再压，质量用 avifQuality。 */
+  if (state.config?.download?.keepOriginal) {
+    const targetPages = mode === 'full' ? Array.from({ length: stats.total }, (_, i) => i) : [0];
+    let files = 0;
+    let bytes = 0;
+    const filePaths = [];
+
+    for (const page of targetPages) {
+      if (state.media?.resolve(key, page)?.origPath) continue;
+      const got = await downloadOriginalNow(key, page, { fast: false });
+      files += 1;
+      bytes += got.bytes;
+      filePaths.push(got.filePath);
+    }
+
+    void ensureDescription(key).catch(() => {});
+    if (files === 0) return { skipped: true, files: 0, filePaths: [] };
+    return { files, filePaths, finalBytes: bytes };
+  }
+
   const summary = await downloadRecords(state.client, {
     records: [record],
     outDir: IMAGES_DIR,
@@ -780,9 +820,10 @@ async function downloadByPid(pid, mode = 'full') {
  * 供大图翻页用：默认只下首张，翻到第 N 页时才走这里取那一页。
  * 和作品下载是同一条队列 —— 单页任务插到队首，所以不会被几千个批量任务堵住。
  */
-async function ensurePage(pid, page) {
-  const target = path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
-  if (await isFileUsable(target)) return target;
+async function ensurePage(pid, page, version = 'avif') {
+  const resolved = state.media?.resolve(pid, page);
+  if (version === 'orig' && resolved?.origPath) return resolved.origPath;
+  if (version !== 'orig' && resolved?.avifPath) return resolved.avifPath;
 
   const key = String(pid);
   const record = state.records.find((r) => String(r.pid) === key);
@@ -790,7 +831,7 @@ async function ensurePage(pid, page) {
   if (record.status === 'unavailable') return null;
   if (record.type === 'novel' || record.type === 'ugoira') return null;
 
-  return fetchPageNow(key, page);
+  return fetchPageNow(key, page, version);
 }
 
 /**
@@ -800,15 +841,18 @@ async function ensurePage(pid, page) {
  * 而用户正盯着它，界面会一直转圈。所以单页请求直接跑，只保留两件事：
  * 同一页的并发请求共享一个 Promise、以及额度记账（和队列 worker 里那份一致）。
  */
-async function fetchPageNow(pid, page) {
-  const jobKey = `${pid}#${page}`;
+async function fetchPageNow(pid, page, version = 'avif') {
+  const jobKey = `${pid}#${page}#${version}`;
   const existing = queue.pageJobs.get(jobKey);
   if (existing) return existing;
 
   const job = (async () => {
-    const { filePath, bytes } = await downloadPageNow(pid, page);
-    await bumpQuota({ files: 1, bytes });
-    return filePath;
+    const result =
+      version === 'orig'
+        ? await downloadOriginalNow(pid, page, { fast: true })
+        : await downloadPageNow(pid, page);
+    await bumpQuota({ files: 1, bytes: result.bytes });
+    return result.filePath;
   })()
     .catch(async (err) => {
       // 守卫拦截意味着整条队列都该停，不能只当这一页失败
@@ -866,7 +910,90 @@ async function downloadPageNow(pid, page) {
   } catch {
     /* 读不到大小就只记文件数 */
   }
+
+  state.media?.setCompressed(pid, page, {
+    quality: Number(state.config?.download?.avifQuality) || 50,
+    bytes,
+  });
+
   return { filePath, bytes };
+}
+
+const ORIG_CONTENT_TYPES = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+};
+
+function contentTypeOfPath(filePath) {
+  const ext = path.extname(filePath).slice(1).toLowerCase();
+  return ORIG_CONTENT_TYPES[ext] ?? CONTENT_TYPES[ext] ?? 'application/octet-stream';
+}
+
+function extensionOfUrl(url) {
+  try {
+    const ext = path.extname(new URL(url).pathname).slice(1).toLowerCase();
+    return ORIG_CONTENT_TYPES[ext] ? ext : 'jpg';
+  } catch {
+    return 'jpg';
+  }
+}
+
+/**
+ * 下载一页原图到 images/orig/。
+ *
+ * 原图扩展名以 pixiv 给的 URL 为准（jpg / png / gif 都可能），不统一转格式，
+ * 也不覆盖压缩版 —— 两版各存各的，界面上再决定给哪一版。
+ * fast=true 给「用户正盯着这一页」的补图用：不排后台队列、不等随机休息。
+ */
+async function downloadOriginalNow(pid, page, { fast = false } = {}) {
+  const pages = await state.client.ajax(
+    `/ajax/illust/${pid}/pages`,
+    { lang: 'zh' },
+    { bypassPacer: fast, fast },
+  );
+  if (!Array.isArray(pages) || !pages[page]) throw new Error(`第 ${Number(page) + 1} 页不存在`);
+
+  const url = pages[page].urls?.original;
+  if (!url) throw new Error(`第 ${Number(page) + 1} 页没有原图地址`);
+
+  const res = await state.imageLimiter.run(
+    () =>
+      httpsGetWithRetry(
+        url,
+        {
+          proxy: state.config?.proxy,
+          binary: true,
+          timeoutMs: 180000,
+          headers: {
+            Referer: 'https://www.pixiv.net/',
+            'User-Agent': state.client.userAgent,
+            Accept: 'image/*,*/*',
+          },
+        },
+        { retries: 0 },
+      ),
+    { bypassPacer: fast, fast },
+  );
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+
+  const ext = extensionOfUrl(url);
+  await fsp.mkdir(ORIG_DIR, { recursive: true });
+  const filePath = path.join(ORIG_DIR, `${pid}_p${page}.${ext}`);
+  await fsp.writeFile(filePath, res.buffer);
+
+  state.media?.setOriginal(pid, page, { ext, bytes: res.buffer.length });
+
+  const key = String(pid);
+  const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: false };
+  entry.pages.add(page);
+  state.imageIndex.set(key, entry);
+
+  void generateThumbLevels(key, page);
+  return { filePath, bytes: res.buffer.length, ext };
 }
 
 /** 所有任务完成后统一记额度，作品和单页不再各记一套。 */
@@ -1403,7 +1530,9 @@ async function ensureThumbSize(pid, page, size) {
   const target = path.join(THUMB_DIR, `${pid}_p${page}_${size}s.jpg`);
   if (fs.existsSync(target)) return target;
 
-  const source = path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
+  // 缩略图源：有压缩版用压缩版，只有原图就压原图 —— 双版本之后不能再假定 avif 一定在
+  const resolved = state.media?.resolve(pid, page);
+  const source = resolved?.avifPath ?? resolved?.origPath ?? path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
   if (!fs.existsSync(source)) return null;
 
   const jobKey = `${pid}_${page}_${size}s`;
@@ -2393,6 +2522,63 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+  /* ── 媒体版本（原图 / 压缩） ─────────────────────────────
+   * GET  /api/media/:pid/:page      两个版本各自的信息
+   * POST /api/media/original        按需补原图（缺就下）
+   * POST /api/media/compress        用原图重新压一份（可指定质量）
+   */
+  if (url.startsWith('/api/media/') && req.method === 'GET') {
+    const [pid, pageRaw] = url.split('?')[0].split('/').slice(3);
+    if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
+    const info = await state.media.info(pid, Number(pageRaw) || 0);
+    return sendJson(res, 200, info);
+  }
+
+  if (url === '/api/media/original' && req.method === 'POST') {
+    const body = await readBody(req);
+    const pid = String(body.pid ?? '').replace(/[^\d]/g, '');
+    const page = Math.max(0, Number(body.page) || 0);
+    if (!pid) return sendJson(res, 400, { error: '缺少 pid' });
+
+    const existing = state.media.resolve(pid, page);
+    if (existing.hasOriginal) return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+
+    const got = await downloadOriginalNow(pid, page, { fast: true });
+    await bumpQuota({ files: 1, bytes: got.bytes });
+    return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+  }
+
+  if (url === '/api/media/compress' && req.method === 'POST') {
+    const body = await readBody(req);
+    const pid = String(body.pid ?? '').replace(/[^\d]/g, '');
+    const page = Math.max(0, Number(body.page) || 0);
+    if (!pid) return sendJson(res, 400, { error: '缺少 pid' });
+
+    const quality = Math.min(
+      100,
+      Math.max(1, Number(body.quality) || Number(state.config?.download?.avifQuality) || 50),
+    );
+
+    const resolved = state.media.resolve(pid, page);
+    if (!resolved.hasOriginal) {
+      // 没有原图就压不了：压缩是派生动作，不能拿压缩版再压压缩版
+      return sendJson(res, 400, { error: '这一页没有原图，无法压缩' });
+    }
+
+    const target = path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
+    await runProcess('magick', [resolved.origPath, '-quality', String(quality), target]);
+
+    // 缩略图是按旧压缩版生成的，重建前先删掉，否则滑动时还是旧画质
+    for (const size of THUMB_SIZES) {
+      await fsp.rm(path.join(THUMB_DIR, `${pid}_p${page}_${size}s.jpg`), { force: true }).catch(() => {});
+    }
+    const stat = await fsp.stat(target).catch(() => null);
+    state.media.setCompressed(pid, page, { quality, bytes: stat?.size ?? 0 });
+    void generateThumbLevels(pid, page);
+
+    return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+  }
+
   /* ── 编辑收藏 ──────────────────────────────────────────────
    * 三个接口：本地选项、从 pixiv 读最新状态、保存。
    * 保存的顺序由 src/bookmark-edit.mjs 保证：写 pixiv 成功 → 改本地。
@@ -2867,11 +3053,23 @@ async function serveImage(req, res, url, kind) {
     }
   }
 
-  // 大图：本地没有就现下这一页（默认只下首张，翻页时才补）
+  // 大图：默认原图优先，没有原图才给压缩版；都没有就按配置现下
   try {
-    const original = await ensurePage(pid, page);
-    if (!original) return sendJson(res, 404, { error: '这一页拿不到（作品已失效或页数不存在）' });
-    return sendFile(res, original, 'image/avif', 'public, max-age=604800');
+    const resolved = state.media?.resolve(pid, page);
+    const want = searchParams(url).get('v'); // 'orig' | 'compressed' | null
+
+    if (want !== 'compressed' && resolved?.origPath) {
+      return sendFile(res, resolved.origPath, contentTypeOfPath(resolved.origPath), 'public, max-age=604800');
+    }
+    if (resolved?.avifPath) {
+      return sendFile(res, resolved.avifPath, 'image/avif', 'public, max-age=604800');
+    }
+
+    // 本地一版都没有：按 keepOriginal 决定下哪一版（want 只是「现在想看哪版」）
+    const version = want === 'orig' || (!want && state.config?.download?.keepOriginal) ? 'orig' : 'avif';
+    const filePath = await ensurePage(pid, page, version);
+    if (!filePath) return sendJson(res, 404, { error: '这一页拿不到（作品已失效或页数不存在）' });
+    return sendFile(res, filePath, contentTypeOfPath(filePath), 'public, max-age=604800');
   } catch (err) {
     return sendJson(res, 502, { error: err.message });
   }
@@ -3112,6 +3310,12 @@ function setupExitHandlers() {
 async function main() {
   await fsp.mkdir(THUMB_DIR, { recursive: true });
   await fsp.mkdir(TMP_DIR, { recursive: true });
+  await fsp.mkdir(ORIG_DIR, { recursive: true });
+
+  // 媒体索引要在读记录之前建好：下面的 scanImages 会用它的原图扩展名信息
+  state.media = createMediaStore(IMAGES_DIR, { log: (text) => console.log(`  [媒体] ${text}`) });
+  const mediaScan = await state.media.scan();
+  console.log(`  媒体索引：${mediaScan.entries} 页（含原图与压缩版）`);
 
   state.config = await loadConfig();
   setupExitHandlers();

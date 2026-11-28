@@ -2923,6 +2923,7 @@ const lb = {
   tx: 0,
   ty: 0,
   fitted: true, // 当前是否处于「适应可用区域」状态（双击时据此判断往哪切）
+  version: 'auto', // auto = 原图优先；'orig' / 'compressed' 是用户临时切到的版本
   dragging: false,
   moved: false,
   startX: 0,
@@ -2944,6 +2945,7 @@ async function openLightbox(record, card) {
 
   lb.record = record;
   lb.card = card;
+  lb.version = 'auto'; // 每次打开都回到「原图优先」，切换只在本次有效
   stripPid = null;
   lb.moved = false;
   lb.index = 0;
@@ -3143,6 +3145,13 @@ function renderInfoPanel(record) {
       .join('')}</div>`;
   }
 
+  // 媒体版本与文件信息：原图 / 压缩各自多大、什么格式、压过没有
+  if (record.type !== 'novel' && record.status !== 'unavailable') {
+    html +=
+      '<div class="section">媒体</div>' +
+      '<div class="media-box" data-media-box><div class="empty-note">读取中…</div></div>';
+  }
+
   if (record.url) {
     html += `<a class="pid-link" href="${escapeHtml(record.url)}" target="_blank" rel="noopener">pid ${escapeHtml(
       record.pid,
@@ -3164,9 +3173,172 @@ function renderInfoPanel(record) {
       (value) => setRating(record, value),
     );
   }
+
+  if (record.type !== 'novel') void renderMediaBox(record, lb.index);
+}
+
+/* ── 媒体版本（原图 / 压缩） ───────────────────────────── */
+
+/** 大图地址的版本参数：auto 时不带，交给服务端「原图优先」。 */
+function mediaQuery() {
+  if (lb.version === 'compressed') return '&v=compressed';
+  if (lb.version === 'orig') return '&v=orig';
+  return '';
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function formatTime(ms) {
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+async function renderMediaBox(record, page) {
+  const box = els.lbPanel.querySelector('[data-media-box]');
+  if (!box) return;
+
+  let info;
+  try {
+    info = await api(`/api/media/${record.pid}/${page}`);
+  } catch {
+    if (box.isConnected) box.innerHTML = '<div class="empty-note">读取失败</div>';
+    return;
+  }
+  // 等请求回来期间可能已经翻页或切走了
+  if (!box.isConnected || lb.record !== record || Number(lb.index) !== Number(page)) return;
+
+  const active = lb.version === 'compressed' ? 'compressed' : 'orig';
+  const ratio =
+    info.origBytes > 0 && info.avifBytes > 0
+      ? Math.max(0, Math.round((1 - info.avifBytes / info.origBytes) * 100))
+      : null;
+
+  const lines = [];
+  if (info.hasOriginal) {
+    lines.push(`原图 ${info.ext ?? ''} · ${formatBytes(info.origBytes)}`);
+  }
+  if (info.hasCompressed) {
+    const quality = info.quality ? ` · 质量 ${info.quality}` : '';
+    const saved = ratio === null ? '' : ` · 省 ${ratio}%`;
+    lines.push(`压缩 avif · ${formatBytes(info.avifBytes)}${quality}${saved}`);
+    if (info.avifAt) lines.push(`压缩于 ${formatTime(info.avifAt)}`);
+  }
+  if (!lines.length) lines.push('本页还没有下载');
+
+  box.innerHTML =
+    '<div class="seg media-seg">' +
+    `<button type="button" data-media-version="orig" class="${active === 'orig' ? 'on' : ''}">原图</button>` +
+    `<button type="button" data-media-version="compressed" class="${active === 'compressed' ? 'on' : ''}">压缩</button>` +
+    '</div>' +
+    `<div class="media-info">${lines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}</div>` +
+    '<div class="media-actions">' +
+    (info.hasOriginal
+      ? '<button type="button" data-media-action="compress">重新压缩…</button>'
+      : '<button type="button" data-media-action="original">下载原图</button>') +
+    '</div>';
+}
+
+/** 切版本：缺哪一版就按需补，补完再换图。只在本次打开内有效。 */
+async function switchMediaVersion(version) {
+  const record = lb.record;
+  if (!record) return;
+  const page = lb.index;
+
+  let info;
+  try {
+    info = await api(`/api/media/${record.pid}/${page}`);
+  } catch (err) {
+    toast(`读取媒体信息失败：${err.message}`, 'warn');
+    return;
+  }
+
+  if (version === 'orig' && !info.hasOriginal) {
+    toast('正在下载原图…');
+    try {
+      await api('/api/media/original', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pid: record.pid, page }),
+      });
+    } catch (err) {
+      toast(`原图下载失败：${err.message}`, 'warn');
+      return;
+    }
+  }
+
+  if (version === 'compressed' && !info.hasCompressed) {
+    if (!info.hasOriginal) {
+      toast('没有原图，无法压缩', 'warn');
+      return;
+    }
+    try {
+      await api('/api/media/compress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pid: record.pid, page }),
+      });
+    } catch (err) {
+      toast(`压缩失败：${err.message}`, 'warn');
+      return;
+    }
+  }
+
+  lb.version = version;
+  els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
+  void renderMediaBox(record, page);
+}
+
+async function compressWithQuality() {
+  const record = lb.record;
+  if (!record) return;
+  const page = lb.index;
+
+  const input = window.prompt('压缩质量（1–100，越高越清晰也越大）', '50');
+  if (input === null) return;
+  const quality = Number(input);
+  if (!Number.isFinite(quality) || quality < 1 || quality > 100) {
+    toast('质量要在 1–100 之间', 'warn');
+    return;
+  }
+
+  try {
+    await api('/api/media/compress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid: record.pid, page, quality }),
+    });
+    toast(`已按质量 ${Math.round(quality)} 重新压缩`);
+  } catch (err) {
+    toast(`压缩失败：${err.message}`, 'warn');
+    return;
+  }
+
+  lb.version = 'compressed';
+  els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
+  void renderMediaBox(record, page);
 }
 
 els.lbPanel.addEventListener('click', (event) => {
+  // 原图 / 压缩 切换（第 16 条）：缺哪版就按需补
+  const mediaVersion = event.target.closest('[data-media-version]');
+  if (mediaVersion) {
+    void switchMediaVersion(mediaVersion.dataset.mediaVersion);
+    return;
+  }
+
+  const mediaAction = event.target.closest('[data-media-action]');
+  if (mediaAction) {
+    if (mediaAction.dataset.mediaAction === 'original') void switchMediaVersion('orig');
+    else void compressWithQuality();
+    return;
+  }
   // 「编辑」按钮：改收藏标签 / 公开状态
   if (event.target.closest('[data-edit-bookmark]')) {
     openBookmarkEditor(lb.record);
@@ -3226,7 +3398,7 @@ function showLightboxPage() {
     els.lbImage.onerror = () => {
       // 这一页取不回来（作品失效/网络问题），保持画面不动，翻页仍然可用
     };
-    els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}`;
+    els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
     renderPageStrip(record, totalPages, page);
   } else {
     els.lbImage.onload = null;
