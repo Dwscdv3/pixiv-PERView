@@ -27,6 +27,7 @@
  * （列表按收藏时间倒序，所以一旦出现整页已知，后面只会更旧）。
  */
 import { httpsGetWithRetry, httpsRequestWithRetry } from './http.mjs';
+import { htmlToText } from './html-text.mjs';
 
 const ORIGIN = 'https://www.pixiv.net';
 
@@ -469,7 +470,8 @@ export function normalizeIllust(raw, bookmark, firstSeen) {
     pid,
     type: ILLUST_TYPE_LABEL[raw.illustType] ?? 'illust',
     title: raw.title ?? raw.illustTitle ?? '',
-    description: String(raw.description ?? '').replace(/\r\n/g, '\n').trim(),
+    // 接口给的是 HTML 片段（<br />、<a>、`&#44;` 这类实体），入库前统一转纯文本
+    description: htmlToText(raw.description),
     author: raw.userName ?? '',
     author_id: String(raw.userId ?? ''),
     published: raw.createDate ?? raw.uploadDate ?? '',
@@ -498,7 +500,8 @@ export function normalizeNovel(raw, bookmark, firstSeen) {
     pid,
     type: 'novel',
     title: raw.title ?? '',
-    description: String(raw.description ?? '').replace(/\r\n/g, '\n').trim(),
+    // 接口给的是 HTML 片段（<br />、<a>、`&#44;` 这类实体），入库前统一转纯文本
+    description: htmlToText(raw.description),
     author: raw.userName ?? '',
     author_id: String(raw.userId ?? ''),
     published: raw.createDate ?? raw.uploadDate ?? '',

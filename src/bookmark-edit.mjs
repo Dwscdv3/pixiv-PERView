@@ -34,6 +34,7 @@
  * 本地顺序会与网站上的真实顺序有偏差 —— 服务端不返回收藏时间戳，没有更好的办法。
  */
 import { readDocument, writeRecords } from './store.mjs';
+import { decodeHtmlEntities } from './html-text.mjs';
 import { applyRating, findRating } from './rating.mjs';
 
 /** Pixiv 的收藏标签上限，编辑页的 `data-limit` 也是 10。 */
@@ -47,14 +48,8 @@ const DEFAULT_BOOKMARK_TAGS = new Set(['未分類', '未分类', 'Unclassified',
 
 export const isDefaultBookmarkTag = (tag) => DEFAULT_BOOKMARK_TAGS.has(tag);
 
-function decodeEntities(text) {
-  return String(text)
-    .replace(/&quot;/g, '"')
-    .replace(/&#0?39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
-}
+// 网页里拿到的标签同样带实体，解码规则统一放在 html-text.mjs
+const decodeEntities = decodeHtmlEntities;
 
 /**
  * 标签用空格 / 逗号 / 顿号分隔 —— 和 Pixiv 旧版页面的输入习惯一致。

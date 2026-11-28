@@ -57,6 +57,7 @@ import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
 import { syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
 import { createMediaStore } from './media.mjs';
+import { htmlToText } from '../src/html-text.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const IMAGES_DIR = path.join(ROOT, 'images');
@@ -471,7 +472,10 @@ async function loadRecords() {
     }
     counts.set(source.key, document.records.length);
     for (const record of document.records) {
-      all.push({ ...record, source: source.key });
+      // 旧数据里的简介可能还带着 <br> 和 `&#44;` 这类实体（同步层以前没洗过），
+      // 载入时统一转成纯文本，内存里就只剩干净的文本
+      const description = record.description ? htmlToText(record.description) : record.description;
+      all.push({ ...record, description, source: source.key });
     }
   }
 
@@ -1875,20 +1879,15 @@ function scheduleDescSave() {
   }, 2000);
 }
 
-/** 简介里可能带 <br> 和 <a>，转成纯文本再给前端。 */
+/**
+ * 简介里可能带 <br>、<a> 和 `&#44;` 这类数字实体，转成纯文本再给前端。
+ *
+ * 具体规则在 src/html-text.mjs —— 同步层写库时用的是同一份实现，
+ * 否则「存的」和「显示的」两套清洗迟早会跑偏（原来就漏解数字实体，
+ * 前端 escape 一次之后 `&#44;` 就原样显示出来了）。
+ */
 function cleanDescription(raw) {
-  return String(raw ?? '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/p>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, '&')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return htmlToText(raw);
 }
 
 async function ensureDescription(pid) {
@@ -1926,11 +1925,33 @@ function applyDescCache() {
     if (record.description) continue;
     const cached = descCache.get(String(record.pid));
     if (cached) {
-      record.description = cached;
+      // 缓存是历次抓取的累积，早期版本写进去的还没洗过实体，回填时补一遍
+      record.description = htmlToText(cached);
       filled += 1;
     }
   }
   return filled;
+}
+
+/**
+ * 缓存是历次抓取的累积，早期版本写进去的简介还没解过数字实体（`&#44;` 之类）。
+ * 启动时统一洗一遍并落盘 —— 否则「缓存里的」和「接口新抓的」会长期是两套文本，
+ * 搜索、导出这些直读缓存的地方就会漏出标签。
+ */
+function sanitizeDescCache() {
+  let changed = 0;
+  for (const [pid, text] of descCache) {
+    const clean = htmlToText(text);
+    if (clean !== text) {
+      descCache.set(pid, clean);
+      changed += 1;
+    }
+  }
+  if (changed > 0) {
+    scheduleDescSave();
+    console.log(`简介缓存清洗 ${changed} 条。`);
+  }
+  return changed;
 }
 
 /** 作者头像：按需拉一次，存到 .thumbs/avatar-{uid}.jpg 永久复用。 */
@@ -2034,12 +2055,14 @@ function decorate(record) {
   const entry = state.imageIndex.get(String(record.pid));
   const pages = entry ? [...entry.pages].sort((a, b) => a - b) : [];
   const stats = pageStats(record);
+  // 载入时已经洗过了，这里再兜一层：运行期被改写的简介（编辑接口等）同样不能漏
+  const description = cleanDescription(record.description);
   return {
     id: record.id,
     pid: record.pid,
     type: record.type,
     title: record.title ?? '',
-    description: cleanDescription(record.description) === '-----' ? '' : cleanDescription(record.description),
+    description: description === '-----' ? '' : description,
     author: record.author ?? '',
     author_id: record.author_id ?? '',
     published: record.published ?? '',
@@ -3495,6 +3518,7 @@ async function main() {
   await loadRecords();
   await refreshIndex();
   await loadDescCache();
+  sanitizeDescCache();
   const filled = applyDescCache();
   if (filled > 0) console.log(`已从缓存回填 ${filled} 条简介。`);
 

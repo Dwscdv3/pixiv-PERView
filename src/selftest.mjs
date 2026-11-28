@@ -38,6 +38,7 @@ import { planTagConversion } from './tag-convert.mjs';
 import { normalizeGroups } from '../viewer/tag-groups.mjs';
 import { hasUsableMeta, isPlaceholderText } from './placeholder.mjs';
 import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
+import { decodeHtmlEntities, htmlToText } from './html-text.mjs';
 
 let passed = 0;
 const failures = [];
@@ -1000,6 +1001,47 @@ await test('迁移计划：只换组内成员，保留其它标签', () => {
   assert.deepEqual(items[0].after, ['A', 'x']);
   assert.deepEqual(items[1].after, ['A', 'x']);
   assert.equal(items[0].isPrivate, false);
+});
+
+await test('简介清洗：数字实体、标签、换行都按预期转换', () => {
+  // 用户实际遇到的那条：小说简介里的 &#44; 被 escape 成 &amp;#44; 原样显示了
+  assert.equal(htmlToText('宅男與Kigurumi扮演者&#44; 外加一位'), '宅男與Kigurumi扮演者, 外加一位');
+  assert.equal(htmlToText('a&#x2C;b'), 'a,b');
+  assert.equal(htmlToText('第一行<br />第二行'), '第一行\n第二行');
+  assert.equal(htmlToText('<a href="https://example.com">链接</a> 与 <b>粗体</b>'), '链接 与 粗体');
+  assert.equal(htmlToText('他说&#039;好&#039;'), "他说'好'");
+  assert.equal(htmlToText('&#128512;'), '\u{1F600}');
+  assert.equal(htmlToText('C++ &amp; Rust'), 'C++ & Rust');
+});
+
+await test('简介清洗：只解一层，字面实体不被连着解掉', () => {
+  assert.equal(htmlToText('&amp;lt;'), '&lt;');
+  assert.equal(htmlToText('&lt;b&gt;'), '<b>');
+});
+
+await test('简介清洗：不像标签的尖括号与未知实体都原样保留', () => {
+  assert.equal(htmlToText('I <3 you'), 'I <3 you');
+  assert.equal(htmlToText('&foo; 保持'), '&foo; 保持');
+  assert.equal(htmlToText('AT&T 与 &#xZZ;'), 'AT&T 与 &#xZZ;');
+  // 日式颜文字：尖括号里不是合法标签名，不能当标签剥掉
+  assert.equal(htmlToText('ありがとう<m(__)m>'), 'ありがとう<m(__)m>');
+  assert.equal(htmlToText('<(_ _)>'), '<(_ _)>');
+});
+
+await test('简介清洗：越界与代理区码点不转，别让 fromCodePoint 抛错', () => {
+  assert.equal(htmlToText('&#0;'), '&#0;');
+  assert.equal(htmlToText('&#xD800;'), '&#xD800;');
+  assert.equal(htmlToText('&#1114112;'), '&#1114112;');
+});
+
+await test('简介清洗：幂等，重复洗不会越洗越短', () => {
+  const once = htmlToText('第一行<br />宅男&#44; 第二行 &amp; 结束');
+  assert.equal(htmlToText(once), once);
+});
+
+await test('实体解码：无 & 的文本原样返回，不额外动空格', () => {
+  assert.equal(decodeHtmlEntities('  纯文本  '), '  纯文本  ');
+  assert.equal(decodeHtmlEntities('&nbsp;'), '\u00a0');
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

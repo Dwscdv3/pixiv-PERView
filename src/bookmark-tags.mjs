@@ -35,6 +35,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { decodeHtmlEntities } from './html-text.mjs';
 import { readRecords, writeRecords } from './store.mjs';
 
 const CACHE_FORMAT = 'pixiv-export/tags/1';
@@ -298,14 +299,8 @@ export async function applyBookmarkTags(filePath, map, meta = {}) {  const recor
  * 失败时返回 null，调用方保留原值而不是把标签清空。
  * ═══════════════════════════════════════════════════════════════ */
 
-function decodeEntities(text) {
-  return String(text)
-    .replace(/&quot;/g, '"')
-    .replace(/&#0?39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
-}
+// 同 bookmark-edit：实体解码只保留一份实现
+const decodeEntities = decodeHtmlEntities;
 
 /** 标签用空格 / 逗号 / 顿号分隔；页面里会带尾随空格，必须 trim。 */
 function splitTagValue(raw) {
