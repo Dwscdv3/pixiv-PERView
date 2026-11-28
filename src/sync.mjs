@@ -41,6 +41,21 @@ import { diffRecords, readRecords, writeRecords } from './store.mjs';
 import { isPlaceholderText } from './placeholder.mjs';
 
 /**
+ * 简介的保全。
+ *
+ * 收藏列表接口几乎不返回 description（实测前 100 条只有 3 条非空，还都是失效
+ * 作品的占位符），真正的简介是按需从作品详情接口抓的。全量同步会用列表的新记录
+ * 整条替换旧记录，如果不把旧简介带过去，用户点开看过、已经落盘的简介就会被抹掉。
+ *
+ * 只补空值：列表接口偶尔给了非空简介时仍然以它为准。
+ */
+function keepDescription(incoming, previous) {
+  if (!previous?.description) return incoming;
+  if (incoming.description) return incoming;
+  return { ...incoming, description: previous.description };
+}
+
+/**
  * 失效作品的元数据保全。
  *
  * 作品被删之后，收藏接口会把整条记录的文本字段换成一套占位值
@@ -50,9 +65,10 @@ import { isPlaceholderText } from './placeholder.mjs';
  * 只对 `status: 'unavailable'` 的记录生效；正常作品照旧以服务端为准。
  */
 export function keepPreviousMeta(incoming, previous) {
-  if (!previous || incoming.status !== 'unavailable') return incoming;
+  const carried = keepDescription(incoming, previous);
+  if (!previous || carried.status !== 'unavailable') return carried;
 
-  const out = { ...incoming };
+  const out = { ...carried };
 
   for (const key of ['title', 'description', 'author', 'tags']) {
     if (isPlaceholderText(out[key]) && !isPlaceholderText(previous[key])) out[key] = previous[key];

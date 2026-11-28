@@ -472,10 +472,7 @@ async function loadRecords() {
     }
     counts.set(source.key, document.records.length);
     for (const record of document.records) {
-      // 旧数据里的简介可能还带着 <br> 和 `&#44;` 这类实体（同步层以前没洗过），
-      // 载入时统一转成纯文本，内存里就只剩干净的文本
-      const description = record.description ? htmlToText(record.description) : record.description;
-      all.push({ ...record, description, source: source.key });
+      all.push({ ...record, source: source.key });
     }
   }
 
@@ -1386,7 +1383,7 @@ function enqueue(pids, { mode = 'first', priority = false, retryFailed = false }
     if (!record) return false;
 
     const stats = pageStats(record);
-    const hasDesc = Boolean(record.description) || descCache.has(pid) || record.type === 'novel';
+    const hasDesc = hasDescription(pid, record);
     if (wants(mode) === 'first') return stats.have > 0 && hasDesc;
     return stats.have >= stats.total && hasDesc;
   };
@@ -1423,7 +1420,7 @@ function enqueue(pids, { mode = 'first', priority = false, retryFailed = false }
     }
 
     const stats = pageStats(record);
-    const hasDesc = Boolean(record.description) || descCache.has(pid) || record.type === 'novel';
+    const hasDesc = hasDescription(pid, record);
 
     if (wants(mode) === 'first') {
       // 只下首张：已经有任意一页就不用再下；但简介缺了仍要走一趟
@@ -1851,32 +1848,75 @@ async function ensureNovel(pid) {
  * 收藏列表接口虽然也带 description 字段，但实测前 100 条里只有 3 条非空，
  * 而且都是失效作品的 "-----" 占位符。真正的简介在 /ajax/illust/{pid} 里。
  *
- * 逐个补全要 1.5 万次请求（约 8.5 小时），所以改成按需：你打开哪个作品才抓哪个，
- * 结果存进 .cache/descriptions.json，下次直接命中。
+ * 逐个补全要 1.5 万次请求（约 8.5 小时），所以改成按需：你打开哪个作品才抓哪个。
+ * 简介是作品数据而不是缓存 —— 它没法从别的字段算出来，丢了就只能重新向 pixiv 要，
+ * 所以抓到的值直接写进 data/ 里的记录，不另存一份 .cache。
  */
-const DESC_CACHE = path.join(ROOT, '.cache', 'descriptions.json');
-let descCache = new Map();
+const pendingDescPids = new Set();
 let descSaveTimer = null;
 
-async function loadDescCache() {
-  try {
-    descCache = new Map(Object.entries(JSON.parse(await fsp.readFile(DESC_CACHE, 'utf8'))));
-  } catch {
-    descCache = new Map();
-  }
+/** 抓过但确实没有简介的作品（作者没写）。只在内存里记，重启后重新确认一轮。 */
+const descEmpty = new Set();
+
+/** 这条记录算不算「简介已经有着落」：有内容，或者已经确认过确实没有。 */
+function hasDescription(pid, record) {
+  if (record?.description) return true;
+  if (record?.type === 'novel') return true;
+  return descEmpty.has(String(pid));
 }
 
-function scheduleDescSave() {
+/** 简介改了就攒着，1.5 秒后批量写回，免得每抓一条都重写几 MB 的数据文件。 */
+function queueDescriptionSave(pid) {
+  pendingDescPids.add(String(pid));
   if (descSaveTimer) return;
-  descSaveTimer = setTimeout(async () => {
+  descSaveTimer = setTimeout(() => {
     descSaveTimer = null;
+    void flushDescriptionSaves();
+  }, 1500);
+}
+
+/**
+ * 把攒下的简介写回 data/。
+ *
+ * 只动 description 一个字段，其余字段以文件里的为准 —— 收藏标签的编辑走的是
+ * 「读文件 → 改 → 写」，这里若拿内存整份覆盖，会把刚写进去的标签改动冲掉。
+ */
+async function flushDescriptionSaves() {
+  const pids = [...pendingDescPids];
+  pendingDescPids.clear();
+  if (pids.length === 0) return;
+
+  // 按来源分组，一个文件只读写一遍
+  const bySource = new Map();
+  for (const pid of pids) {
+    const record = state.byPid.get(pid);
+    if (!record?.source) continue;
+    if (!bySource.has(record.source)) bySource.set(record.source, new Set());
+    bySource.get(record.source).add(pid);
+  }
+
+  for (const [source, wanted] of bySource) {
+    const filePath = DATA_FILES[source];
+    if (!filePath) continue;
     try {
-      await fsp.mkdir(path.dirname(DESC_CACHE), { recursive: true });
-      await fsp.writeFile(DESC_CACHE, JSON.stringify(Object.fromEntries(descCache)), 'utf8');
-    } catch {
-      /* 缓存写失败不影响阅读 */
+      const doc = await readDocument(filePath);
+      let changed = 0;
+      for (const record of doc.records) {
+        const key = String(record.pid);
+        if (!wanted.has(key)) continue;
+        const current = state.byPid.get(key);
+        // 记录在这段时间里被同步移除了：别拿空值把文件里的简介抹掉
+        if (!current) continue;
+        const fresh = String(current.description ?? '');
+        if (String(record.description ?? '') === fresh) continue;
+        record.description = fresh;
+        changed += 1;
+      }
+      if (changed > 0) await writeRecords(filePath, doc.records, doc.meta);
+    } catch (err) {
+      console.warn(`简介写回 ${source} 失败: ${err.message}`);
     }
-  }, 2000);
+  }
 }
 
 /**
@@ -1892,16 +1932,12 @@ function cleanDescription(raw) {
 
 async function ensureDescription(pid) {
   const key = String(pid);
-  if (descCache.has(key)) return descCache.get(key);
-
-  const record = state.records.find((r) => String(r.pid) === key);
+  const record = state.byPid.get(key);
   if (!record) return '';
 
   // 小说和部分作品的简介在同步时就拿到了，不用再请求
-  if (record.description) {
-    descCache.set(key, record.description);
-    return record.description;
-  }
+  if (record.description) return record.description;
+  if (descEmpty.has(key)) return '';
 
   // 详情接口只对插画有效；小说走 /ajax/novel（正文那边已经带了）
   if (record.type === 'novel') return '';
@@ -1911,47 +1947,15 @@ async function ensureDescription(pid) {
   const body = await state.client.ajax(`/ajax/illust/${key}`, { lang: 'zh' }, { fast: true });
   const text = cleanDescription(body.illustComment ?? body.description ?? '');
 
-  descCache.set(key, text);
-  scheduleDescSave();
-  record.description = text;
+  if (text) {
+    record.description = text;
+    queueDescriptionSave(key);
+  } else {
+    // 空简介也是结论：记下来，别在每轮「全部下载」里反复请求同一个作品
+    descEmpty.add(key);
+  }
 
   return text;
-}
-
-/** 把缓存里的简介回填进内存记录，重启后也能直接显示。 */
-function applyDescCache() {
-  let filled = 0;
-  for (const record of state.records) {
-    if (record.description) continue;
-    const cached = descCache.get(String(record.pid));
-    if (cached) {
-      // 缓存是历次抓取的累积，早期版本写进去的还没洗过实体，回填时补一遍
-      record.description = htmlToText(cached);
-      filled += 1;
-    }
-  }
-  return filled;
-}
-
-/**
- * 缓存是历次抓取的累积，早期版本写进去的简介还没解过数字实体（`&#44;` 之类）。
- * 启动时统一洗一遍并落盘 —— 否则「缓存里的」和「接口新抓的」会长期是两套文本，
- * 搜索、导出这些直读缓存的地方就会漏出标签。
- */
-function sanitizeDescCache() {
-  let changed = 0;
-  for (const [pid, text] of descCache) {
-    const clean = htmlToText(text);
-    if (clean !== text) {
-      descCache.set(pid, clean);
-      changed += 1;
-    }
-  }
-  if (changed > 0) {
-    scheduleDescSave();
-    console.log(`简介缓存清洗 ${changed} 条。`);
-  }
-  return changed;
 }
 
 /** 作者头像：按需拉一次，存到 .thumbs/avatar-{uid}.jpg 永久复用。 */
@@ -3111,7 +3115,7 @@ async function handleApi(req, res, url) {
         if (stats.have > 0) continue;
       } else {
         // 页数补齐 + 简介齐全才算完成，只差其中一项也要入队
-        const hasDesc = Boolean(record.description) || descCache.has(pid);
+        const hasDesc = hasDescription(record.pid, record);
         if (isComplete(record) && hasDesc) continue;
       }
 
@@ -3453,7 +3457,14 @@ async function gracefulShutdown(reason) {
     console.log(`[launch] 还有 ${queue.actives.size} 个任务没跑完，等超时了，直接退`);
   }
 
-  // 4. 关服务器。keep-alive 连接可能连着不放，所以自己也压一个上限。
+  // 4. 简介攒在内存里还没落盘的先写掉，否则刚抓到的那几条会跟着进程一起没了
+  try {
+    await flushDescriptionSaves();
+  } catch {
+    /* 写不进去也不能挡着退出 */
+  }
+
+  // 5. 关服务器。keep-alive 连接可能连着不放，所以自己也压一个上限。
   await new Promise((resolve) => {
     const timer = setTimeout(resolve, 3000);
     server.close(() => {
@@ -3462,7 +3473,7 @@ async function gracefulShutdown(reason) {
     });
   });
 
-  // 5. 握手行：「软退」和「崩溃」在 launcher 那边必须能区分开
+  // 6. 握手行：「软退」和「崩溃」在 launcher 那边必须能区分开
   console.log('[launch] bye');
   process.exit(0);
 }
@@ -3517,10 +3528,6 @@ async function main() {
   console.log(`  收藏标签：同步时${state.config.bookmarkTags.enabled ? '会' : '不会'}抓取`);
   await loadRecords();
   await refreshIndex();
-  await loadDescCache();
-  sanitizeDescCache();
-  const filled = applyDescCache();
-  if (filled > 0) console.log(`已从缓存回填 ${filled} 条简介。`);
 
   state.tagGroups = createTagGroupStore(TAG_GROUPS_PATH, {
     log: (text) => console.log(`  [标签组] ${text}`),

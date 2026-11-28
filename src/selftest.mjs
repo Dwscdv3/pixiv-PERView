@@ -979,6 +979,22 @@ await test('同步：失效作品的占位值不覆盖本地真实元数据', ()
   assert.equal(keepPreviousMeta(alive, previous).title, '新标题');
 });
 
+await test('同步：列表接口的空简介不覆盖本地已抓到的简介', () => {
+  const previous = { pid: '1', status: '', title: '标题', description: '本地抓到的简介' };
+
+  // 全量同步的列表接口基本不给简介，不能拿空值把本地已落盘的抹掉
+  const listed = keepPreviousMeta({ pid: '1', status: '', title: '标题', description: '' }, previous);
+  assert.equal(listed.description, '本地抓到的简介');
+
+  // 接口真的给了简介时以它为准
+  const filled = keepPreviousMeta({ pid: '1', status: '', title: '标题', description: '接口新给的' }, previous);
+  assert.equal(filled.description, '接口新给的');
+
+  // 两边都没有就保持空，别凭空造值
+  const empty = keepPreviousMeta({ pid: '2', status: '', description: '' }, { pid: '2', status: '' });
+  assert.equal(empty.description, '');
+});
+
 await test('迁移计划：只换组内成员，保留其它标签', () => {
   const items = planTagConversion({
     records: [
