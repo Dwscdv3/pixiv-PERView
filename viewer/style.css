@@ -1802,17 +1802,16 @@ body.right-open .edge-right { right: var(--side-right); }
 
 .media-box {
   /* 贴在面板最底边：内容不满一屏时 margin-top:auto 推到底，
-     简介很长时 sticky 负责吸底。背景只加一层很淡的遮罩 + 模糊，
-     和面板本身一样透出后面的图，不糊成一块不透明的板子。 */
+     简介很长时 sticky 负责吸底。
+     底色完全交给面板本身，这里只留一条分界线 —— 不再叠一层遮罩，
+     否则会像贴了一块深色板子。 */
   position: sticky;
   bottom: 0;
   z-index: 2;
   margin: auto -18px 0;
   padding: 10px 18px 16px;
-  background: rgba(22, 26, 33, .32);
-  border-top: 1px solid rgba(255, 255, 255, .08);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: transparent;
+  border-top: 1px solid rgba(255, 255, 255, .1);
 }
 
 .media-seg {
