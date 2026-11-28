@@ -2645,9 +2645,21 @@ async function flushEnqueue() {
 
 let pollTimer = null;
 let idleTicks = 0;
+// 后端重启期间轮询会失败，这里退避重试，服务回来后自动接上（不用重开窗口）
+let pollRetry = 0;
+let pollRetryTimer = null;
+
+function schedulePollRetry() {
+  if (pollRetry >= 150) return; // 约 5 分钟后放弃，服务大概是真的关了
+  pollRetry += 1;
+  clearTimeout(pollRetryTimer);
+  pollRetryTimer = setTimeout(() => void pollQueue(), 1000 + Math.min(pollRetry * 400, 4000));
+}
 
 function startPolling() {
   if (pollTimer) return;
+  clearTimeout(pollRetryTimer);
+  pollRetry = 0;
   idleTicks = 0;
   pollTimer = setInterval(pollQueue, 1300);
   pollQueue();
@@ -2697,6 +2709,20 @@ async function refreshMediaStats(force = false) {
 async function pollQueue() {
   try {
     const snapshot = await api('/api/stats');
+
+    // 刚从「服务没起来」里恢复：把状态与列表重新拉一遍，别停在旧数据上
+    if (pollRetry > 0) {
+      console.debug(`[poll] 服务已恢复，之前重试了 ${pollRetry} 次`);
+      pollRetry = 0;
+      clearTimeout(pollRetryTimer);
+      loadState()
+        .then(() => {
+          reloadAll();
+          loadSidePanel();
+        })
+        .catch(() => {});
+    }
+
     applyQueueState(snapshot.queue);
     renderDownloadPanel(snapshot);
     void refreshMediaStats();
@@ -2729,6 +2755,7 @@ async function pollQueue() {
     }
   } catch {
     stopPolling();
+    schedulePollRetry();
   }
 }
 

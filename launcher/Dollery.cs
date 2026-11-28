@@ -64,6 +64,8 @@ namespace Dollery
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                // 让 UI 线程的漏网异常走 ThreadException（记日志），而不是直接弹崩溃框
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
 
                 using (var app = new LauncherContext())
                 {
@@ -97,6 +99,14 @@ namespace Dollery
         private ToolStripMenuItem exitItem;
         private LogForm logForm;
         private Process node;
+        // 上一代进程：只留引用，绝不 Dispose —— 它的异步读回调可能还在收尾，
+        // 释放掉再回调会抛 ObjectDisposedException，把整个启动器带走。
+        private Process retired;
+
+        // 事件处理器固定下来，重启时才能从旧进程上摘掉
+        private DataReceivedEventHandler stdoutHandler;
+        private DataReceivedEventHandler stderrHandler;
+        private EventHandler exitedHandler;
 
         private string url;
         // 打开方式跟 node 保持一致：启动时和配置改动时都会收到 [launch] browser= 这行
@@ -115,6 +125,15 @@ namespace Dollery
         public void Start()
         {
             Directory.CreateDirectory(Path.Combine(baseDir, "logs"));
+
+            // 任何线程上的漏网异常都先记进日志，别让托盘无声消失
+            stdoutHandler = (s, e) => { if (e.Data != null) SafeLine(e.Data); };
+            stderrHandler = (s, e) => { if (e.Data != null) SafeLine(e.Data); };
+            exitedHandler = (s, e) => SafeExited();
+
+            Application.ThreadException += (s, e) => AppendLog("[launcher] UI 线程异常：" + e.Exception);
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+                AppendLog("[launcher] 未捕获异常：" + e.ExceptionObject);
 
             openItem = new ToolStripMenuItem("打开前端", null, (s, e) => OpenFrontEnd()) { Enabled = false };
             logItem = new ToolStripMenuItem("查看标准输出", null, (s, e) => ShowLog());
@@ -144,14 +163,16 @@ namespace Dollery
             StartNode();
         }
 
-        private void StartNode()
+        /// <summary>
+        /// 起后端。openBrowser=false 用于「重启」：前端窗口已经开着，再开一个就是重复的。
+        /// 首次启动仍然让 node 按 launch.browser 自己打开。
+        /// </summary>
+        private void StartNode(bool openBrowser = true)
         {
             var psi = new ProcessStartInfo
             {
                 FileName = "node",
-                // 不传 --no-open：node 自己按 launch.browser 打开前端，
-                // 双击 exe 就该看到界面，而不是先去找托盘图标
-                Arguments = "viewer\\server.mjs",
+                Arguments = openBrowser ? "viewer\\server.mjs" : "viewer\\server.mjs --no-open",
                 WorkingDirectory = baseDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -163,9 +184,9 @@ namespace Dollery
             };
 
             node = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            node.OutputDataReceived += (s, e) => { if (e.Data != null) OnLine(e.Data); };
-            node.ErrorDataReceived += (s, e) => { if (e.Data != null) OnLine(e.Data); };
-            node.Exited += (s, e) => OnNodeExited();
+            node.OutputDataReceived += stdoutHandler;
+            node.ErrorDataReceived += stderrHandler;
+            node.Exited += exitedHandler;
 
             try
             {
@@ -181,6 +202,53 @@ namespace Dollery
             node.BeginOutputReadLine();
             node.BeginErrorReadLine();
             AppendLog("[launcher] 已启动 node，等待握手…");
+        }
+
+        /// <summary>旧进程退场：先摘监听、再取消异步读，绝不 Dispose（原因见 Restart 分支）。</summary>
+        private void RetireProcess(Process old)
+        {
+            if (old == null) return;
+            try
+            {
+                old.OutputDataReceived -= stdoutHandler;
+                old.ErrorDataReceived -= stderrHandler;
+                old.Exited -= exitedHandler;
+            }
+            catch
+            {
+                /* 已经释放也无所谓 */
+            }
+
+            try { old.CancelOutputRead(); } catch { /* 已结束 */ }
+            try { old.CancelErrorRead(); } catch { /* 已结束 */ }
+
+            // 保留引用：异步读回调可能还在收尾，对象被回收/释放会抛异常
+            retired = old;
+        }
+
+        private void SafeLine(string line)
+        {
+            try
+            {
+                OnLine(line);
+            }
+            catch (Exception ex)
+            {
+                // IO 线程上抛异常会直接带走进程，这里必须兜住
+                AppendLog("[launcher] 处理输出出错：" + ex.Message);
+            }
+        }
+
+        private void SafeExited()
+        {
+            try
+            {
+                OnNodeExited();
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[launcher] 处理退出事件出错：" + ex.Message);
+            }
         }
 
         private void OnLine(string line)
@@ -230,14 +298,16 @@ namespace Dollery
 
                 if (restartPending)
                 {
-                    // 重启：先把旧进程释放掉，再起一个新的；托盘保持启动中的状态
+                    // 重启：旧进程先摘监听再退场（不 Dispose），然后起新的；
+                    // 重启不再自动开浏览器，已经开着的窗口会自己重连。
                     restartPending = false;
                     AppendLog("[launcher] 后端已退出（码 " + code + "），重新启动");
-                    try { node.Dispose(); } catch { /* 已释放 */ }
+                    var old = node;
                     tray.Icon = TrayIcons.Starting;
                     tray.Text = "Dollery 启动中…";
                     restartItem.Enabled = false;
-                    StartNode();
+                    RetireProcess(old);
+                    StartNode(false);
                     return;
                 }
 
@@ -360,13 +430,13 @@ namespace Dollery
 
             if (node == null || node.HasExited)
             {
-                // 上次已经挂了：直接起一个新的，不用等
+                // 上次已经挂了：直接起一个新的，不用等；窗口没开的话手动点「打开前端」
                 ready = false;
                 openItem.Enabled = false;
                 restartItem.Enabled = false;
                 tray.Icon = TrayIcons.Starting;
                 tray.Text = "Dollery 启动中…";
-                StartNode();
+                StartNode(false);
                 return;
             }
 
