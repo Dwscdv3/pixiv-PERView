@@ -4649,13 +4649,12 @@ function renderConfig() {
       const rows = configUi.fields
         .filter((field) => field.group === group)
         .map((field) => {
+          // 只剩「真要重启」的项才挂标记（目前只有端口）；其余保存即生效，不再有徽标
           const hint = field.unavailable
             ? '<span class="cfg-effect">功能未实现</span>'
             : field.effect === 'restart'
               ? '<span class="cfg-effect">需重启</span>'
-              : field.effect === 'cli'
-                ? '<span class="cfg-effect" title="查看器还没接管这部分，现在只有命令行读它；把同步搬进界面之后就会变成即时生效">暂未接入</span>'
-                : '';
+              : '';
           const help = field.help ? `<div class="cfg-help">${escapeHtml(field.help)}</div>` : '';
           return (
             `<div class="cfg-row"><div class="cfg-label">${escapeHtml(field.label)}${hint}</div>` +
@@ -4734,9 +4733,13 @@ async function saveConfig() {
     configUi.original = new Map(configUi.fields.map((field) => [field.path, configBaseline(field)]));
     renderConfig();
 
+    // 端口改了以后服务要重启；旧页面先记下新端口，等它起来自动跳过去
+    const oldPort = Number(location.port || 80);
+    const newPort = Number(data.config?.launch?.port ?? oldPort);
+    if (newPort && newPort !== oldPort) watchServerMove(newPort);
+
     const parts = [];
     if (data.applied?.length) parts.push(`已生效：${data.applied.join('、')}`);
-    if (data.nextRun?.length) parts.push(`暂未接入界面（命令行在用）：${data.nextRun.join('、')}`);
     if (data.needsRestart?.length) parts.push(`需重启查看器：${data.needsRestart.join('、')}`);
     setConfigStatus(parts.join('；') || '已保存', data.needsRestart?.length ? 'warn' : 'ok');
   } catch (err) {
@@ -4787,7 +4790,43 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !els.cfgModal.hidden) els.cfgModal.hidden = true;
 });
 
+/* ── 端口搬家后自动跟过去 ───────────────────────────────
+ * 端口是唯一「改完要重启」的项。旧页面在服务重启期间会连不上，
+ * 所以保存时先把新端口记进 sessionStorage，轮询到它起来就跳过去；
+ * 如果页面在重启期间被刷新了，启动时接着看。
+ */
+function watchServerMove(port) {
+  const target = Number(port);
+  if (!target || target === Number(location.port || 80)) return;
+
+  sessionStorage.setItem('dollery:watchPort', String(target));
+  if (watchServerMove.timer) return; // 已经在看了
+
+  const root = `http://127.0.0.1:${target}/`;
+  watchServerMove.timer = setInterval(async () => {
+    const controller = new AbortController();
+    const abort = setTimeout(() => controller.abort(), 1500);
+    try {
+      // no-cors 只用来判断「端口起来没有」，响应内容不需要
+      await fetch(`${root}api/stats`, { mode: 'no-cors', cache: 'no-store', signal: controller.signal });
+    } catch {
+      return; // 还没起来，下次再试
+    } finally {
+      clearTimeout(abort);
+    }
+
+    clearInterval(watchServerMove.timer);
+    watchServerMove.timer = null;
+    sessionStorage.removeItem('dollery:watchPort');
+    location.replace(`${root}${location.hash || ''}`);
+  }, 2000);
+}
+
 (async function init() {
+  // 上次保存过新端口：先接着等它起来，再走正常启动流程
+  const pendingPort = sessionStorage.getItem('dollery:watchPort');
+  if (pendingPort) watchServerMove(Number(pendingPort));
+
   // 设置先到手再渲染。本地请求通常几毫秒，超过 120ms 才显示加载态，免得闪一下
   const bootTimer = setTimeout(() => document.body.classList.add('booting'), 120);
   try {

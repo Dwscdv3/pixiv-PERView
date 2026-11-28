@@ -156,28 +156,26 @@ async function loadConfig() {
  *   none    代码里还没有任何实现（AI 那组），面板里锁住
  */
 const CONFIG_FIELDS = [
-  // 常规
-  { path: 'proxy', group: '常规', label: '代理', type: 'url', effect: 'restart', def: 'http://127.0.0.1:7897', help: '所有出站请求都走它；写错不如留空' },
-  { path: 'intervalMs', group: '常规', label: '接口请求间隔（毫秒）', type: 'int', min: 0, max: 600000, step: 100, effect: 'restart', def: 2000 },
-  { path: 'userId', group: '常规', label: '账号 userId', type: 'string', effect: 'restart', help: '留空则启动时向 pixiv 询问' },
-  { path: 'cookie', group: '常规', label: 'Cookie', type: 'text', effect: 'restart', help: '留空则从 cookieFile 读' },
-  { path: 'cookieFile', group: '常规', label: 'Cookie 文件', type: 'path', effect: 'restart', def: '.secrets/cookies.txt' },
-  { path: 'includeNovels', group: '常规', label: '同步时包含小说', type: 'bool', effect: 'cli', def: true },
+  // 启动
+  { path: 'launch.browser', group: '启动', label: '打开方式', type: 'select', options: ['edge-app', 'default', 'chrome-app', 'none'], effect: 'live', def: 'edge-app', help: 'edge-app / chrome-app：无地址栏的应用窗口；default：系统默认浏览器；none：只起服务不打开。保存后托盘的「打开前端」也会立刻改用新模式' },
+  { path: 'launch.port', group: '启动', label: '端口（被占用时自动 +1）', type: 'int', min: 1024, max: 65535, effect: 'restart', def: 7788, help: '唯一需要重启的项；重启后旧页面会自动尝试跳到新端口' },
 
-  // 同步（命令行）
-  { path: 'pageSize.illust', group: '同步', label: '每页条数·插画', type: 'int', min: 1, max: 500, effect: 'cli', def: 100 },
-  { path: 'pageSize.novel', group: '同步', label: '每页条数·小说', type: 'int', min: 1, max: 500, effect: 'cli', def: 100 },
-  { path: 'maxPagesPerRun', group: '同步', label: '每次最多翻几页（0 = 不限）', type: 'int', min: 0, max: 100000, effect: 'cli', def: 0 },
-  { path: 'output.illustPublic', group: '同步', label: '输出·插画公开', type: 'path', effect: 'cli', def: 'data/bookmarks-illust.json' },
-  { path: 'output.illustPrivate', group: '同步', label: '输出·插画私密', type: 'path', effect: 'cli', def: 'data/bookmarks-illust-private.json' },
-  { path: 'output.novelPublic', group: '同步', label: '输出·小说公开', type: 'path', effect: 'cli', def: 'data/bookmarks-novel.json' },
-  { path: 'output.novelPrivate', group: '同步', label: '输出·小说私密', type: 'path', effect: 'cli', def: 'data/bookmarks-novel-private.json' },
+  // 常规
+  { path: 'proxy', group: '常规', label: '代理', type: 'url', effect: 'live', def: 'http://127.0.0.1:7897', help: '所有出站请求都走它；写错不如留空' },
+  { path: 'intervalMs', group: '常规', label: '接口请求间隔（毫秒）', type: 'int', min: 0, max: 600000, step: 100, effect: 'live', def: 2000, help: '安全范围：Powerful Pixiv Downloader 默认 1600ms，仍有用户触发 429；本项目默认 2000ms，低于 1000ms 风险明显上升，0 = 完全不限速（不建议）' },
+  { path: 'userId', group: '常规', label: '账号 userId', type: 'string', effect: 'live', help: '留空则启动时向 pixiv 询问；多账号切换落地后这一项会改成只读' },
+  { path: 'cookie', group: '常规', label: 'Cookie', type: 'text', effect: 'live', help: '留空则从 cookieFile 读；改完立即生效，并会清掉旧的 CSRF 缓存' },
+  { path: 'cookieFile', group: '常规', label: 'Cookie 文件', type: 'path', effect: 'live', def: '.secrets/cookies.txt' },
+
+  // 同步
+  { path: 'pageSize.illust', group: '同步', label: '每页条数·插画', type: 'int', min: 1, max: 500, effect: 'live', def: 100 },
+  { path: 'pageSize.novel', group: '同步', label: '每页条数·小说', type: 'int', min: 1, max: 500, effect: 'live', def: 100 },
+  { path: 'maxPagesPerRun', group: '同步', label: '每次最多翻几页（0 = 不限）', type: 'int', min: 0, max: 100000, effect: 'live', def: 0 },
 
   // 下载
-  { path: 'download.dir', group: '下载', label: '图片保存目录', type: 'path', effect: 'cli', def: 'images', help: '查看器固定读写 images/；这里只影响命令行的 download 命令' },
   { path: 'download.avifQuality', group: '下载', label: 'AVIF 质量', type: 'int', min: 1, max: 100, effect: 'live', def: 50 },
-  { path: 'download.imageIntervalMs', group: '下载', label: '图片请求间隔（毫秒）', type: 'int', min: 0, max: 600000, step: 100, effect: 'restart', def: 1000 },
-  { path: 'download.keepOriginal', group: '下载', label: '保留原图', type: 'bool', effect: 'cli', def: false, help: '查看器里的下载一律转换成 AVIF 后删除原图；这里只影响命令行' },
+  { path: 'download.imageIntervalMs', group: '下载', label: '图片请求间隔（毫秒）', type: 'int', min: 0, max: 600000, step: 100, effect: 'live', def: 1000, help: '参考：PPD 默认 150ms + 1 秒随机，Fanbox 版为每文件 1 秒；本项目 1000ms 已偏保守，低于 200ms 风险明显上升' },
+  { path: 'download.keepOriginal', group: '下载', label: '保留原图', type: 'bool', effect: 'live', def: false, help: '开启后新下载只存原图、不压 AVIF，显示时优先原图；已有压缩版的作品可在详情面板按需补原图' },
 
   // 节奏
   { path: 'pacer.enabled', group: '节奏', label: '启用随机长休息', type: 'bool', effect: 'live', def: true },
@@ -197,15 +195,14 @@ const CONFIG_FIELDS = [
   { path: 'guard.dailyByteLimit', group: '守卫', label: '每日字节上限（0 = 不限）', type: 'int', min: 0, max: 1e12, step: 1048576, effect: 'live', def: 0 },
 
   // 标签
-  { path: 'bookmarkTags.enabled', group: '标签', label: '同步时抓收藏标签', type: 'bool', effect: 'cli', def: true },
-  { path: 'bookmarkTags.cacheDir', group: '标签', label: '标签缓存目录', type: 'path', effect: 'cli', def: '.cache' },
+  { path: 'bookmarkTags.enabled', group: '标签', label: '同步时抓收藏标签', type: 'bool', effect: 'live', def: true, help: '几乎应该一直开着：关掉后新同步进来的作品就没有收藏标签' },
 
-  // AI（占位：目前没有任何代码读这几项，纯给以后留位置）
-  { path: 'ai.provider', group: 'AI', label: '服务商', type: 'select', options: ['openai', 'deepseek', 'anthropic', 'custom'], effect: 'none', def: 'openai', unavailable: true },
-  { path: 'ai.baseUrl', group: 'AI', label: '接口地址', type: 'url', effect: 'none', unavailable: true, help: '留空用服务商默认地址' },
-  { path: 'ai.apiKey', group: 'AI', label: 'API Key', type: 'text', effect: 'none', unavailable: true },
-  { path: 'ai.model', group: 'AI', label: '模型名称', type: 'string', effect: 'none', unavailable: true },
-  { path: 'ai.targetLang', group: 'AI', label: '翻译目标语言', type: 'string', effect: 'none', def: '简体中文', unavailable: true },
+  // AI（第 15 条 LLM 翻译用；provider 默认 Google AI Studio 免费层级）
+  { path: 'ai.provider', group: 'AI', label: '服务商', type: 'select', options: ['google', 'openai', 'deepseek', 'anthropic', 'custom'], effect: 'live', def: 'google' },
+  { path: 'ai.baseUrl', group: 'AI', label: '接口地址', type: 'url', effect: 'live', help: '留空用服务商默认地址；Google AI Studio 默认 https://generativelanguage.googleapis.com/v1beta' },
+  { path: 'ai.apiKey', group: 'AI', label: 'API Key', type: 'text', effect: 'live' },
+  { path: 'ai.model', group: 'AI', label: '模型名称', type: 'string', effect: 'live', help: '例如 gemma-3-27b-it；免费层每日 14400 次请求' },
+  { path: 'ai.targetLang', group: 'AI', label: '翻译目标语言', type: 'string', effect: 'live', def: '简体中文' },
 ];
 
 function configGet(obj, dotted) {
@@ -1985,9 +1982,13 @@ async function handleApi(req, res, url) {
     }
 
     await writeConfigFile(next);
-    state.config = next; // 运行时读 state.config 的地方（AVIF 质量、代理）立刻跟上
+    state.config = next; // 运行时读 state.config 的地方（AVIF 质量、同步参数）立刻跟上
 
+    /* 热应用：能改字段就生效的就地改，别让用户为了改个间隔去重启。
+     * 原则是「改不动的才需要重启」——现在只剩 launch.port（要重新监听）。 */
     const applied = [];
+    const touchedPaths = new Set(touched.map((field) => field.path));
+
     if (Object.keys(livePacer).length > 0 && state.pacer) {
       state.pacer.applySettings(livePacer);
       applied.push('节奏');
@@ -1996,15 +1997,55 @@ async function handleApi(req, res, url) {
       Object.assign(state.guard.settings, liveGuard);
       applied.push('守卫');
     }
-    if (touched.some((field) => field.path === 'download.avifQuality' || field.path === 'download.keepOriginal')) {
+
+    if (touchedPaths.has('proxy') && state.client) {
+      state.client.setProxy(next.proxy ?? '');
+      applied.push('代理');
+    }
+
+    if (touchedPaths.has('intervalMs') && state.client?.limiter) {
+      state.client.limiter.applySettings({ minIntervalMs: Number(next.intervalMs) || 0 });
+      applied.push('接口限速');
+    }
+
+    if (touchedPaths.has('download.imageIntervalMs') && state.imageLimiter) {
+      state.imageLimiter.applySettings({ minIntervalMs: Number(next.download?.imageIntervalMs) || 0 });
+      applied.push('图片限速');
+    }
+
+    // 凭据：cookie 为空时回到文件，和启动时的规则保持一致
+    if (touchedPaths.has('cookie') || touchedPaths.has('cookieFile') || touchedPaths.has('userId')) {
+      let cookie = next.cookie ?? '';
+      if (!cookie) {
+        const file = path.join(ROOT, next.cookieFile ?? '.secrets/cookies.txt');
+        try {
+          cookie = (await fsp.readFile(file, 'utf8')).trim();
+        } catch {
+          cookie = '';
+        }
+      }
+      state.client?.setCredentials({ cookie, userId: next.userId ?? '' });
+      applied.push('账号凭据');
+    }
+
+    // 打开方式是给托盘看的：补发一行握手，launcher 收到就换成新模式
+    if (touchedPaths.has('launch.browser')) {
+      console.log(`[launch] browser=${next.launch?.browser ?? 'edge-app'}`);
+      applied.push('打开方式');
+    }
+
+    if (
+      touchedPaths.has('download.avifQuality') ||
+      touchedPaths.has('download.keepOriginal')
+    ) {
       applied.push('下载');
     }
 
     return sendJson(res, 200, {
       config: next,
       applied,
+      // 只剩端口需要重启；检查逻辑留着，以后再加「改不动」的项不用动前端
       needsRestart: touched.filter((field) => field.effect === 'restart').map((field) => field.label),
-      nextRun: touched.filter((field) => field.effect === 'cli').map((field) => field.label),
     });
   }
 

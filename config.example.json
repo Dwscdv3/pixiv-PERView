@@ -45,5 +45,20 @@
   "bookmarkTags": {
     "enabled": true,
     "cacheDir": ".cache"
+  },
+
+  "_launch说明": "browser 决定前端怎么打开：edge-app / chrome-app 是无地址栏的应用窗口，default 是系统默认浏览器，none 只起服务不自动打开（自己访问 127.0.0.1:端口）。port 被占用时会自动往后找可用端口，实际地址看启动日志里的 [launch] url=。",
+  "launch": {
+    "browser": "edge-app",
+    "port": 7788
+  },
+
+  "_ai说明": "第 15 条（LLM 翻译）用。默认 Google AI Studio 免费层级：provider=google，model 填 gemma-3-27b-it 这类模型名，免费层每日 14400 次请求。baseUrl 留空即用官方地址，换别的服务商时再填。",
+  "ai": {
+    "provider": "google",
+    "baseUrl": "",
+    "apiKey": "",
+    "model": "",
+    "targetLang": "简体中文"
   }
 }

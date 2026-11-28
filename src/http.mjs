@@ -86,6 +86,24 @@ export class RateLimiter {
   }
 
   /**
+   * 运行时改参数：下一次排队的请求就按新值走，不用重启。
+   *
+   * 只改「接下来怎么等」，不动已经发出去的请求、也不清 nextAllowedAt ——
+   * 往回拉时间戳等于允许立刻连发，那正是限速要防的事。
+   */
+  applySettings({ minIntervalMs, jitterMs, fastIntervalMs } = {}) {
+    if (Number.isFinite(minIntervalMs)) {
+      this.minIntervalMs = Math.max(0, minIntervalMs);
+      // 快速通道不能比普通通道还慢，跟着上限收一收
+      this.fastIntervalMs = Math.min(this.fastIntervalMs, this.minIntervalMs);
+    }
+    if (Number.isFinite(jitterMs)) this.jitterMs = Math.max(0, jitterMs);
+    if (Number.isFinite(fastIntervalMs)) {
+      this.fastIntervalMs = Math.max(0, Math.min(fastIntervalMs, this.minIntervalMs));
+    }
+  }
+
+  /**
    * 后台车道：一条链，前面的任务没完就排着。
    *
    * @param {() => Promise<any>} task

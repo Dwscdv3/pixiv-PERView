@@ -78,6 +78,27 @@ export class PixivClient {
   }
 
   /**
+   * 运行中换代理。所有请求都现读 this.proxy，改字段就够，不用重建 client。
+   */
+  setProxy(proxy) {
+    this.proxy = proxy;
+  }
+
+  /**
+   * 运行中换身份（改配置面板 / 切账号都走这里）。
+   *
+   * cookie 一变必须丢掉 CSRF 缓存：token 跟 PHPSESSID 是同一个会话周期，
+   * 拿旧 token 去写收藏只会换来 400。
+   */
+  setCredentials({ cookie, userId } = {}) {
+    if (cookie !== undefined) {
+      this.cookie = normalizeCookie(cookie);
+      this.csrfToken = '';
+    }
+    if (userId !== undefined) this.userId = String(userId || '');
+  }
+
+  /**
    * 统一的 ajax 请求入口：限速由 limiter 统一管，这里不自己 sleep。
    *
    * bypassPacer 只给「用户手动触发、正盯着结果」的那一次用（点开大图翻页），

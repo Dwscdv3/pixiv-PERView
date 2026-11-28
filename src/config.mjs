@@ -66,6 +66,22 @@ export const DEFAULT_CONFIG = {
 
   // 请求节奏：攒够若干次请求就整队随机休息一段，模拟真人的使用习惯
   pacer: { ...DEFAULT_PACER },
+
+  // 启动方式：browser 决定用什么打开前端，port 是首选端口（占用时自动 +1）。
+  // 托盘 launcher（PLAN 11.4）也读这一份，不要再让它自己维护一套。
+  launch: {
+    browser: 'edge-app', // edge-app | default | chrome-app | none
+    port: 7788,
+  },
+
+  // LLM（第 15 条翻译用）：默认 Google AI Studio 免费层级（Gemma，14400 次/日）
+  ai: {
+    provider: 'google',
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    targetLang: '简体中文',
+  },
 };
 
 /**
@@ -91,5 +107,7 @@ export function withDefaults(raw) {
     bookmarkTags: { ...DEFAULT_CONFIG.bookmarkTags, ...(source.bookmarkTags ?? {}) },
     guard: { ...DEFAULT_CONFIG.guard, ...(source.guard ?? {}) },
     pacer: { ...DEFAULT_CONFIG.pacer, ...(source.pacer ?? {}) },
+    launch: { ...DEFAULT_CONFIG.launch, ...(source.launch ?? {}) },
+    ai: { ...DEFAULT_CONFIG.ai, ...(source.ai ?? {}) },
   };
 }
