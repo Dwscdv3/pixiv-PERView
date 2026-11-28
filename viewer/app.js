@@ -219,7 +219,7 @@ for (const id of [
   'btnFilter', 'filterPill', 'filterEnabled', 'filterBox', 'defaultFilter', 'filterSuggest',
   'grid', 'sentinel', 'guardBanner', 'guardText', 'guardResume',
   'pacerBanner', 'pacerText', 'pacerSkip',
-  'dlSummary', 'dlBar', 'dlMeta', 'dlAll', 'dlFirst', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
+  'dlSummary', 'dlBar', 'dlMeta', 'dlMedia', 'dlAll', 'dlFirst', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
   'viewPopover', 'optRatio', 'optWidth', 'optWidthVal', 'optShowOwnTags', 'optShowTags',
   'optShowRating', 'optAutoDownload', 'optOverlayInfo', 'optReset',
   'lightbox', 'lbStage', 'lbImage', 'lbPages', 'lbPanel',
@@ -2674,11 +2674,32 @@ function applyUnavailable(pids) {
   }
 }
 
+/** 原图 / 压缩的整体占用（下载管理里那三行）。统计要 stat 一万多个文件，服务端有 30 秒缓存。 */
+let mediaStatsAt = 0;
+
+async function refreshMediaStats(force = false) {
+  if (!force && Date.now() - mediaStatsAt < 30000) return;
+  mediaStatsAt = Date.now();
+
+  try {
+    const stats = await api('/api/media/stats');
+    els.dlMedia.hidden = false;
+    const savings = stats.savings === null ? '' : ` · 省 ${stats.savings}%`;
+    els.dlMedia.innerHTML =
+      `<div class="dl-media-row"><span>原图</span><b>${stats.originals.pages} 页 · ${formatBytes(stats.originals.bytes)}</b></div>` +
+      `<div class="dl-media-row"><span>压缩</span><b>${stats.compressed.pages} 页 · ${formatBytes(stats.compressed.bytes)}${savings}</b></div>` +
+      `<div class="dl-media-row${stats.missingOriginals ? ' warn' : ''}"><span>缺原图</span><b>${stats.missingOriginals} 页</b></div>`;
+  } catch {
+    // 统计失败不影响下载面板本身
+  }
+}
+
 async function pollQueue() {
   try {
     const snapshot = await api('/api/stats');
     applyQueueState(snapshot.queue);
     renderDownloadPanel(snapshot);
+    void refreshMediaStats();
     renderSync(snapshot.sync, snapshot.queue?.pacer);
     applyUnavailable(snapshot.unavailable);
 

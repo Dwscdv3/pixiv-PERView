@@ -915,6 +915,7 @@ async function downloadPageNow(pid, page) {
     quality: Number(state.config?.download?.avifQuality) || 50,
     bytes,
   });
+  mediaStatsCache.at = 0;
 
   return { filePath, bytes };
 }
@@ -986,6 +987,7 @@ async function downloadOriginalNow(pid, page, { fast = false } = {}) {
   await fsp.writeFile(filePath, res.buffer);
 
   state.media?.setOriginal(pid, page, { ext, bytes: res.buffer.length });
+  mediaStatsCache.at = 0; // 下载管理里的统计要跟着变
 
   const key = String(pid);
   const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: false };
@@ -1014,8 +1016,82 @@ async function compressPage(pid, page, quality) {
   const stat = await fsp.stat(target).catch(() => null);
   state.media.setCompressed(pid, page, { quality, bytes: stat?.size ?? 0 });
   void generateThumbLevels(pid, page);
+  mediaStatsCache.at = 0; // 统计缓存作废，右栏下次轮询就能看到新数字
 
   return target;
+}
+
+/**
+ * 原图 / 压缩版的整体统计（下载管理面板用）。
+ *
+ * 要算体积就得 stat 每一页，一万多个文件逐个来会明显卡，所以：
+ * 分批并发（每批 64）、结果缓存 30 秒，下载或压缩后主动作废。
+ */
+let mediaStatsCache = { at: 0, data: null };
+
+async function computeMediaStats() {
+  if (mediaStatsCache.data && Date.now() - mediaStatsCache.at < 30000) return mediaStatsCache.data;
+
+  async function scanDir(dir, pattern) {
+    const out = new Map(); // key -> bytes
+    let names = [];
+    try {
+      names = await fsp.readdir(dir);
+    } catch {
+      return out;
+    }
+
+    const matched = [];
+    for (const name of names) {
+      const match = name.match(pattern);
+      if (match) matched.push([`${match[1]}_p${match[2]}`, name]);
+    }
+
+    for (let i = 0; i < matched.length; i += 64) {
+      const slice = matched.slice(i, i + 64);
+      const stats = await Promise.all(
+        slice.map(([, name]) => fsp.stat(path.join(dir, name)).catch(() => null)),
+      );
+      slice.forEach(([key], index) => {
+        const stat = stats[index];
+        if (stat) out.set(key, stat.size);
+      });
+    }
+    return out;
+  }
+
+  const avif = await scanDir(IMAGES_DIR, /^(\d+)_p(\d+)\.avif$/);
+  const orig = await scanDir(ORIG_DIR, /^(\d+)_p(\d+)\.([a-z0-9]+)$/i);
+
+  let compressedBytes = 0;
+  for (const size of avif.values()) compressedBytes += size;
+  let originalBytes = 0;
+  for (const size of orig.values()) originalBytes += size;
+
+  // 压缩比只统计「两版都在」的页，否则拿不同页的总体积比出来的数字没意义
+  let bothAvif = 0;
+  let bothOrig = 0;
+  for (const [key, size] of avif) {
+    const origSize = orig.get(key);
+    if (origSize === undefined) continue;
+    bothAvif += size;
+    bothOrig += origSize;
+  }
+
+  let missingOriginals = 0;
+  for (const key of avif.keys()) {
+    if (!orig.has(key)) missingOriginals += 1;
+  }
+
+  const data = {
+    originals: { pages: orig.size, bytes: originalBytes },
+    compressed: { pages: avif.size, bytes: compressedBytes },
+    missingOriginals,
+    savings: bothOrig > 0 ? Math.max(0, Math.round((1 - bothAvif / bothOrig) * 100)) : null,
+  };
+
+  mediaStatsCache = { at: Date.now(), data };
+  return data;
 }
 
 /** 所有任务完成后统一记额度，作品和单页不再各记一套。 */
@@ -2545,10 +2621,15 @@ async function handleApi(req, res, url) {
   }
 
   /* ── 媒体版本（原图 / 压缩） ─────────────────────────────
+   * GET  /api/media/stats           两版各多少页、多大、还差多少原图
    * GET  /api/media/:pid/:page      两个版本各自的信息
    * POST /api/media/original        按需补原图（缺就下）
    * POST /api/media/compress        用原图重新压一份（可指定质量）
    */
+  if (url === '/api/media/stats' && req.method === 'GET') {
+    return sendJson(res, 200, await computeMediaStats());
+  }
+
   if (url.startsWith('/api/media/') && req.method === 'GET') {
     const [pid, pageRaw] = url.split('?')[0].split('/').slice(3);
     if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });

@@ -674,6 +674,33 @@ body {
   word-break: break-all;
 }
 
+/* 原图 / 压缩的整体占用：和下载进度同一栏，数字用等宽，扫一眼就能比 */
+.dl-media {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 4px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.7;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-media[hidden] { display: none; }
+
+.dl-media-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dl-media-row b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.dl-media-row.warn b { color: #e0a100; }
+
 .dl-meta .now { color: var(--accent); }
 
 .dl-actions {
