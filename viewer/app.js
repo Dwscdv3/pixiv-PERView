@@ -3661,22 +3661,22 @@ function renderInfoPanel(record) {
     // 「编辑」= 追加一段提示词再翻一次；「删除」只清译文，原文与图片都不动
     if (hasTranslation && canTranslate) {
       tools.push(
-        `<button type="button" class="icon-btn" data-trans-edit="${escapeHtml(
+        `<button type="button" class="trans-icon" data-trans-edit="${escapeHtml(
           record.pid,
         )}" title="追加提示词后重新翻译">${ICON_EDIT}</button>`,
       );
     }
     if (hasTranslation) {
       tools.push(
-        `<button type="button" class="icon-btn danger" data-trans-delete="${escapeHtml(
+        `<button type="button" class="trans-icon danger" data-trans-delete="${escapeHtml(
           record.pid,
         )}" title="只删除译文，原文与图片都不动">${ICON_TRASH}</button>`,
       );
     }
 
-    html += `<div class="section section-row"><span class="section-label">作品简介${
+    html += `<div class="section section-row trans-row"><span class="trans-label">作品简介${
       stale ? '<span class="trans-stale-dot" title="翻译之后原文又改过，建议点「重翻」">!</span>' : ''
-    }</span><span class="section-tools">${tools.join('')}</span></div>`;
+    }</span><span class="trans-tools">${tools.join('')}</span></div>`;
 
     html += descText || descTrans
       ? transCardHtml({

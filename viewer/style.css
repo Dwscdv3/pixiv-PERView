@@ -1570,7 +1570,10 @@ body.right-open .edge-right { right: var(--side-right); }
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  /* 简介行塞了切换、重翻和两个图标，字体渲染偏宽时宁可换行也不要裁掉 */
+}
+
+/* 只有简介行塞了切换、重翻和两个图标，字体渲染偏宽时才需要换行兜底 */
+.lb-panel .trans-row {
   flex-wrap: wrap;
   row-gap: 4px;
 }
@@ -2972,14 +2975,14 @@ body.booting::after {
 }
 
 /* 简介这一行的控件：三档切换（紧凑）+ 重翻 + 铅笔 + 垃圾桶，全塞进 340px */
-.section-tools {
+.trans-tools {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;
 }
 
-.section-label {
+.trans-label {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -3013,7 +3016,7 @@ body.booting::after {
   line-height: 1;
 }
 
-.icon-btn {
+.trans-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3027,12 +3030,12 @@ body.booting::after {
   cursor: pointer;
   transition: color .15s, border-color .15s, background .15s;
 }
-.icon-btn:hover {
+.trans-icon:hover {
   color: var(--accent);
   border-color: var(--accent);
   background: rgba(106, 169, 255, .12);
 }
-.icon-btn.danger:hover {
+.trans-icon.danger:hover {
   color: #e89090;
   border-color: rgba(232, 144, 144, .5);
   background: rgba(232, 144, 144, .08);
