@@ -119,40 +119,53 @@ const state = {
 /**
  * 下载队列。
  *
- * 队列里放的是「任务」，只有一种调度、一套计数：
- *   · 作品任务：{ key: pid, pid, mode }  —— mode=first 只下首张，full 补齐所有页
- *   · 单页任务：{ key: "pid#page", pid, page, resolve, reject }  —— 大图翻页时现取一页
+ * 队列里放的是「下载任务」，粒度是**一页**，不是一件作品：
+ *   · 页面任务 { key: "pid#p2#avif", kind:'page', pid, page, version }
+ *     version：'auto' 按配置决定存原图还是压缩版；'orig' / 'avif' 明确要哪一版
+ *   · 动图任务 { key: "pid#u", kind:'ugoira', pid } —— 只负责把 zip 下下来
  *
- * 前端滚动时会把「视口内且未下载」的作品扔进来，这里串行处理。串行是必须的：
- * 下载本身已经带着 2 秒接口限速和 1 秒图片限速，并发只会让两边互相抢配额。
+ * 这样「点开一件 12 页、只下了首张的作品」就变成 11 个任务，
+ * 进度、失败、去重全部按任务算 —— 不再有「作品级 done 标记把缺页盖住」这种坑。
  *
- * `queued` 是作品任务的去重表 —— 它同时覆盖「排队中」和「正在下载」，
- * 前端即使重复提交同一个 pid 也只会被接受一次。单页任务按 "pid#page" 去重，
- * 靠 `pageJobs` 里的 Promise 合并同一页的并发请求。
+ * 串行是必须的：下载本身已经带着 2 秒接口限速和 1 秒图片限速，
+ * 并发只会让两边互相抢配额。`queued` 同时覆盖「排队中」和「正在下载」。
  */
 const queue = {
-  pending: [], // 任务数组（作品 + 单页），单页任务会被插到队首
-  queued: new Map(), // 作品 key(pid) -> 任务
+  pending: [], // 任务数组，按「作品页数少 → 多」排序
+  queued: new Map(), // key -> 任务（排队 + 进行中）
   actives: new Map(), // key -> 任务
-  done: new Set(), // 已完成的作品 pid（只记作品，卡片状态要用）
   failed: new Map(), // key -> 错误信息
   running: false,
-  processed: 0, // 已完成任务数（作品和单页一起算，不再分两本账）
-  pagesDone: 0, // 本次运行实际落盘的页数（界面按页显示，不按作品）
-  pageCount: new Map(), // pid -> 页数，用于让短作品先下
-  doneMode: new Map(), // pid -> 完成时的模式，决定还能不能因为「要全页」再入队一次
-  pageJobs: new Map(), // "pid#page" -> Promise，同一页的并发请求合并
+  processed: 0, // 已完成任务数
+  pagesDone: 0, // 本次运行实际落盘的页数
+  pageCount: new Map(), // pid -> 总页数，用于让短作品先下
+  pageJobs: new Map(), // "pid#page#version" -> Promise，按需取页的并发合并
+  // 批量补原图的进度账（只统计 version='orig' 的任务）
+  origTotal: 0,
+  origDone: 0,
+  origFailed: 0,
+  origBytes: 0,
+  origStartedAt: 0,
+  origLastError: '',
+  // 最近完成过任务的作品：前端据此把卡片从「下载中」翻成「已下载」
+  recentDone: [],
 };
 
-/** 动图编码任务：同一时间只跑一个，批量时串行。 */
-const ugoiraJob = {
+/**
+ * 编码队列：AVIF 压缩与动图视频**共用一个槽位**，串行跑。
+ *
+ * 两者都是 magick / ffmpeg 的 CPU 活，同时跑只会互相拖慢；
+ * 放在一个队列里还顺带解决了「下载完的动图要立刻开编」——
+ * 下完的 zip 直接 push 进来排队，不用另开一套调度。
+ */
+const encodeQueue = []; // { kind:'avif'|'ugoira', pid, page?, quality?, crf?, waiters[] }
+const encodeJob = {
   running: false,
   stopRequested: false,
-  total: 0,
+  current: null, // { kind, pid, page? }
+  total: 0, // 本批共多少个（含自动排进来的）
   done: 0,
   failed: 0,
-  current: null,
-  crf: null,
   startedAt: 0,
   lastError: '',
 };
@@ -835,88 +848,6 @@ function indexDownloadedFiles(files) {
 }
 
 /**
- * 下载一个作品。
- *
- * mode 决定下载范围：
- *   first —— 只下首张（滚动时自动触发，省时间和空间）
- *   full  —— 补齐该作品所有缺失的页（点开作品、下载管理里点「全部下载」）
- */
-async function downloadByPid(pid, mode = 'full') {
-  const key = String(pid);
-  const record = state.records.find((r) => String(r.pid) === key);
-  if (!record) throw new Error('记录不存在');
-  if (record.status === 'unavailable') throw new Error('作品已失效');
-
-  // first：只补首张（滚动触发）；full：补齐所有缺页（点开 / 全部下载）
-  const stats = pageStats(record);
-  const needPages = mode === 'full' ? stats.have < stats.total : stats.have === 0;
-
-  if (!needPages) {
-    await ensureDescription(key).catch(() => {});
-    return { skipped: true, files: 0, filePaths: [] };
-  }
-
-  /* 开了「保留原图」：新下载只存原图，不压 AVIF（第 16 条）。
-   * 压缩变成按需动作 —— 详情面板里切到压缩版时再压，质量用 avifQuality。 */
-  if (state.config?.download?.keepOriginal) {
-    const targetPages = mode === 'full' ? Array.from({ length: stats.total }, (_, i) => i) : [0];
-    let files = 0;
-    let bytes = 0;
-    const filePaths = [];
-
-    for (const page of targetPages) {
-      if (state.media?.resolve(key, page)?.origPath) continue;
-      const got = await downloadOriginalNow(key, page, { fast: false });
-      notePageProgress(key, page, stats.total);
-      files += 1;
-      bytes += got.bytes;
-      filePaths.push(got.filePath);
-    }
-
-    void ensureDescription(key).catch(() => {});
-    if (files === 0) return { skipped: true, files: 0, filePaths: [] };
-    return { files, filePaths, finalBytes: bytes };
-  }
-
-  const summary = await downloadRecords(state.client, {
-    records: [record],
-    outDir: IMAGES_DIR,
-    quality: state.config?.download?.avifQuality ?? 50,
-    keepOriginal: false,
-    dryRun: false,
-    imageLimiter: state.imageLimiter,
-    proxy: state.config?.proxy,
-    // 队列界面按「第几页 / 共几页」显示，不再只说一个 pid
-    onPage: (pidDone, pageDone, totalDone) => notePageProgress(pidDone, pageDone, totalDone),
-    // 复用同一个临时目录，队列连续下载时不反复建删
-    tempDir: TMP_DIR,
-    // 已存在的页在下载层会自己跳过，所以 full 也是幂等的
-    firstPageOnly: mode !== 'full',
-  });
-
-  // 失效抛专用错误：queueWorker 靠 err.unavailable 认它，标进数据文件而不是塞进失败列表。
-  // 顺序在 failed 之前 —— downloadRecords 已经把这两类分开了。
-  if (summary.unavailable?.length > 0) {
-    throw new WorkUnavailableError(summary.unavailable[0].message, { pid: key });
-  }
-  if (summary.failed > 0) {
-    throw new Error(summary.errors[0]?.message ?? '下载失败');
-  }
-  indexDownloadedFiles(summary.filePaths ?? []);
-
-  // 缩略图丢到后台生成，不阻塞队列推进（magick 很吃 CPU，等它会把整条队列拖慢）
-  for (const file of summary.filePaths ?? []) {
-    const match = path.basename(file).match(/^(\d+)_p(\d+)\.avif$/);
-    if (match) void generateThumbLevels(match[1], Number(match[2]));
-  }
-
-  // 简介也放后台补，不占用队列的推进节奏
-  void ensureDescription(key).catch(() => {});
-
-  return summary;
-}
-
-/**
  * 确保某一页在本地存在，没有就现下。
  *
  * 供大图翻页用：默认只下首张，翻到第 N 页时才走这里取那一页。
@@ -981,10 +912,10 @@ async function fetchPageNow(pid, page, version = 'avif') {
 /**
  * 真正下载一页：落盘 → 更新索引 → 生成缩略图。
  *
- * 调用方只有 fetchPageNow（用户正在看的那一页）。批量的整作品任务走 queueWorker 里的
- * downloadByPid，两者共用 downloadSinglePage，但只有这里走快速车道。
+ * fast=true 是「用户正盯着这一页」（大图翻页、单作品补图），不排队、不等随机休息；
+ * 队列里的普通任务传 fast=false，老老实实按 pacer 的节奏走。
  */
-async function downloadPageNow(pid, page) {
+async function downloadPageNow(pid, page, { fast = true, totalPages = 1 } = {}) {
   await downloadSinglePage(state.client, {
     pid,
     page,
@@ -993,13 +924,11 @@ async function downloadPageNow(pid, page) {
     imageLimiter: state.imageLimiter,
     proxy: state.config?.proxy,
     quality: state.config?.download?.avifQuality ?? 50,
-    // 用户就盯着这一页，不等随机休息；其它排队的任务照旧等着
-    bypassPacer: true,
-    // 也不排后台队列：pacer 休息时点开大图不该跟着等
-    fast: true,
+    bypassPacer: fast,
+    fast,
   });
 
-  notePageProgress(pid, page, 1);
+  notePageProgress(pid, page, totalPages);
 
   const entry = state.imageIndex.get(pid) ?? { pages: new Set(), ugoira: false };
   entry.pages.add(page);
@@ -1196,23 +1125,15 @@ function ugoiraInfo(pid) {
     height: media.height,
     encodedAt: media.encodedAt,
     hasPoster: fs.existsSync(ugoiraPosterPath(key)),
+    // 在编码队列里（排队或正在编）：前端据此决定是等一会儿还是提示「待编码」
+    encoding: encodeQueued(key),
   };
 }
 
-function ugoiraSnapshot() {
-  let total = 0;
-  let encoded = 0;
-  let pending = 0;
-  for (const record of state.records) {
-    if (record.type !== 'ugoira') continue;
-    total += 1;
-    const entry = state.imageIndex.get(String(record.pid));
-    if (entry?.video) encoded += 1;
-    else if (entry?.ugoira) pending += 1;
-  }
-  return { total, encoded, pending, job: ugoiraJob };
-}
-
+/**
+ * 编一个动图：zip 解帧 → SVT-AV1 → MP4 + 首帧海报，结果写进媒体索引。
+ * 质量与预设来自配置（video.crf / video.preset），调用方可以临时覆盖 CRF。
+ */
 async function encodeOneUgoira(pid, crfOverride) {
   const key = String(pid);
   const zipPath = ugoiraZipPath(key);
@@ -1263,7 +1184,130 @@ async function encodeOneUgoira(pid, crfOverride) {
   };
 }
 
-async function runUgoiraBatch(crf) {
+/* ── 编码队列：AVIF 压缩与动图视频共用一个槽位 ──────────────
+ * 两者都是 CPU 活，串行反而更稳；动图下载完直接 push 进来，就是「立即开始编码」。
+ */
+
+function encodeSnapshot() {
+  const current = encodeJob.current;
+  return {
+    running: encodeJob.running,
+    kind: current?.kind ?? '',
+    current: current
+      ? current.kind === 'ugoira'
+        ? String(current.pid)
+        : `${current.pid} 第 ${current.page + 1} 页`
+      : null,
+    currentPid: current ? String(current.pid) : null,
+    queued: encodeQueue.length,
+    total: encodeJob.total,
+    done: encodeJob.done,
+    failed: encodeJob.failed,
+    lastError: encodeJob.lastError,
+  };
+}
+
+/** 这个作品的动图是否已经在编码队列里（排队或正在编）。 */
+function encodeQueued(pid) {
+  const key = String(pid);
+  if (encodeJob.current?.kind === 'ugoira' && String(encodeJob.current.pid) === key) return true;
+  return encodeQueue.some((task) => task.kind === 'ugoira' && String(task.pid) === key);
+}
+
+/**
+ * 把一个编码任务排进共用队列。
+ *
+ * priority=true 给用户当场点的（重压一页、单条编码）：插到队首。
+ * 同一目标已在队列里时直接复用，不会重复编。
+ */
+function pushEncode(task, { priority = false } = {}) {
+  const same = (item) =>
+    item.kind === task.kind &&
+    String(item.pid) === String(task.pid) &&
+    (item.page ?? null) === (task.page ?? null);
+
+  const existing = encodeQueue.find(same);
+  if (existing) {
+    if (priority) {
+      encodeQueue.splice(encodeQueue.indexOf(existing), 1);
+      encodeQueue.unshift(existing);
+    }
+    return existing;
+  }
+
+  const queued = { ...task, pid: String(task.pid), waiters: [] };
+  if (priority) encodeQueue.unshift(queued);
+  else encodeQueue.push(queued);
+
+  encodeJob.total += 1;
+  void pumpEncodeQueue();
+  return queued;
+}
+
+/** 单线程消费编码队列；停下来的任务要把等待者放掉，否则接口一直挂着。 */
+async function pumpEncodeQueue() {
+  if (encodeJob.running) return;
+  encodeJob.running = true;
+  encodeJob.stopRequested = false;
+  encodeJob.startedAt = Date.now();
+
+  try {
+    while (encodeQueue.length > 0 && !encodeJob.stopRequested) {
+      const task = encodeQueue.shift();
+      encodeJob.current = task;
+
+      try {
+        if (task.kind === 'avif') await compressPage(task.pid, task.page, task.quality);
+        else await encodeOneUgoira(task.pid, task.crf);
+
+        encodeJob.done += 1;
+        for (const waiter of task.waiters) waiter.resolve?.();
+      } catch (err) {
+        encodeJob.failed += 1;
+        encodeJob.lastError = `${
+          task.kind === 'avif' ? `${task.pid} 第 ${task.page + 1} 页` : task.pid
+        }：${err.message}`;
+        console.warn(`编码失败：${encodeJob.lastError}`);
+        for (const waiter of task.waiters) waiter.reject?.(err);
+      }
+    }
+
+    if (encodeJob.stopRequested) {
+      for (const task of encodeQueue.splice(0)) {
+        encodeJob.total -= 1;
+        for (const waiter of task.waiters) waiter.reject?.(new Error('编码已停止'));
+      }
+    }
+  } finally {
+    encodeJob.running = false;
+    encodeJob.current = null;
+  }
+}
+
+/** 等一个编码任务跑完（手动触发的接口用）。 */
+function waitEncode(task) {
+  return new Promise((resolve, reject) => {
+    task.waiters.push({ resolve, reject });
+    void pumpEncodeQueue();
+  });
+}
+
+function ugoiraSnapshot() {
+  let total = 0;
+  let encoded = 0;
+  let pending = 0;
+  for (const record of state.records) {
+    if (record.type !== 'ugoira') continue;
+    total += 1;
+    const entry = state.imageIndex.get(String(record.pid));
+    if (entry?.video) encoded += 1;
+    else if (entry?.ugoira) pending += 1;
+  }
+  return { total, encoded, pending, job: encodeSnapshot() };
+}
+
+/** 把所有「有 zip、没视频」的动图排进编码队列。 */
+function startUgoiraBatch(crf) {
   const targets = state.records
     .filter((record) => {
       if (record.type !== 'ugoira') return false;
@@ -1272,33 +1316,18 @@ async function runUgoiraBatch(crf) {
     })
     .map((record) => String(record.pid));
 
-  Object.assign(ugoiraJob, {
-    running: true,
-    stopRequested: false,
-    total: targets.length,
-    done: 0,
-    failed: 0,
-    current: null,
-    crf: crf ?? state.config?.video?.crf ?? 45,
-    startedAt: Date.now(),
-    lastError: '',
-  });
+  // 手动「全部编码」算新的一批：计数归零，队列里已有自动任务继续排着
+  encodeJob.done = 0;
+  encodeJob.failed = 0;
+  encodeJob.lastError = '';
+  encodeJob.total = encodeQueue.length;
 
   for (const pid of targets) {
-    if (ugoiraJob.stopRequested) break;
-    ugoiraJob.current = pid;
-    try {
-      await encodeOneUgoira(pid, ugoiraJob.crf);
-      ugoiraJob.done += 1;
-    } catch (err) {
-      ugoiraJob.failed += 1;
-      ugoiraJob.lastError = `${pid}：${err.message}`;
-      console.warn(`动图编码失败 ${pid}: ${err.message}`);
-    }
+    if (encodeQueued(pid)) continue;
+    pushEncode({ kind: 'ugoira', pid, crf: crf ?? state.config?.video?.crf ?? 45 });
   }
 
-  ugoiraJob.running = false;
-  ugoiraJob.current = null;
+  return ugoiraSnapshot();
 }
 
 /* ── 媒体维护任务：批量补原图 / 批量清理原图 ────────────────
@@ -1309,9 +1338,39 @@ function mediaJobSnapshot() {
   return { ...mediaJob };
 }
 
+/**
+ * 批量补原图现在走下载队列，这里把队列里的原图任务折算成和原来一样的进度对象，
+ * 右栏那块进度条不用改。
+ */
+function backfillSnapshot() {
+  const active = [...queue.actives.values()].filter((task) => task.version === 'orig');
+  const pending = queue.pending.filter((task) => task.version === 'orig').length;
+  return {
+    kind: 'backfill',
+    running: queue.origTotal > queue.origDone + queue.origFailed,
+    total: queue.origTotal,
+    done: queue.origDone,
+    failed: queue.origFailed,
+    bytes: queue.origBytes,
+    current: active[0] ? `${active[0].pid} 第 ${active[0].page + 1} 页` : pending > 0 ? `排队 ${pending} 页` : null,
+    startedAt: queue.origStartedAt,
+    lastError: queue.origLastError,
+  };
+}
+
+/** 右栏只显示一个「媒体维护」区块：正在跑的优先，否则显示最近开始的那个。 */
+function pickMaintJob() {
+  const cleanup = mediaJobSnapshot();
+  const backfill = backfillSnapshot();
+  if (cleanup.running) return cleanup;
+  if (backfill.running) return backfill;
+  if ((backfill.startedAt || 0) >= (cleanup.startedAt || 0) && backfill.total > 0) return backfill;
+  return cleanup;
+}
+
 function startMediaJob(kind) {
   if (mediaJob.running) throw new Error('已经有一个媒体任务在跑');
-  if (ugoiraJob.running) throw new Error('动图编码正在跑，等它结束再试');
+  if (encodeJob.running) throw new Error('编码队列正在跑（AVIF 压缩 / 动图编码），等它结束再试');
   Object.assign(mediaJob, {
     kind,
     running: true,
@@ -1548,45 +1607,61 @@ async function bumpQuota({ files = 0, bytes = 0 } = {}) {
 function queueSnapshot() {
   const actives = [...queue.actives.values()];
 
-  // 待下载页数：作品任务按「还缺几页」算，单页任务按 1 页算。
-  // 只读映射与索引，不 stat 磁盘，轮询开销可以忽略。
+  // 待办按任务算：页面任务一课一课数，动图另计
   let pendingPages = 0;
+  let pendingUgoira = 0;
+  let pendingOrig = 0;
   for (const task of queue.pending) {
-    if (task.page !== undefined) {
-      pendingPages += 1;
+    if (task.kind === 'ugoira') {
+      pendingUgoira += 1;
       continue;
     }
-    const record = state.byPid.get(String(task.pid));
-    if (!record) continue;
-    const stats = pageStats(record);
-    pendingPages += Math.max(0, stats.total - stats.have);
+    pendingPages += 1;
+    if (task.version === 'orig') pendingOrig += 1;
+  }
+
+  // 同一个作品的多个失败页归并成一条，卡片上只显示一个错误
+  const failedByPid = new Map();
+  for (const [key, message] of queue.failed) {
+    const pid = key.split('#')[0];
+    if (!failedByPid.has(pid)) failedByPid.set(pid, message);
   }
 
   return {
     pending: queue.pending.length,
     pendingPages,
+    pendingUgoira,
+    pendingOrig,
     pagesDone: queue.pagesDone,
     // 一个 worker 一行：pid + 当前页（0-based，前端显示时 +1）
     workers: actives.map((task) => ({
       pid: task.pid,
-      page: task.currentPage ?? task.page ?? null,
+      page: task.kind === 'ugoira' ? null : task.currentPage ?? task.page ?? null,
       total: task.totalPages ?? null,
-      mode: task.mode ?? 'first',
+      kind: task.kind,
+      version: task.version ?? 'avif',
     })),
     active: actives[0]?.pid ?? null,
     activeCount: actives.length,
-    // 只回作品 pid：卡片上的「下载中」角标要用，单页任务不算作品在下载
-    activeList: [...new Set(actives.filter((t) => t.page === undefined).map((t) => t.pid))],
+    activeList: [...new Set(actives.map((task) => String(task.pid)))],
     running: queue.running,
     processed: queue.processed,
-    doneCount: queue.done.size,
-    failedCount: queue.failed.size,
+    failedCount: failedByPid.size,
     // 只回传近期的，够前端把卡片状态对上就行
-    doneList: [...queue.done].slice(-300),
-    failedList: [...queue.failed.entries()].slice(-50),
+    doneList: [...queue.recentDone],
+    failedList: [...failedByPid.entries()].slice(-50),
     // 随机休息的倒计时：前端据此显示「还剩 12 分钟」和「立即继续」按钮
     pacer: state.pacer ? state.pacer.status() : null,
   };
+}
+
+/** 记下「这个作品刚有文件落盘」，卡片据此翻状态（只留最近 600 个）。 */
+function noteTouched(pid) {
+  const key = String(pid);
+  const index = queue.recentDone.indexOf(key);
+  if (index >= 0) queue.recentDone.splice(index, 1);
+  queue.recentDone.push(key);
+  if (queue.recentDone.length > 600) queue.recentDone.shift();
 }
 
 /* ── 已失效的作品 ──────────────────────────────────────────
@@ -1598,7 +1673,6 @@ async function markRecordUnavailable(record) {
 
   record.status = 'unavailable';
   state.unavailable.add(String(record.pid));
-  queue.done.delete(String(record.pid));
   queue.failed.delete(String(record.pid));
 
   const file = DATA_FILES[record.source];
@@ -1777,109 +1851,187 @@ async function runSyncJob(channels, { full, dryRun }) {
   }
 }
 
+/** 守卫是否在拦（拦着就一个任务都不收）。 */
+function guardBlocked() {
+  if (!state.guard) return null;
+  const g = state.guard.status();
+  if (g.blocked) return 'guard';
+  if (g.dailyExhausted) return 'daily';
+  return null;
+}
+
+function pageTaskKey(pid, page, version) {
+  return `${pid}#p${page}#${version}`;
+}
+
+function ugoiraTaskKey(pid) {
+  return `${pid}#u`;
+}
+
 /**
- * 把一批 pid 塞进队列。
- *
- * 去重靠三层：`queued`（排队+进行中）、`done`、`failed`。但不是一刀切——
- * 还要看「下载范围」：
- *   · 滚动触发的 first 只下首张，一个作品一次就够了；
- *   · 点开作品和「全部下载」要 full（补齐所有页）。
- * 所以一个已经用 first 下过的作品，遇到 full 请求时仍然要再排一次；
- * 反过来 full 下完的作品，再收到 first 请求直接忽略。
+ * 这一页是否已有指定版本。
+ * version='auto' 时任一版本都算有 —— 开了「保留原图」的作品只有原图，也属于已下载。
  */
-function enqueue(pids, { mode = 'first', priority = false, retryFailed = false } = {}) {
-  // 守卫拦着的时候一个都不放行，前端据此显示提示
-  if (state.guard) {
-    const g = state.guard.status();
-    if (g.blocked) return { added: 0, upgraded: 0, blocked: 'guard' };
-    if (g.dailyExhausted) return { added: 0, upgraded: 0, blocked: 'daily' };
-  }
+function pageHas(pid, page, version) {
+  const resolved = state.media?.resolve(pid, page);
+  if (!resolved) return false;
+  if (version === 'orig') return Boolean(resolved.hasOriginal);
+  if (version === 'avif') return Boolean(resolved.hasCompressed);
+  return Boolean(resolved.hasOriginal || resolved.hasCompressed);
+}
 
-  const wants = (m) => (m === 'full' ? 'full' : 'first');
+function pushTask(task, priority) {
+  if (queue.queued.has(task.key)) return false;
+  queue.queued.set(task.key, task);
+  if (priority) queue.pending.unshift(task);
+  else queue.pending.push(task);
+  return true;
+}
 
-  /**
-   * 某个 pid 是否已经满足了这次请求的范围。
-   *
-   * 只看磁盘实况，不看 queue.done —— done 只说明「跑过一次」，
-   * 中途失败的 full 任务也会被记成 full，导致缺页的作品再也进不了队。
-   */
-  const satisfied = (pid) => {
-    if (!retryFailed && queue.failed.has(pid)) return true;
-    const record = state.byPid.get(pid);
-    if (!record) return false;
+/** 短作品优先：让用户尽快看到更多图，而不是被一个大合集堵住。 */
+function sortPending() {
+  queue.pending.sort((a, b) => {
+    const pa = queue.pageCount.get(a.pid) ?? 1;
+    const pb = queue.pageCount.get(b.pid) ?? 1;
+    if (pa !== pb) return pa - pb;
+    return (a.page ?? 0) - (b.page ?? 0);
+  });
+}
 
-    const stats = pageStats(record);
-    const hasDesc = hasDescription(pid, record);
-    if (wants(mode) === 'first') return stats.have > 0 && hasDesc;
-    return stats.have >= stats.total && hasDesc;
-  };
+/**
+ * 把一批作品的缺页排进队列。
+ *
+ * mode='first' 只排第 0 页（滚动时用）；'full' 排所有还没落盘的页
+ * —— 点开一件 12 页的作品、只下过首张，这里就会建 11 个任务。
+ *
+ * priority=true 是「用户点开的这一个」，插到队首；其余一律追加，
+ * 避免一次入队几千个时反复 unshift 变成 O(n²)。
+ */
+function enqueuePages(pids, { mode = 'first', version = 'auto', priority = false, retryFailed = false } = {}) {
+  const blocked = guardBlocked();
+  if (blocked) return { added: 0, blocked };
 
+  const full = mode === 'full';
   let added = 0;
-  let upgraded = 0;
 
   for (const raw of pids) {
     const pid = String(raw ?? '');
     if (!pid) continue;
 
-    // 已在队列里：如果这次要得更全，就地升级（正在跑的那个跑完会再看一次）
-    const pendingTask = queue.queued.get(pid);
-    if (pendingTask) {
-      if (wants(mode) === 'full' && pendingTask.mode !== 'full') {
-        pendingTask.mode = 'full';
-        upgraded += 1;
-      }
-      continue;
-    }
-
-    if (retryFailed) queue.failed.delete(pid);
-    if (satisfied(pid)) continue;
-
-    // 重新入队意味着它现在算「未完成」—— 之前可能只用 first 下过首张
-    queue.done.delete(pid);
-    queue.doneMode.delete(pid);
-
-    const record = state.records.find((r) => String(r.pid) === pid);
+    const record = state.byPid.get(pid);
     if (!record) continue;
-    if (record.status === 'unavailable') {
-      queue.failed.set(pid, '作品已失效');
+    if (record.removed === 'yes') continue;
+    if (record.status === 'unavailable') continue;
+    if (record.type === 'novel') continue;
+
+    // 动图不是「页」：转为动图任务，调用方不用自己判断类型
+    if (record.type === 'ugoira') {
+      added += enqueueUgoira([pid], { priority, retryFailed }).added;
       continue;
     }
 
-    const stats = pageStats(record);
-    const hasDesc = hasDescription(pid, record);
+    const total = Math.max(1, Number(record.pages) || 1);
+    const pages = full ? Array.from({ length: total }, (_, index) => index) : [0];
 
-    if (wants(mode) === 'first') {
-      // 只下首张：已经有任意一页就不用再下；但简介缺了仍要走一趟
-      if (stats.have > 0 && hasDesc) continue;
-    } else if (stats.have >= stats.total && hasDesc) {
-      continue;
+    for (const page of pages) {
+      const key = pageTaskKey(pid, page, version);
+      if (queue.queued.has(key)) continue;
+      if (retryFailed) queue.failed.delete(key);
+      else if (queue.failed.has(key)) continue;
+      if (pageHas(pid, page, version)) continue;
+
+      if (pushTask({ key, kind: 'page', pid, page, version, totalPages: total }, priority)) {
+        queue.pageCount.set(pid, total);
+        added += 1;
+      }
     }
-
-    const pageCount = Number(record.pages) || 0;
-    const task = { key: pid, pid, mode: wants(mode) };
-
-    queue.queued.set(pid, task);
-    queue.pageCount.set(pid, pageCount);
-    // priority 是「用户点开的这一个」，插到队首；其余一律追加，
-    // 避免一次性入队几千个时反复 unshift 变成 O(n²)
-    if (priority) queue.pending.unshift(task);
-    else queue.pending.push(task);
-    added += 1;
   }
 
   if (added > 0) {
-    // 短作品优先：让用户尽快看到更多图，而不是被一个大合集堵住。
-    // （单页请求已经不走这条队列了，见 fetchPageNow）
-    if (!priority) {
-      const pages = queue.pending.filter((task) => task.page !== undefined);
-      const works = queue.pending.filter((task) => task.page === undefined);
-      works.sort((a, b) => (queue.pageCount.get(a.pid) ?? 0) - (queue.pageCount.get(b.pid) ?? 0));
-      queue.pending = [...pages, ...works];
-    }
+    if (!priority) sortPending();
     runQueue();
   }
 
-  return { added, upgraded, blocked: null };
+  return { added, blocked: null };
+}
+
+/**
+ * 把动图 zip 任务排进队列。
+ *
+ * zip 已经在本地就不必再下：直接把它塞进编码队列（幂等，重复调用不会重复编码）。
+ */
+function enqueueUgoira(pids, { priority = false, retryFailed = false } = {}) {
+  const blocked = guardBlocked();
+  if (blocked) return { added: 0, blocked };
+
+  let added = 0;
+
+  for (const raw of pids) {
+    const pid = String(raw ?? '');
+    const record = state.byPid.get(pid);
+    if (!record || record.type !== 'ugoira') continue;
+    if (record.removed === 'yes') continue;
+    if (record.status === 'unavailable') continue;
+
+    const key = ugoiraTaskKey(pid);
+    if (queue.queued.has(key)) continue;
+    if (retryFailed) queue.failed.delete(key);
+    else if (queue.failed.has(key)) continue;
+
+    if (fs.existsSync(ugoiraZipPath(pid))) {
+      // 有 zip 没视频：不用再排队下载，直接进编码队列
+      if (!state.imageIndex.get(pid)?.video) pushEncode({ kind: 'ugoira', pid });
+      continue;
+    }
+
+    if (pushTask({ key, kind: 'ugoira', pid, totalPages: 1 }, priority)) added += 1;
+  }
+
+  if (added > 0) runQueue();
+  return { added, blocked: null };
+}
+
+/**
+ * 把指定的「页」排成补原图任务（批量补齐用）。
+ *
+ * 单作品补一页走 priority=true：插队 + 绕过限速，别让用户盯着转圈；
+ * 批量补齐走普通通道，老老实实按 pacer 的节奏来。
+ */
+function enqueueOrigPages(targets, { priority = false, fast = false, retryFailed = false } = {}) {
+  const blocked = guardBlocked();
+  if (blocked) return { added: 0, blocked };
+
+  let added = 0;
+
+  for (const target of targets) {
+    const pid = String(target.pid ?? '');
+    const page = Math.max(0, Number(target.page) || 0);
+    if (!pid) continue;
+
+    const key = pageTaskKey(pid, page, 'orig');
+    if (queue.queued.has(key)) continue;
+    if (retryFailed) queue.failed.delete(key);
+    else if (queue.failed.has(key)) continue;
+    if (pageHas(pid, page, 'orig')) continue;
+
+    const task = {
+      key,
+      kind: 'page',
+      pid,
+      page,
+      version: 'orig',
+      totalPages: Number(state.byPid.get(pid)?.pages) || 1,
+      fast,
+    };
+    if (pushTask(task, priority)) added += 1;
+  }
+
+  if (added > 0) {
+    if (!priority) sortPending();
+    runQueue();
+  }
+
+  return { added, blocked: null };
 }
 
 const QUEUE_CONCURRENCY = 2;
@@ -1890,9 +2042,10 @@ const QUEUE_CONCURRENCY = 2;
 function stopQueueByGuard(err) {
   const dropped = queue.pending.splice(0);
 
-  // 单页任务的 Promise 必须结掉，否则大图那边的请求会一直挂着等一个不会来的响应
-  for (const task of dropped) {
-    if (task.page !== undefined) task.reject(err);
+  // 补原图的账跟着缩，否则守卫一停，右栏永远显示「进行中」
+  const droppedOrig = dropped.filter((task) => task.version === 'orig').length;
+  if (droppedOrig > 0) {
+    queue.origTotal = Math.max(queue.origDone + queue.origFailed, queue.origTotal - droppedOrig);
   }
 
   for (const key of [...queue.queued.keys()]) {
@@ -1922,46 +2075,39 @@ async function runQueue() {
 }
 
 /**
- * 队列里只有一种 worker：作品任务和单页任务都在这里跑，
- * 区别只在分派到哪个下载函数，记账、计数、失败处理都走同一段代码。
+ * 队列 worker：从 pending 里取任务，按 kind / version 分派。
+ *
+ * 页面任务只负责「一页」；动图任务只负责把 zip 落盘 —— 编排放给编码队列，
+ * 编码很吃 CPU，占着下载 worker 只会拖慢整条队列。
  */
 async function queueWorker() {
   for (;;) {
     const task = queue.pending.shift();
     if (!task) return;
 
-    // 排队期间作品任务可能被升级成 full（用户点开了它），出队时以最新的为准
-    const mode = task.mode ?? 'first';
     queue.actives.set(task.key, task);
 
     try {
-      if (task.page !== undefined) {
-        const { filePath, bytes } = await downloadPageNow(task.pid, task.page);
-        // 先把结果交出去再记账：额度这会儿刚好超了，也不该让已经下好的这一页变破图
-        task.resolve(filePath);
-        await bumpQuota({ files: 1, bytes });
-      } else {
-        const summary = await downloadByPid(task.pid, mode);
-        queue.done.add(task.pid);
-        queue.doneMode.set(task.pid, mode);
-        // 记账：真正落盘的文件才算额度，跳过已存在的不算
+      if (task.kind === 'ugoira') {
+        const summary = await downloadUgoiraZip(task.pid);
         await bumpQuota({ files: summary?.files, bytes: summary?.finalBytes });
+        // 「下载之后立即开始编码」：丢进共用编码队列，排到就编
+        if (state.config?.video?.autoEncode !== false) pushEncode({ kind: 'ugoira', pid: String(task.pid) });
+      } else {
+        await runPageTask(task);
       }
     } catch (err) {
-      // 作品已经没了：标进数据文件，之后不再入队、不再重试。
-      // 这和「这次下载失败」是两件事，不能混在 failed 里让人反复点重试。
+      // 作品已经没了：标进数据文件，之后不再入队、不再重试
       if (err?.unavailable) {
-        const record = state.records.find((item) => String(item.pid) === String(task.pid));
+        const record = state.byPid.get(String(task.pid));
         if (record) await markRecordUnavailable(record);
-        if (task.page !== undefined) task.reject(err);
         continue;
       }
 
-      if (task.page !== undefined) {
-        task.reject(err);
-        queue.failed.set(`${task.pid} 第 ${task.page + 1} 页`, err.message);
-      } else {
-        queue.failed.set(task.pid, err.message);
+      queue.failed.set(task.key, err.message);
+      if (task.version === 'orig') {
+        queue.origFailed += 1;
+        queue.origLastError = `${task.pid} 第 ${task.page + 1} 页：${err.message}`;
       }
 
       // 守卫拦截是「整条队列都要停」，不能只把这个任务记成失败然后接着跑
@@ -1969,21 +2115,82 @@ async function queueWorker() {
         stopQueueByGuard(err);
       }
     } finally {
-      const upgradedWhileRunning =
-        task.page === undefined && task.mode === 'full' && mode === 'first';
-
       queue.queued.delete(task.key);
       queue.actives.delete(task.key);
       queue.processed += 1;
-
-      // 跑的过程中用户点开了它，但这次只下了首张 —— 再排一次补齐后续页
-      if (upgradedWhileRunning) {
-        const next = { key: task.pid, pid: task.pid, mode: 'full' };
-        queue.queued.set(task.pid, next);
-        queue.pending.push(next);
-      }
     }
   }
+}
+
+/** 跑一页下载任务：按任务上声明的版本决定存原图还是压缩版。 */
+async function runPageTask(task) {
+  const { pid, page } = task;
+  const wantOrig =
+    task.version === 'orig' || (task.version === 'auto' && state.config?.download?.keepOriginal);
+
+  if (wantOrig) {
+    const got = await downloadOriginalNow(pid, page, { fast: task.fast === true });
+    await bumpQuota({ files: 1, bytes: got.bytes });
+    notePageProgress(pid, page, task.totalPages ?? 1);
+    if (task.version === 'orig') {
+      queue.origDone += 1;
+      queue.origBytes += got.bytes ?? 0;
+    }
+  } else {
+    const got = await downloadPageNow(pid, page, {
+      fast: task.fast === true,
+      totalPages: task.totalPages ?? 1,
+    });
+    await bumpQuota({ files: 1, bytes: got.bytes });
+  }
+
+  mediaStatsCache.at = 0;
+  noteTouched(pid);
+  // 简介不是「页」，但同样是作品数据：首张下完顺手补一次（内部有去重）
+  if (page === 0) void ensureDescription(String(pid)).catch(() => {});
+}
+
+/**
+ * 下载一个动图的原包（zip + 帧时长 sidecar）。已有 zip 时直接跳过。
+ * 编码不在这里做 —— 见编码队列。
+ */
+async function downloadUgoiraZip(pid) {
+  const key = String(pid);
+  const record = state.byPid.get(key);
+  if (!record) throw new Error('记录不存在');
+  if (record.status === 'unavailable') throw new Error('作品已失效');
+
+  let summary = { files: 0, finalBytes: 0 };
+
+  if (!fs.existsSync(ugoiraZipPath(key))) {
+    summary = await downloadRecords(state.client, {
+      records: [record],
+      outDir: IMAGES_DIR,
+      quality: state.config?.download?.avifQuality ?? 50,
+      keepOriginal: false,
+      dryRun: false,
+      imageLimiter: state.imageLimiter,
+      proxy: state.config?.proxy,
+      tempDir: TMP_DIR,
+      firstPageOnly: false,
+    });
+
+    if (summary.unavailable?.length > 0) {
+      throw new WorkUnavailableError(summary.unavailable[0].message, { pid: key });
+    }
+    if (summary.failed > 0) throw new Error(summary.errors[0]?.message ?? '下载失败');
+  }
+
+  const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: true };
+  entry.ugoira = fs.existsSync(ugoiraZipPath(key));
+  state.imageIndex.set(key, entry);
+  mediaStatsCache.at = 0;
+
+  // 帧时长是编码的唯一依据；下载层没写成时这里再补一次
+  void ensureUgoiraMeta(key).catch(() => {});
+  noteTouched(key);
+
+  return summary;
 }
 
 function sleep(ms) {
@@ -2451,7 +2658,10 @@ function translationHash(title, description) {
   return crypto.createHash('sha1').update(`${title}\n${description}`, 'utf8').digest('hex').slice(0, 16);
 }
 
-async function ensureDescription(pid) {
+/** 正在抓简介的 pid：同一件作品被几个任务同时触发时只发一次请求。 */
+const descJobs = new Map();
+
+async function ensureDescription(pid, { fast = true } = {}) {
   const key = String(pid);
   const record = state.byPid.get(key);
   if (!record) return '';
@@ -2464,19 +2674,27 @@ async function ensureDescription(pid) {
   if (record.type === 'novel') return '';
   if (record.status === 'unavailable') return '';
 
-  // 详情是按需拉的（卡片要显示简介时才取），用户动作，走快速车道
-  const body = await state.client.ajax(`/ajax/illust/${key}`, { lang: 'zh' }, { fast: true });
-  const text = cleanDescription(body.illustComment ?? body.description ?? '');
+  const existing = descJobs.get(key);
+  if (existing) return existing;
 
-  if (text) {
-    record.description = text;
-    queueDescriptionSave(key);
-  } else {
-    // 空简介也是结论：记下来，别在每轮「全部下载」里反复请求同一个作品
-    descEmpty.add(key);
-  }
+  const job = (async () => {
+    // fast：用户正在看这一条（走快速车道）；批量补简介传 false，老实排队
+    const body = await state.client.ajax(`/ajax/illust/${key}`, { lang: 'zh' }, { fast });
+    const text = cleanDescription(body.illustComment ?? body.description ?? '');
 
-  return text;
+    if (text) {
+      record.description = text;
+      queueDescriptionSave(key);
+    } else {
+      // 空简介也是结论：记下来，别在每轮「全部下载」里反复请求同一个作品
+      descEmpty.add(key);
+    }
+
+    return text;
+  })().finally(() => descJobs.delete(key));
+
+  descJobs.set(key, job);
+  return job;
 }
 
 /** 作者头像：按需拉一次，存到 .thumbs/avatar-{uid}.jpg 永久复用。 */
@@ -3265,12 +3483,34 @@ async function handleApi(req, res, url) {
     const page = Math.max(0, Number(body.page) || 0);
     if (!pid) return sendJson(res, 400, { error: '缺少 pid' });
 
-    const existing = state.media.resolve(pid, page);
-    if (existing.hasOriginal) return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+    if (state.media.resolve(pid, page).hasOriginal) {
+      return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+    }
 
-    const got = await downloadOriginalNow(pid, page, { fast: true });
-    await bumpQuota({ files: 1, bytes: got.bytes });
-    return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+    // 单作品补图：插队 + 绕过限速（用户正盯着这一页）
+    const queued = enqueueOrigPages([{ pid, page }], { priority: true, fast: true });
+    if (queued.blocked) {
+      return sendJson(res, 429, {
+        error:
+          queued.blocked === 'guard'
+            ? '检测到 pixiv 的过度访问警告，下载已停用。确认风险后可点顶部的「恢复运行」解除。'
+            : '今日下载额度已用完，明天会自动恢复。',
+      });
+    }
+
+    // 等它落盘再回：前端拿到响应就会把大图切到原图，不能给一个还没写好的地址
+    const deadline = Date.now() + 180000;
+    while (Date.now() < deadline) {
+      if (state.media.resolve(pid, page).hasOriginal) {
+        return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+      }
+      if (!queue.queued.has(pageTaskKey(pid, page, 'orig'))) {
+        const reason = queue.failed.get(pageTaskKey(pid, page, 'orig'));
+        if (reason) return sendJson(res, 502, { error: reason });
+      }
+      await sleep(250);
+    }
+    return sendJson(res, 504, { error: '补原图超时，任务还在队列里继续跑' });
   }
 
   if (url === '/api/media/compress' && req.method === 'POST') {
@@ -3290,21 +3530,50 @@ async function handleApi(req, res, url) {
       return sendJson(res, 400, { error: '这一页没有原图，无法压缩' });
     }
 
-    await compressPage(pid, page, quality);
-    return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+    // 和动图编码共用一条队列（都是 CPU 活），当场点的插到队首
+    const task = pushEncode({ kind: 'avif', pid, page, quality }, { priority: true });
+    try {
+      await waitEncode(task);
+      return sendJson(res, 200, { ok: true, ...(await state.media.info(pid, page)) });
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message });
+    }
   }
 
   /* ── 媒体维护：批量补原图 / 批量清理原图 / 删除 ──────────
    * 批量任务同一时间只允许一个，进度靠 /api/media/job 轮询。
    */
   if (url === '/api/media/job' && req.method === 'GET') {
-    return sendJson(res, 200, mediaJobSnapshot());
+    return sendJson(res, 200, pickMaintJob());
   }
 
-  if ((url === '/api/media/backfill' || url === '/api/media/cleanup') && req.method === 'POST') {
-    const kind = url.endsWith('backfill') ? 'backfill' : 'cleanup';
+  if (url === '/api/media/backfill' && req.method === 'POST') {
+    if (mediaJob.running) return sendJson(res, 409, { error: '清理任务在跑，等它结束' });
+
+    const targets = mediaEntriesOf('backfill');
+    queue.origTotal = targets.length;
+    queue.origDone = 0;
+    queue.origFailed = 0;
+    queue.origBytes = 0;
+    queue.origStartedAt = Date.now();
+    queue.origLastError = '';
+
+    const { added, blocked } = enqueueOrigPages(targets, { retryFailed: true });
+    if (blocked) {
+      return sendJson(res, 429, {
+        error:
+          blocked === 'guard'
+            ? '检测到 pixiv 的过度访问警告，下载已停用。确认风险后可点顶部的「恢复运行」解除。'
+            : '今日下载额度已用完，明天会自动恢复。',
+      });
+    }
+
+    return sendJson(res, 200, { ok: true, queued: added, job: pickMaintJob() });
+  }
+
+  if (url === '/api/media/cleanup' && req.method === 'POST') {
     try {
-      return sendJson(res, 200, { ok: true, job: startMediaJob(kind) });
+      return sendJson(res, 200, { ok: true, job: startMediaJob('cleanup') });
     } catch (err) {
       return sendJson(res, 409, { error: err.message });
     }
@@ -3362,32 +3631,30 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const pid = String(body.pid ?? '').replace(/[^\d]/g, '');
     if (!pid) return sendJson(res, 400, { error: '缺少 pid' });
-    if (ugoiraJob.running) return sendJson(res, 409, { error: '动图编码已经在跑，等它结束' });
+    if (!fs.existsSync(ugoiraZipPath(pid))) {
+      return sendJson(res, 400, { error: '这个动图还没有 zip，先下载' });
+    }
 
-    ugoiraJob.running = true;
-    ugoiraJob.current = pid;
+    // 手动编码同样走共用队列，插队；接口等它编完再回，前端照旧拿完整结果
+    const task = pushEncode({ kind: 'ugoira', pid, crf: body.crf }, { priority: true });
     try {
-      const result = await encodeOneUgoira(pid, body.crf);
-      return sendJson(res, 200, result);
+      await waitEncode(task);
+      return sendJson(res, 200, { ok: true, ...ugoiraInfo(pid) });
     } catch (err) {
       return sendJson(res, 500, { error: err.message });
-    } finally {
-      ugoiraJob.running = false;
-      ugoiraJob.current = null;
     }
   }
 
   if (url === '/api/ugoira/batch' && req.method === 'POST') {
-    if (ugoiraJob.running) return sendJson(res, 409, { error: '动图编码已经在跑' });
-    if (mediaJob.running) return sendJson(res, 409, { error: '批量媒体任务在跑，等它结束' });
+    if (mediaJob.running) return sendJson(res, 409, { error: '清理任务在跑，等它结束' });
 
     const body = await readBody(req).catch(() => ({}));
-    void runUgoiraBatch(body.crf);
-    return sendJson(res, 200, { ok: true, ...ugoiraSnapshot() });
+    return sendJson(res, 200, { ok: true, ...startUgoiraBatch(body.crf) });
   }
 
   if (url === '/api/ugoira/batch/stop' && req.method === 'POST') {
-    if (ugoiraJob.running) ugoiraJob.stopRequested = true;
+    // 只停「还没开始编」的：正在编的那一个让它编完，中途停会留下半个文件
+    if (encodeJob.running) encodeJob.stopRequested = true;
     return sendJson(res, 200, { ok: true, ...ugoiraSnapshot() });
   }
 
@@ -3644,21 +3911,23 @@ async function handleApi(req, res, url) {
     if (pids.length === 0) return sendJson(res, 400, { error: '缺少 pids' });
     if (pids.length > 500) return sendJson(res, 400, { error: '一次最多 500 个' });
 
-    const { added, blocked } = enqueue(pids);
+    // 滚动只看封面：每个作品排一个「第 0 页」任务，够卡片显示就行
+    const { added, blocked } = enqueuePages(pids, { mode: 'first' });
     return sendJson(res, 200, { added, blocked: blocked ?? null, queue: queueSnapshot() });
   }
 
   // 队列状态：前端轮询这个来更新卡片
   if (url.startsWith('/api/queue/clear')) {
     const dropped = queue.pending.splice(0);
+    let droppedOrig = 0;
     for (const task of dropped) {
-      if (task.page !== undefined) {
-        // 单页任务的 Promise 得结掉，否则等这一页的请求会一直挂着
-        task.reject(new Error('队列已清空'));
-      } else {
-        queue.queued.delete(task.key);
-        queue.pageCount.delete(task.pid);
-      }
+      if (task.version === 'orig') droppedOrig += 1;
+      queue.queued.delete(task.key);
+      queue.pageCount.delete(task.pid);
+    }
+    // 补原图的账要跟着缩，否则清空队列后进度条会永远停在「进行中」
+    if (droppedOrig > 0) {
+      queue.origTotal = Math.max(queue.origDone + queue.origFailed, queue.origTotal - droppedOrig);
     }
     return sendJson(res, 200, { cleared: dropped.length, queue: queueSnapshot() });
   }
@@ -3802,7 +4071,8 @@ async function handleApi(req, res, url) {
       convert: convertSnapshot(),
       sync: syncSnapshot(),
       ugoira: ugoiraSnapshot(),
-      mediaJob: mediaJobSnapshot(),
+      encode: encodeSnapshot(),
+      mediaJob: pickMaintJob(),
       unavailable: [...state.unavailable],
       pages: { total: allPagesTotal, done: allPagesDone, missing: allPagesTotal - allPagesDone },
     });
@@ -3814,30 +4084,39 @@ async function handleApi(req, res, url) {
     // mode=first：每个作品只补首张，不给没图的作品排队补简介
     const wantMode = params.get('mode') === 'first' ? 'first' : 'full';
     const pids = [];
+    // 图都齐了、只差简介的作品：不用排下载任务，后台慢慢补（普通通道，别扎堆）
+    const descOnly = [];
 
     for (const record of state.records) {
       if (source && record.source !== source) continue;
       if (record.removed === 'yes') continue;
       if (record.status === 'unavailable') continue;
       if (record.type === 'novel') continue; // 小说没有图片，不参与图片批量下载
-      const pid = String(record.pid);
       const stats = pageStats(record);
+      const hasDesc = hasDescription(record.pid, record);
 
       if (wantMode === 'first') {
         // 已经有任意一页就等于「首张已下」，不用再排
         if (stats.have > 0) continue;
-      } else {
-        // 页数补齐 + 简介齐全才算完成，只差其中一项也要入队
-        const hasDesc = hasDescription(record.pid, record);
-        if (isComplete(record) && hasDesc) continue;
+      } else if (stats.have >= stats.total) {
+        if (!hasDesc) descOnly.push(String(record.pid));
+        continue;
       }
 
       pids.push(record.pid);
     }
 
-    const { added, blocked } = enqueue(pids, { mode: wantMode, retryFailed: true });
+    const { added, blocked } = enqueuePages(pids, { mode: wantMode, retryFailed: true });
+
+    // 简介不是「页」，单独顺着补；同一件作品已经抓过就跳过（内部有去重与空值记忆）
+    if (descOnly.length > 0) {
+      void (async () => {
+        for (const pid of descOnly) await ensureDescription(pid, { fast: false }).catch(() => {});
+      })();
+    }
+
     return sendJson(res, 200, {
-      candidates: pids.length,
+      candidates: pids.length + descOnly.length,
       added,
       mode: wantMode,
       blocked: blocked ?? null,
@@ -3851,47 +4130,66 @@ async function handleApi(req, res, url) {
     return sendJson(res, 202, verifyState);
   }
 
-  // 单个下载（点开大图时用）：入队后阻塞等待它完成，避免和自动队列抢同一份配额
+  // 单个下载（点开大图时用）：按缺页建 N 个任务，阻塞等到全部落盘
   if (url.startsWith('/api/download') && req.method === 'POST') {
     const body = await readBody(req);
     const pid = String(body.pid ?? '');
     if (!pid) return sendJson(res, 400, { error: '缺少 pid' });
 
-    const record = state.records.find((r) => String(r.pid) === pid);
+    const record = state.byPid.get(pid);
     if (!record) return sendJson(res, 404, { error: '记录不存在' });
     if (record.status === 'unavailable') {
       return sendJson(res, 400, { error: '作品已失效，无法下载' });
     }
 
-    // 只有「所有页都齐了」才算已在本地；只下了首张的要继续补
-    if (isComplete(record)) {
-      return sendJson(res, 200, { status: 'already', files: 0 });
+    const guardMessage = (blocked) =>
+      blocked === 'guard'
+        ? '检测到 pixiv 的过度访问警告，下载已停用。确认风险后可点顶部的「恢复运行」解除。'
+        : '今日下载额度已用完，明天会自动恢复，或调大 config.json 里 guard.dailyFileLimit。';
+
+    // 动图只有一整包：zip 到了就算完成，编码会自己排进编码队列
+    if (record.type === 'ugoira') {
+      if (state.imageIndex.get(pid)?.video) return sendJson(res, 200, { status: 'already', files: 1 });
+
+      const queued = enqueueUgoira([pid], { priority: true });
+      if (queued.blocked) return sendJson(res, 429, { error: guardMessage(queued.blocked) });
+
+      const deadline = Date.now() + 180000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(ugoiraZipPath(pid))) return sendJson(res, 200, { status: 'ok', files: 1 });
+        const reason = queue.failed.get(ugoiraTaskKey(pid));
+        if (reason && !queue.queued.has(ugoiraTaskKey(pid))) return sendJson(res, 502, { error: reason });
+        await sleep(250);
+      }
+      return sendJson(res, 504, { error: '下载超时，已转入后台队列继续' });
     }
 
-    const queued = enqueue([pid], { mode: 'full', priority: true });
-    // 守卫拦着就别让它干等 180 秒了，直接把原因说清楚
-    if (queued.blocked) {
-      return sendJson(res, 429, {
-        error:
-          queued.blocked === 'guard'
-            ? '检测到 pixiv 的过度访问警告，下载已停用。确认风险后可点顶部的「恢复运行」解除。'
-            : '今日下载额度已用完，明天会自动恢复，或调大 config.json 里 guard.dailyFileLimit。',
-      });
+    const total = Math.max(1, Number(record.pages) || 1);
+    const missing = [];
+    for (let page = 0; page < total; page += 1) {
+      if (!pageHas(pid, page, 'auto')) missing.push(page);
     }
+    if (missing.length === 0) return sendJson(res, 200, { status: 'already', files: total });
+
+    const queued = enqueuePages([pid], { mode: 'full', priority: true });
+    if (queued.blocked) return sendJson(res, 429, { error: guardMessage(queued.blocked) });
 
     const deadline = Date.now() + 180000;
     while (Date.now() < deadline) {
-      // 之前可能被滚动任务用 first 模式下过，那种 done 不算数，要等 full 那次
-      if (queue.done.has(pid) && (queue.doneMode.get(pid) ?? 'first') === 'full') {
-        const entry = state.imageIndex.get(pid);
-        return sendJson(res, 200, {
-          status: 'ok',
-          files: entry ? entry.pages.size || 1 : 1,
-        });
+      let present = 0;
+      for (let page = 0; page < total; page += 1) {
+        if (pageHas(pid, page, 'auto')) present += 1;
       }
-      if (queue.failed.has(pid)) {
-        return sendJson(res, 502, { error: queue.failed.get(pid) });
+      if (present >= total) return sendJson(res, 200, { status: 'ok', files: present });
+
+      // 缺的页既不在队列也没在跑，说明它们已经失败了 —— 别让前端干等三分钟
+      const stillQueued = missing.some((page) => queue.queued.has(pageTaskKey(pid, page, 'auto')));
+      if (!stillQueued) {
+        const reason = missing.map((page) => queue.failed.get(pageTaskKey(pid, page, 'auto'))).find(Boolean);
+        if (reason) return sendJson(res, 502, { error: reason });
+        return sendJson(res, 200, { status: 'partial', files: present });
       }
+
       await sleep(250);
     }
 
@@ -4153,9 +4451,11 @@ async function gracefulShutdown(reason) {
   syncJob.stopRequested = true;
   if (state.convert?.running) state.convert.stopRequested = true;
   const dropped = queue.pending.splice(0);
-  for (const task of dropped) {
-    // 单页任务的 Promise 必须结掉，否则大图那边会一直等一个不会来的响应
-    if (task.page !== undefined) task.reject(new Error('正在退出'));
+  // 编码队列里还没开始的也一并放掉，等待中的接口会拿到「正在退出」
+  encodeJob.stopRequested = true;
+  for (const task of encodeQueue.splice(0)) {
+    encodeJob.total = Math.max(0, encodeJob.total - 1);
+    for (const waiter of task.waiters) waiter.reject?.(new Error('正在退出'));
   }
   for (const key of [...queue.queued.keys()]) {
     if (!queue.actives.has(key)) queue.queued.delete(key);

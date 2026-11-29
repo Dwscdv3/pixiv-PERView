@@ -2225,6 +2225,44 @@ function cardSignature(record) {
   ]);
 }
 
+/**
+ * 动图封面的悬停预览：鼠标进卡片就把静态封面换成 <video> 直接播。
+ *
+ * 只对「已经编出视频」的动图生效 —— 没有视频时封面保持不动，
+ * 免得鼠标扫过一排卡片时到处建解码器。
+ */
+function startCardPreview(card, record) {
+  if (!record || record.type !== 'ugoira' || !record.localUgoiraVideo) return;
+  const frame = card.querySelector('.frame');
+  if (!frame || frame.querySelector('video.preview')) return;
+
+  const video = document.createElement('video');
+  video.className = 'preview';
+  video.src = `/api/video/${record.pid}`;
+  video.muted = true;
+  video.loop = true;
+  video.autoplay = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  // 等第一帧真的出来了再藏封面，中间不会闪一块黑
+  video.addEventListener('playing', () => frame.classList.add('previewing'), { once: true });
+  video.addEventListener('error', () => stopCardPreview(card), { once: true });
+  frame.appendChild(video);
+  void video.play().catch(() => stopCardPreview(card));
+}
+
+function stopCardPreview(card) {
+  const frame = card?.querySelector('.frame');
+  if (!frame) return;
+  frame.classList.remove('previewing');
+  const video = frame.querySelector('video.preview');
+  if (!video) return;
+  video.pause();
+  video.removeAttribute('src');
+  video.load(); // 释放解码器，别让几十张卡片各自占着一个
+  video.remove();
+}
+
 function createCard(record, { eager = false } = {}) {
   const card = document.createElement('article');
   card.className = 'card';
@@ -2239,9 +2277,11 @@ function createCard(record, { eager = false } = {}) {
   });
   card.addEventListener('mouseenter', () => {
     hoveredRecord = card._record;
+    startCardPreview(card, card._record);
   });
   card.addEventListener('mouseleave', () => {
     if (hoveredRecord === card._record) hoveredRecord = null;
+    stopCardPreview(card);
   });
   state.cardMap.set(String(record.pid), card);
 
@@ -2914,10 +2954,12 @@ function renderUgoiraPanel(info) {
   if (!show) return;
 
   if (job.running) {
+    const label = job.kind === 'avif' ? '压缩' : '编码';
     const percent = job.total > 0 ? Math.round(((job.done + job.failed) / job.total) * 100) : 0;
     els.dlUgoiraJob.textContent =
-      `编码中 ${job.done + job.failed}/${job.total}（${percent}%）` +
+      `${label}中 ${job.done + job.failed}/${job.total}（${percent}%）` +
       (job.current ? ` · ${job.current}` : '') +
+      (job.queued ? ` · 排队 ${job.queued}` : '') +
       (job.failed ? ` · 失败 ${job.failed}` : '');
   } else {
     els.dlUgoiraJob.textContent =
@@ -3118,19 +3160,27 @@ function renderDownloadPanel(data) {
     lines.push(`<div class="dl-line now">☾ 休息 ${formatCountdown(q.pacer.remainingMs)}</div>`);
   }
 
-  // 一个 worker 一行：作品 ID + 第几页
+  // 一个 worker 一行：作品 ID + 这一任务在干什么（第几页 / 原图 / 动图）
   for (const worker of q.workers ?? []) {
-    const page =
-      worker.page === null || worker.page === undefined
-        ? '取页…'
-        : `第 ${Number(worker.page) + 1}${worker.total ? `/${worker.total}` : ''} 页`;
+    let what;
+    if (worker.kind === 'ugoira') {
+      what = '动图';
+    } else {
+      const page =
+        worker.page === null || worker.page === undefined
+          ? '取页…'
+          : `第 ${Number(worker.page) + 1}${worker.total ? `/${worker.total}` : ''} 页`;
+      what = worker.version === 'orig' ? `原图 · ${page}` : page;
+    }
     lines.push(
-      `<div class="dl-line dl-worker">● ${escapeHtml(String(worker.pid))} · ${escapeHtml(page)}</div>`,
+      `<div class="dl-line dl-worker">● ${escapeHtml(String(worker.pid))} · ${escapeHtml(what)}</div>`,
     );
   }
 
   const bits = [];
   if (pendingPages > 0) bits.push(`队列 ${pendingPages} 页`);
+  if (Number(q.pendingOrig) > 0) bits.push(`其中原图 ${q.pendingOrig} 页`);
+  if (Number(q.pendingUgoira) > 0) bits.push(`动图 ${q.pendingUgoira}`);
   if (pagesDone > 0) bits.push(`本次完成 ${pagesDone} 页`);
   if (q.failedCount > 0) bits.push(`失败 ${q.failedCount}`);
   if (bits.length) lines.push(`<div class="dl-line">${bits.join(' · ')}</div>`);
@@ -4188,6 +4238,39 @@ els.lbPanel.addEventListener('click', (event) => {
   }
 });
 
+let ugoiraReadyTimer = null;
+
+/**
+ * 动图正在后台编码：隔一会儿问一次，编好了就把舞台换成视频。
+ *
+ * 下载完的 zip 会自动进编码队列（和 AVIF 压缩共用一条），
+ * 所以这里不用按钮，等着就行。
+ */
+function pollUgoiraVideo(record) {
+  clearTimeout(ugoiraReadyTimer);
+  const tick = async () => {
+    if (lb.record !== record) return;
+    try {
+      const info = await api(`/api/ugoira/info/${record.pid}`);
+      if (info.hasVideo) {
+        record.localUgoiraVideo = true;
+        const card = state.cardMap.get(String(record.pid));
+        if (card) refreshCard(card, record);
+        if (lb.record === record) showLightboxPage();
+        return;
+      }
+    } catch {
+      /* 服务暂时不可用，等下一轮 */
+    }
+    ugoiraReadyTimer = setTimeout(tick, 2500);
+  };
+  ugoiraReadyTimer = setTimeout(tick, 1500);
+}
+
+function stopUgoiraPolling() {
+  clearTimeout(ugoiraReadyTimer);
+}
+
 function showLightboxPage() {
   const record = lb.record;
   if (!record) return;
@@ -4226,6 +4309,7 @@ function showLightboxPage() {
     els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
     renderPageStrip(record, totalPages, page);
     stopStageVideo();
+    stopUgoiraPolling();
   } else if (hasVideo) {
     els.lbEmpty.hidden = true;
     els.lbImage.onload = null;
@@ -4233,6 +4317,7 @@ function showLightboxPage() {
     els.lbImage.removeAttribute('src');
     els.lbImage.style.visibility = 'hidden';
     els.lbPages.innerHTML = '';
+    stopUgoiraPolling();
     playStageVideo(record);
   } else {
     els.lbImage.onload = null;
@@ -4242,6 +4327,9 @@ function showLightboxPage() {
     els.lbPages.innerHTML = '';
     stopStageVideo();
     renderEmptyStage(record, hasZip ? 'ugoira' : 'plain');
+    // 有 zip 说明编码已排上队（或正在编）：等它出视频，别让用户自己去点
+    if (hasZip) pollUgoiraVideo(record);
+    else stopUgoiraPolling();
   }
 
   renderInfoPanel(record);
@@ -4388,6 +4476,7 @@ function closeLightbox() {
   els.lightbox.hidden = true;
   els.lbImage.removeAttribute('src');
   stopStageVideo();
+  stopUgoiraPolling();
   els.lbEmpty.hidden = true;
   lb.record = null;
   document.body.style.overflow = '';
