@@ -68,7 +68,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Gemma 4 的免费层经常撞到「high demand」的 503，隔一两秒再试往往就好了。
  * 只对可重试的上游状态退避，参数错、key 错这类问题直接抛 —— 重试只是白等。
  */
-async function withTransientRetry(task, attempts = 3) {
+async function withTransientRetry(task, attempts = 4) {
   let lastError;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
@@ -79,7 +79,7 @@ async function withTransientRetry(task, attempts = 3) {
         String(err?.message ?? ''),
       );
       if (!retryable || attempt === attempts - 1) throw err;
-      await sleep(1500 * (attempt + 1));
+      await sleep(2000 * (attempt + 1));
     }
   }
   throw lastError;
@@ -136,12 +136,12 @@ function proxyFetch(proxy) {
  * - 要求它按「同条数、同顺序」返回段落数组，条数一致就是天然的对齐，
  *   不需要再发一次请求去拆段落 —— 一条作品始终只花一次调用。
  */
-export function buildTranslatePrompt({ title, paragraphs, targetLang }) {
+export function buildTranslatePrompt({ title, paragraphs, targetLang, extra = '' }) {
   const lang = String(targetLang || '简体中文').trim();
   const list = Array.isArray(paragraphs) ? paragraphs : [];
   const payload = JSON.stringify({ title: String(title ?? ''), paragraphs: list }, null, 1);
 
-  return [
+  const lines = [
     `把下面 Pixiv 作品的标题和简介逐段翻译成${lang}。`,
     '',
     '输入是一个 JSON 对象：title 是作品标题，paragraphs 是按顺序切好的简介段落。',
@@ -154,10 +154,17 @@ export function buildTranslatePrompt({ title, paragraphs, targetLang }) {
     '4. 拟声词、颜文字、符号原样保留，不要翻译成文字描述。',
     '5. 原文已经是目标语言时，原样返回，不要改写。',
     '6. paragraphs 为空数组时，输出也给空数组。',
-    '',
-    '输入：',
-    payload,
-  ].join('\n');
+  ];
+
+  // 用户在「编辑」里追加的提示词：放在通用要求之后、原文之前，
+  // 并标明优先级，否则模型容易把它当成又一条并列规则而忽略冲突。
+  const hint = String(extra ?? '').trim();
+  if (hint) {
+    lines.push('', '额外要求（使用者指定，与上面冲突时以本条为准）：', hint);
+  }
+
+  lines.push('', '输入：', payload);
+  return lines.join('\n');
 }
 
 /**
@@ -221,6 +228,7 @@ export function parseTranslation(rawText, expected = null) {
  * @param {string} [options.baseUrl]  自定义接口地址（一般留空）
  * @param {string} options.title
  * @param {string} options.description
+ * @param {string} [options.extra]  用户追加的提示词（「编辑」按钮），只影响这一次
  */
 export async function translateWithGoogle({
   apiKey,
@@ -230,6 +238,7 @@ export async function translateWithGoogle({
   proxy = '',
   title,
   description,
+  extra = '',
 }) {
   if (!apiKey) throw new AiError('还没有配置 API Key（配置面板 → AI）');
 
@@ -256,7 +265,7 @@ export async function translateWithGoogle({
     response = await withTransientRetry(() =>
       ai.models.generateContent({
         model,
-        contents: buildTranslatePrompt({ title, paragraphs, targetLang }),
+        contents: buildTranslatePrompt({ title, paragraphs, targetLang, extra }),
         config,
       }),
     );
@@ -268,6 +277,9 @@ export async function translateWithGoogle({
       message = parsed?.error?.message ?? message;
     } catch {
       /* 不是 JSON 就原样用 */
+    }
+    if (/high demand|overloaded|UNAVAILABLE|RESOURCE_EXHAUSTED|\b(429|500|503)\b/i.test(message)) {
+      message += '（Gemma 免费层高峰期经常限流，过一会儿点「重翻」再试；也可以在配置里换成 gemini-2.5-flash）';
     }
     throw new AiError(`调用 Google AI 失败：${message}`);
   }

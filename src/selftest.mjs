@@ -1104,6 +1104,21 @@ await test('翻译：提示词交代段数与输出结构，输入也是结构�
   assert.match(prompt, /つづき/);
 });
 
+await test('翻译：追加的提示词进提示词并标明优先级，没给就不出现这一段', () => {
+  const withHint = buildTranslatePrompt({
+    title: 'テスト',
+    paragraphs: ['説明'],
+    targetLang: '简体中文',
+    extra: '人名保留英文',
+  });
+  assert.match(withHint, /额外要求/);
+  assert.match(withHint, /人名保留英文/);
+  assert.match(withHint, /以本条为准/);
+
+  const plain = buildTranslatePrompt({ title: 'テスト', paragraphs: ['説明'] });
+  assert.equal(plain.includes('额外要求'), false);
+});
+
 await test('简介切段：空行分段，整篇没空行时按单换行切', () => {
   assert.deepEqual(splitParagraphs('第一段\n\n第二段'), ['第一段', '第二段']);
   assert.deepEqual(splitParagraphs('第一行\n第二行'), ['第一行', '第二行']);

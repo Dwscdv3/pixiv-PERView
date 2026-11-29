@@ -3459,6 +3459,13 @@ function renderPageStrip(record, totalPages, currentPage) {
   els.lbPages.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
 }
 
+// 简介行右侧的两个小图标：铅笔（追加提示词）与垃圾桶（删除译文）
+const ICON_EDIT =
+  '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path fill="currentColor" d="M11.06 1.94a1.5 1.5 0 0 1 2.12 0l.88.88a1.5 1.5 0 0 1 0 2.12l-8.2 8.2-3.4.7.7-3.4 7.9-8.5zm1.06 1.06-1.1 1.1 1.94 1.94 1.1-1.1a.5.5 0 0 0 0-.7l-.94-.94a.5.5 0 0 0-.7 0zM3.9 11.1l-.3 1.3 1.3-.3 6.5-7-1-1-6.5 7z"/></svg>';
+
+const ICON_TRASH =
+  '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path fill="currentColor" d="M6.2 1.5h3.6l.6 1.3H13v1.4H3V2.8h2.6l.6-1.3zM4.2 4.8h7.6l-.5 8.3a1.2 1.2 0 0 1-1.2 1.1H5.9a1.2 1.2 0 0 1-1.2-1.1l-.5-8.3zM6.4 6.3v6.2h1V6.3h-1zm2.2 0v6.2h1V6.3h-1z"/></svg>';
+
 /**
  * 简介切段：空行优先，整篇没有空行时按单换行切。
  *
@@ -3622,20 +3629,54 @@ function renderInfoPanel(record) {
     )} →</a>`;
   }
 
-  // 简介：翻译按钮挂在「作品简介」右侧，三档切换与删除放在简介下面
+  // 简介：翻译相关的控件全部收在「作品简介」这一行右侧 ——
+  // 三档切换（只作用于简介）、翻译 / 重翻、追加提示词、删除译文。
   const descText = isPlaceholderText(record.description) ? '' : String(record.description ?? '');
   const descTrans = record.desc_trans || '';
   const canTranslate = record.status !== 'unavailable' && record.removed !== 'yes';
+  const stale = hasTranslation && record.trans_fresh === false;
 
   // 没有简介的作品也要有这一行 —— 标题还能翻，翻完也要有地方删
   if (descText || descTrans || canTranslate) {
-    html += `<div class="section section-row"><span>作品简介</span>${
-      canTranslate
-        ? `<button type="button" class="section-btn" data-translate="${escapeHtml(record.pid)}">${
-            hasTranslation ? '重新翻译' : '翻译'
-          }</button>`
-        : ''
-    }</div>`;
+    const tools = [];
+
+    if (hasTranslation && descTrans) {
+      tools.push(
+        '<div class="seg trans-seg">' +
+          `<button type="button" data-trans-mode="orig" class="${transMode === 'orig' ? 'on' : ''}">原文</button>` +
+          `<button type="button" data-trans-mode="trans" class="${transMode === 'trans' ? 'on' : ''}">译文</button>` +
+          `<button type="button" data-trans-mode="both" class="${transMode === 'both' ? 'on' : ''}">对照</button>` +
+          '</div>',
+      );
+    }
+
+    if (canTranslate) {
+      tools.push(
+        `<button type="button" class="section-btn" data-translate="${escapeHtml(record.pid)}">${
+          hasTranslation ? '重翻' : '翻译'
+        }</button>`,
+      );
+    }
+
+    // 「编辑」= 追加一段提示词再翻一次；「删除」只清译文，原文与图片都不动
+    if (hasTranslation && canTranslate) {
+      tools.push(
+        `<button type="button" class="icon-btn" data-trans-edit="${escapeHtml(
+          record.pid,
+        )}" title="追加提示词后重新翻译">${ICON_EDIT}</button>`,
+      );
+    }
+    if (hasTranslation) {
+      tools.push(
+        `<button type="button" class="icon-btn danger" data-trans-delete="${escapeHtml(
+          record.pid,
+        )}" title="只删除译文，原文与图片都不动">${ICON_TRASH}</button>`,
+      );
+    }
+
+    html += `<div class="section section-row"><span class="section-label">作品简介${
+      stale ? '<span class="trans-stale-dot" title="翻译之后原文又改过，建议点「重翻」">!</span>' : ''
+    }</span><span class="section-tools">${tools.join('')}</span></div>`;
 
     html += descText || descTrans
       ? transCardHtml({
@@ -3644,25 +3685,6 @@ function renderInfoPanel(record) {
           mode: hasTranslation ? transMode : 'orig',
         })
       : '<div class="empty-note">这个作品没有简介</div>';
-
-    if (hasTranslation) {
-      const stale = record.trans_fresh === false;
-      html +=
-        '<div class="trans-bar">' +
-        // 只翻了标题（简介为空）时三档没有意义，只留「删除翻译」
-        (descTrans
-          ? '<div class="seg trans-seg">' +
-            `<button type="button" data-trans-mode="orig" class="${transMode === 'orig' ? 'on' : ''}">原文</button>` +
-            `<button type="button" data-trans-mode="trans" class="${transMode === 'trans' ? 'on' : ''}">译文</button>` +
-            `<button type="button" data-trans-mode="both" class="${transMode === 'both' ? 'on' : ''}">对照</button>` +
-            '</div>'
-          : '') +
-        (stale ? '<span class="trans-stale" title="翻译之后原文又改过，旧译文可能不准">原文已变</span>' : '') +
-        `<button type="button" class="trans-del" data-trans-delete="${escapeHtml(
-          record.pid,
-        )}" title="只删除译文，原文与图片都不动">删除翻译</button>` +
-        '</div>';
-    }
   }
 
   els.lbPanelBody.innerHTML = html;
@@ -3905,14 +3927,32 @@ const DELETE_LABELS = { orig: '原图', compressed: '压缩版', 'delete-work': 
  * 译文会写进 data/ 永久保留，第二次打开直接读，不再花 token。
  * 翻完自动切到「对照」——用户点翻译就是为了看译文，停在原文会让人以为没生效。
  */
-async function runTranslation(record, button) {
-  if (!record) return;
-  const original = button.textContent;
-  button.disabled = true;
-  button.textContent = '翻译中…';
+/** 正在翻译的作品：按钮点了以后还没回来时，别让同一个 pid 再发一次。 */
+const transBusy = new Set();
+
+/**
+ * 翻译一条作品。
+ *
+ * @param {object} record
+ * @param {HTMLElement|null} button 触发它的按钮；「编辑」走弹窗时可以不传
+ * @param {string} [extra] 追加给模型的提示词，只在这一次生效
+ */
+async function runTranslation(record, button, extra = '') {
+  if (!record || transBusy.has(String(record.pid))) return;
+  transBusy.add(String(record.pid));
+
+  const original = button ? button.textContent : '';
 
   try {
-    const res = await postJson(`/api/translate/${record.pid}`, {});
+    // 「编辑」不带按钮，也得有个「正在忙」的反馈，否则像什么都没发生
+    if (button) {
+      button.disabled = true;
+      button.textContent = '翻译中…';
+    } else {
+      toast('翻译中…');
+    }
+
+    const res = await postJson(`/api/translate/${record.pid}`, extra ? { extra } : {});
     record.title_trans = res.title_trans ?? '';
     record.desc_trans = res.desc_trans ?? '';
     record.trans_hash = res.trans_hash ?? '';
@@ -3928,13 +3968,31 @@ async function runTranslation(record, button) {
         ? '翻译完成（简介过长，只翻了前 4000 字）'
         : res.aligned === false
           ? '翻译完成（段落数没对齐，先按整段显示）'
-          : '翻译完成',
+          : extra
+            ? '已按追加要求重新翻译'
+            : '翻译完成',
     );
   } catch (err) {
-    button.disabled = false;
-    button.textContent = original;
     toast(err.message, 'warn');
+  } finally {
+    transBusy.delete(String(record.pid));
+    // 成功后面板会整块重渲染，这里操作的是已经脱离文档的旧节点，无副作用
+    if (button) {
+      button.disabled = false;
+      button.textContent = original;
+    }
   }
+}
+
+/** 「编辑」按钮：追加一段提示词后重新翻译。留空等于普通重翻。 */
+function editTranslation(record) {
+  if (!record) return;
+  const extra = window.prompt(
+    '要给 AI 追加什么要求？例如「术语按台湾译法」「人名保留英文」「简介只翻第一段」\n留空则以默认要求重翻。',
+    '',
+  );
+  if (extra === null) return;
+  void runTranslation(record, null, extra.trim());
 }
 
 /** 删除译文：只清这条作品的译文，原文和媒体都不动。想恢复再点一次「翻译」即可。 */
@@ -4083,6 +4141,11 @@ els.lbPanel.addEventListener('click', (event) => {
   const translateBtn = event.target.closest('[data-translate]');
   if (translateBtn) {
     void runTranslation(lb.record, translateBtn);
+    return;
+  }
+
+  if (event.target.closest('[data-trans-edit]')) {
+    editTranslation(lb.record);
     return;
   }
 
@@ -5725,7 +5788,7 @@ function configControlHtml(field) {
   if (field.type === 'text') {
     return (
       `<textarea class="cfg-input" data-path="${path}" spellcheck="false" autocomplete="off" ` +
-      `placeholder="${escapeHtml(String(field.def ?? ''))}">${escapeHtml(String(current))}</textarea>`
+      `placeholder="${escapeHtml(String(field.placeholder ?? field.def ?? ''))}">${escapeHtml(String(current))}</textarea>`
     );
   }
 
@@ -5735,7 +5798,7 @@ function configControlHtml(field) {
     'class="cfg-input"',
     `data-path="${path}"`,
     `value="${escapeHtml(String(current))}"`,
-    `placeholder="${escapeHtml(String(field.def ?? ''))}"`,
+    `placeholder="${escapeHtml(String(field.placeholder ?? field.def ?? ''))}"`,
     'autocomplete="off"',
     'spellcheck="false"',
   ];

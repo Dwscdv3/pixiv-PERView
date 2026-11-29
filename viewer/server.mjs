@@ -248,24 +248,22 @@ const CONFIG_FIELDS = [
 ];
 
 /**
- * 给面板的字段表：只把「密钥从哪来」写成一句实话。
+ * 给面板的字段表：把「密钥从哪来」塞进输入框的 placeholder。
  *
  * 服务端允许留空、退回读 GEMINI_API_KEY / GOOGLE_API_KEY（命令行习惯），
- * 但如果面板上什么都不说，用户会以为「不填也能翻译」，其实是环境变量在付账。
+ * 但这份信息放在说明文字里太长，写在框里一眼就能看到，也不会挤占两行。
  */
 function configFieldsForClient() {
   const envName = process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY' : process.env.GOOGLE_API_KEY ? 'GOOGLE_API_KEY' : '';
   const envKey = envName ? process.env[envName] : '';
-  const configured = Boolean(state.config?.ai?.apiKey);
-
   return CONFIG_FIELDS.map((field) => {
     if (field.path !== 'ai.apiKey') return field;
-    const source = configured
-      ? '当前用的是这里填的密钥。'
-      : envKey
-        ? `当前用的是环境变量 ${envName}（末尾 ${String(envKey).slice(-4)}），这里留空即可。`
-        : '当前没有可用密钥，留空会翻译失败。';
-    return { ...field, help: `Google AI Studio → Get API Key。${source}` };
+    // 这句描述的是「留空会发生什么」，与当前是否已填无关：
+    // 填了密钥也可能是临时借用，随时清空就回到环境变量
+    const placeholder = envKey
+      ? `留空则用环境变量 ${envName}（…${String(envKey).slice(-4)}）`
+      : '还没有可用密钥，留空会翻译失败';
+    return { ...field, placeholder };
   });
 }
 
@@ -3425,6 +3423,10 @@ async function handleApi(req, res, url) {
     const ai = state.config?.ai ?? {};
     const apiKey = String(ai.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '');
 
+    // 「编辑」按钮追加的提示词：只作用于这一次翻译，不写进 data/
+    const body = await readBody(req);
+    const extra = typeof body?.extra === 'string' ? body.extra.trim().slice(0, 800) : '';
+
     try {
       const result = await translateWithGoogle({
         apiKey,
@@ -3434,6 +3436,7 @@ async function handleApi(req, res, url) {
         proxy: state.config?.proxy || '',
         title,
         description,
+        extra,
       });
 
       record.title_trans = result.title || '';

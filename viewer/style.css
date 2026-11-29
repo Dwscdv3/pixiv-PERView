@@ -1570,6 +1570,9 @@ body.right-open .edge-right { right: var(--side-right); }
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  /* 简介行塞了切换、重翻和两个图标，字体渲染偏宽时宁可换行也不要裁掉 */
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 
 .lb-panel .section-btn {
@@ -2968,41 +2971,68 @@ body.booting::after {
   padding-left: 8px;
 }
 
-/* 三档切换与删除放在简介下方 */
-.trans-bar {
-  display: flex;
+/* 简介这一行的控件：三档切换（紧凑）+ 重翻 + 铅笔 + 垃圾桶，全塞进 340px */
+.section-tools {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 8px;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .trans-seg {
-  grid-template-columns: repeat(3, 1fr);
-  flex: 0 0 auto;
-  width: 168px;
+  grid-template-columns: repeat(3, auto);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
   background: rgba(0, 0, 0, .22);
 }
 
-.trans-stale {
-  color: #e0a100;
+.trans-seg button {
   font-size: 10px;
-  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 4px;
 }
 
-.trans-del {
-  margin-left: auto;
-  padding: 1px 8px;
+.trans-stale-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: rgba(224, 161, 0, .22);
+  color: #e0a100;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 18px;
+  padding: 0;
   border: 1px solid rgba(255, 255, 255, .16);
-  border-radius: 999px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
-  font: inherit;
-  font-size: 10px;
-  letter-spacing: .3px;
   cursor: pointer;
-  white-space: nowrap;
+  transition: color .15s, border-color .15s, background .15s;
 }
-.trans-del:hover {
+.icon-btn:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: rgba(106, 169, 255, .12);
+}
+.icon-btn.danger:hover {
   color: #e89090;
   border-color: rgba(232, 144, 144, .5);
   background: rgba(232, 144, 144, .08);
