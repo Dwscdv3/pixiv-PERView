@@ -30,7 +30,9 @@
 - ✅ **14** 失效作品的网络补全：改为「搜索菜单」——大图无图时给 Google / Bing / Danbooru（source: 反查）/
   E-Hentai / Wayback / archive.today，关键词 pid + 标题 + 作者；只开页面，不自作主张抓取
 - ✅ **15** LLM 翻译：Google AI Studio 官方 SDK（@google/genai），默认 gemma-4-31b-it；
-  手动翻单条，标题 + 简介，原文 / 译文 / 对照三档；译文写进 data/ 永久保留，原文改动标「原文已变」
+  手动翻单条，标题 + 简介，输入输出都是结构化 JSON（按段对齐，一次调用不额外拆分）；
+  标题固定「原文 + 译文」对照，简介是原文/译文/对照三档 + 逐段穿插的卡片，另有「删除翻译」；
+  译文写进 data/ 永久保留，原文改动标「原文已变」
 - ✅ **无编号（11-29）** 动图 ugoira → AV1/MP4：SVT-AV1 preset 6、CRF 45 可调、保留 zip 可配置，
   详情页内嵌循环播放，右栏可批量编码
 
@@ -158,6 +160,9 @@
   同时记得把它加进 `src/store.mjs` 的 `FIELD_ORDER`，否则写库时会被静默丢掉。
 - **依赖只有两个**：`@google/genai`（翻译）与 `yauzl`（解动图 zip）。`package-lock.json` 要入库，
   `node_modules/` 已 ignore。加新依赖前先问一句「标准库能不能干」。
+- **AI 密钥**：配置面板留空时读环境变量 `GEMINI_API_KEY` / `GOOGLE_API_KEY`（命令行习惯），
+  面板的 API Key 一行会直接写出「当前用哪个来源、末尾四位」，避免出现「没填也能翻」的困惑
+  —— 不是 Gemma 有免密钥额度，是环境变量在付账。
 - **动图编码需要带 libsvtav1 的 ffmpeg 6+**：`C:\Standalone\ffmpeg.exe` 这种独立安装常见，
   而 PATH 里的可能是 ImageMagick 自带的 4.2.3（没有 SVT）。配置面板「动图 → ffmpeg 路径」可手填，
   留空会按 配置 → 环境变量 → where → 常见目录 逐个探测。

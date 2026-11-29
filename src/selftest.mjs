@@ -38,7 +38,7 @@ import { planTagConversion } from './tag-convert.mjs';
 import { normalizeGroups } from '../viewer/tag-groups.mjs';
 import { hasUsableMeta, isPlaceholderText } from './placeholder.mjs';
 import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
-import { buildTranslatePrompt, parseTranslation } from './ai.mjs';
+import { buildTranslatePrompt, parseTranslation, splitParagraphs } from './ai.mjs';
 import { normalizeDelays } from '../viewer/ugoira.mjs';
 import { decodeHtmlEntities, htmlToText } from './html-text.mjs';
 
@@ -1062,31 +1062,67 @@ await test('实体解码：无 & 的文本原样返回，不额外动空格', ()
   assert.equal(decodeHtmlEntities('&nbsp;'), '\u00a0');
 });
 
-await test('翻译：能从不带修饰的 JSON 里取标题与简介', () => {
-  const out = parseTranslation('{"title":"夏日的少女","description":"画了一位少女。"}');
+await test('翻译：结构化输出按段解析，条数一致算对齐', () => {
+  const out = parseTranslation('{"title":"夏日的少女","paragraphs":["画了一位少女。","谢谢观看。"]}', 2);
   assert.equal(out.title, '夏日的少女');
-  assert.equal(out.description, '画了一位少女。');
+  assert.deepEqual(out.paragraphs, ['画了一位少女。', '谢谢观看。']);
+  assert.equal(out.aligned, true);
+});
+
+await test('翻译：条数对不上要如实标出来，别假装对齐', () => {
+  const out = parseTranslation('{"title":"标题","paragraphs":["合并成一段了"]}', 3);
+  assert.deepEqual(out.paragraphs, ['合并成一段了']);
+  assert.equal(out.aligned, false);
 });
 
 await test('翻译：模型裹了 ```json 或前后加话也能解析', () => {
-  assert.deepEqual(parseTranslation('```json\n{"title":"标题"}\n```'), { title: '标题', description: '' });
-  assert.deepEqual(parseTranslation('好的，结果如下：\n{"title":"标题","description":"简介"}\n希望有帮助'), {
-    title: '标题',
-    description: '简介',
-  });
+  assert.deepEqual(parseTranslation('```json\n{"title":"标题"}\n```'), { title: '标题', paragraphs: [], aligned: null });
+  assert.deepEqual(
+    parseTranslation('好的，结果如下：\n{"title":"标题","paragraphs":["简介"]}\n希望有帮助', 1),
+    { title: '标题', paragraphs: ['简介'], aligned: true },
+  );
+});
+
+await test('翻译：旧版整段 description 也认，按同样规则切段', () => {
+  const out = parseTranslation(JSON.stringify({ title: '标题', description: '第一段\n\n第二段' }), 2);
+  assert.deepEqual(out.paragraphs, ['第一段', '第二段']);
+  assert.equal(out.aligned, true);
 });
 
 await test('翻译：拿不到 JSON 或全空时抛错，不要静默存空译文', () => {
   assert.throws(() => parseTranslation('抱歉，我无法翻译。'), /没有返回可解析的 JSON/);
   assert.throws(() => parseTranslation(''), /空内容/);
-  assert.throws(() => parseTranslation('{"title":"","description":""}'), /没有返回可解析的 JSON/);
+  assert.throws(() => parseTranslation('{"title":"","paragraphs":[]}'), /没有返回可解析的 JSON/);
 });
 
-await test('翻译：提示词里带目标语言和 JSON 格式要求', () => {
-  const prompt = buildTranslatePrompt({ title: 'テスト', description: '説明', targetLang: '繁體中文' });
+await test('翻译：提示词交代段数与输出结构，输入也是结构化 JSON', () => {
+  const prompt = buildTranslatePrompt({ title: 'テスト', paragraphs: ['説明', 'つづき'], targetLang: '繁體中文' });
   assert.match(prompt, /繁體中文/);
-  assert.match(prompt, /"title"/);
+  assert.match(prompt, /"paragraphs"/);
+  assert.match(prompt, /必须有 2 条/);
   assert.match(prompt, /テスト/);
+  assert.match(prompt, /つづき/);
+});
+
+await test('简介切段：空行分段，整篇没空行时按单换行切', () => {
+  assert.deepEqual(splitParagraphs('第一段\n\n第二段'), ['第一段', '第二段']);
+  assert.deepEqual(splitParagraphs('第一行\n第二行'), ['第一行', '第二行']);
+  assert.deepEqual(splitParagraphs('只有一段'), ['只有一段']);
+  assert.deepEqual(splitParagraphs('   '), []);
+  assert.deepEqual(splitParagraphs('甲\r\n\r\n乙'), ['甲', '乙']);
+});
+
+await test('简介切段：段数超过上限时并进最后一段，不丢内容', () => {
+  const many = Array.from({ length: 70 }, (_, i) => `p${i}`).join('\n');
+  const parts = splitParagraphs(many);
+  assert.equal(parts.length, 60);
+  assert.equal(parts[59].startsWith('p59'), true);
+  assert.equal(parts[59].includes('p69'), true);
+});
+
+await test('翻译与排版：同一段原文切出来的段数与发给模型的一致', () => {
+  const text = '开头一句话\n\n中间这段有点长\n换行但不是新段\n\n结尾';
+  assert.equal(splitParagraphs(text).length, 3);
 });
 
 await test('动图：帧时长按文件名对齐，缺帧按 100ms 兜底', () => {

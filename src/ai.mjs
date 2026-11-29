@@ -30,7 +30,37 @@ import { httpsRequest } from './http.mjs';
 /** 简介可能几千字，超长截断：翻不完的部分留着原文，别把整条请求顶爆。 */
 export const MAX_DESCRIPTION_CHARS = 4000;
 
+/** 段数上限。再多就并进最后一段，免得模型输出被 maxOutputTokens 截断。 */
+export const MAX_PARAGRAPHS = 60;
+
 export class AiError extends Error {}
+
+/**
+ * 把简介切成段落。
+ *
+ * 优先按空行切（作者真的分段）；整篇没有空行时退化成按单换行切，
+ * 否则「一首诗」会被当成一个巨大段落，译文的段落对不上原文。
+ *
+ * 前端也有一份同样的切分（viewer/app.js 的 splitParagraphs）——
+ * 那边负责把原文和译文按段穿插，必须与这里切出同样的结果，改一处要改两处。
+ */
+export function splitParagraphs(text) {
+  const raw = String(text ?? '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return [];
+
+  let parts = raw.split(/\n\s*\n/).map((piece) => piece.trim()).filter(Boolean);
+  if (parts.length === 1 && raw.includes('\n')) {
+    parts = raw.split('\n').map((piece) => piece.trim()).filter(Boolean);
+  }
+
+  if (parts.length > MAX_PARAGRAPHS) {
+    const merged = parts.slice(0, MAX_PARAGRAPHS - 1);
+    merged.push(parts.slice(MAX_PARAGRAPHS - 1).join('\n'));
+    parts = merged;
+  }
+
+  return parts;
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -100,30 +130,43 @@ function proxyFetch(proxy) {
 /**
  * 拼提示词。
  *
- * 要求模型只回 JSON，是因为标题和简介要分别落到两个字段里 —— 让它自由发挥，
- * 解析就得靠猜（「标题：xxx」这种格式一旦变化就崩）。
+ * 输入输出都走结构化的 JSON，而不是「把标题和简介拼成一段自然语言」：
+ * - 简介本来就有段落，纯文本进去模型很可能自己合并/换行，回来就对不上原文，
+ *   界面上没法把原文与译文逐段穿插，只能上下各贴一大块。
+ * - 要求它按「同条数、同顺序」返回段落数组，条数一致就是天然的对齐，
+ *   不需要再发一次请求去拆段落 —— 一条作品始终只花一次调用。
  */
-export function buildTranslatePrompt({ title, description, targetLang }) {
+export function buildTranslatePrompt({ title, paragraphs, targetLang }) {
   const lang = String(targetLang || '简体中文').trim();
-  const payload = JSON.stringify({ title: String(title ?? ''), description: String(description ?? '') });
+  const list = Array.isArray(paragraphs) ? paragraphs : [];
+  const payload = JSON.stringify({ title: String(title ?? ''), paragraphs: list }, null, 1);
 
   return [
-    `把下面的 Pixiv 作品标题和简介翻译成${lang}。`,
+    `把下面 Pixiv 作品的标题和简介逐段翻译成${lang}。`,
+    '',
+    '输入是一个 JSON 对象：title 是作品标题，paragraphs 是按顺序切好的简介段落。',
     '',
     '要求：',
-    '1. 只输出一个 JSON 对象，不要 Markdown 代码块、不要解释。格式：{"title":"…","description":"…"}',
-    '2. 保留人名、角色名、作品名等专有名词的原文；必要时可在括号里附译名。',
-    '3. 拟声词、颜文字、符号原样保留，不要翻译成文字描述。',
-    '4. 简介里的换行要保留；原文为空字符串时，译文也给空字符串。',
+    '1. 只输出一个 JSON 对象，不要 Markdown 代码块、不要解释。',
+    '   格式：{"title":"…","paragraphs":["…","…"]}',
+    `2. paragraphs 必须有 ${list.length} 条，顺序与输入一一对应；不要合并、拆分或增删段落。`,
+    '3. 保留人名、角色名、作品名等专有名词的原文；必要时可在括号里附译名。',
+    '4. 拟声词、颜文字、符号原样保留，不要翻译成文字描述。',
     '5. 原文已经是目标语言时，原样返回，不要改写。',
+    '6. paragraphs 为空数组时，输出也给空数组。',
     '',
-    '原文：',
+    '输入：',
     payload,
   ].join('\n');
 }
 
-/** 模型偶尔会裹一层 ```json，或者前后带一句话 —— 这里只负责把 JSON 抠出来。 */
-export function parseTranslation(rawText) {
+/**
+ * 模型偶尔会裹一层 ```json，或者前后带一句话 —— 这里只负责把 JSON 抠出来。
+ *
+ * @param {string} rawText
+ * @param {number} [expected] 输入段落数；给定时一并算出条数是否对得上
+ */
+export function parseTranslation(rawText, expected = null) {
   const text = String(rawText ?? '').trim();
   if (!text) throw new AiError('模型返回了空内容');
 
@@ -138,15 +181,30 @@ export function parseTranslation(rawText) {
   if (start >= 0 && end > start) candidates.push(unfenced.slice(start, end + 1));
 
   for (const candidate of candidates) {
+    let parsed;
     try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object') {
-        const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
-        const description = typeof parsed.description === 'string' ? parsed.description.trim() : '';
-        if (title || description) return { title, description };
-      }
+      parsed = JSON.parse(candidate);
     } catch {
-      /* 换下一种抠法 */
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object') continue;
+
+    const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
+
+    let paragraphs;
+    if (Array.isArray(parsed.paragraphs)) {
+      // 逐条保留位置：空串也留着，否则对齐会整体错位
+      paragraphs = parsed.paragraphs.map((piece) => (typeof piece === 'string' ? piece.trim() : ''));
+    } else if (typeof parsed.description === 'string') {
+      // 旧格式（整段 description）也认，老版本存下的译文还能续上
+      paragraphs = splitParagraphs(parsed.description);
+    } else {
+      paragraphs = [];
+    }
+
+    if (title || paragraphs.some(Boolean)) {
+      const aligned = Number.isFinite(expected) ? paragraphs.length === expected : null;
+      return { title, paragraphs, aligned };
     }
   }
 
@@ -175,7 +233,10 @@ export async function translateWithGoogle({
 }) {
   if (!apiKey) throw new AiError('还没有配置 API Key（配置面板 → AI）');
 
-  const truncated = String(description ?? '').slice(0, MAX_DESCRIPTION_CHARS);
+  const full = String(description ?? '');
+  const truncated = full.length > MAX_DESCRIPTION_CHARS;
+  const paragraphs = splitParagraphs(truncated ? full.slice(0, MAX_DESCRIPTION_CHARS) : full);
+
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -195,7 +256,7 @@ export async function translateWithGoogle({
     response = await withTransientRetry(() =>
       ai.models.generateContent({
         model,
-        contents: buildTranslatePrompt({ title, description: truncated, targetLang }),
+        contents: buildTranslatePrompt({ title, paragraphs, targetLang }),
         config,
       }),
     );
@@ -212,12 +273,16 @@ export async function translateWithGoogle({
   }
 
   const text = typeof response?.text === 'string' ? response.text : '';
-  const parsed = parseTranslation(text);
+  const parsed = parseTranslation(text, paragraphs.length);
 
   return {
-    ...parsed,
+    title: parsed.title,
+    // 存成「空行分段」的纯文本：data/ 里字段还是字符串，读回来按同样规则切就能对齐
+    description: parsed.paragraphs.join('\n\n'),
+    paragraphs: parsed.paragraphs,
+    // 段数对不上说明模型没守规矩，界面只好退成「原文一段、译文一段」的排法
+    aligned: parsed.paragraphs.length === paragraphs.length,
     model,
-    // 原文超长时译文只覆盖前半段，标记一下，界面可以提示
-    truncated: String(description ?? '').length > MAX_DESCRIPTION_CHARS,
+    truncated,
   };
 }

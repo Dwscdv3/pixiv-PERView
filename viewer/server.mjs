@@ -247,6 +247,28 @@ const CONFIG_FIELDS = [
   { path: 'ai.targetLang', group: 'AI', label: '翻译目标语言', type: 'string', effect: 'live', def: '简体中文' },
 ];
 
+/**
+ * 给面板的字段表：只把「密钥从哪来」写成一句实话。
+ *
+ * 服务端允许留空、退回读 GEMINI_API_KEY / GOOGLE_API_KEY（命令行习惯），
+ * 但如果面板上什么都不说，用户会以为「不填也能翻译」，其实是环境变量在付账。
+ */
+function configFieldsForClient() {
+  const envName = process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY' : process.env.GOOGLE_API_KEY ? 'GOOGLE_API_KEY' : '';
+  const envKey = envName ? process.env[envName] : '';
+  const configured = Boolean(state.config?.ai?.apiKey);
+
+  return CONFIG_FIELDS.map((field) => {
+    if (field.path !== 'ai.apiKey') return field;
+    const source = configured
+      ? '当前用的是这里填的密钥。'
+      : envKey
+        ? `当前用的是环境变量 ${envName}（末尾 ${String(envKey).slice(-4)}），这里留空即可。`
+        : '当前没有可用密钥，留空会翻译失败。';
+    return { ...field, help: `Google AI Studio → Get API Key。${source}` };
+  });
+}
+
 function configGet(obj, dotted) {
   return dotted.split('.').reduce((acc, key) => (acc && typeof acc === 'object' ? acc[key] : undefined), obj);
 }
@@ -2380,7 +2402,15 @@ async function flushDescriptionSaves() {
         let touched = false;
         for (const field of SYNC_FIELDS) {
           const fresh = current[field];
-          if (fresh === undefined) continue;
+          if (fresh === undefined) {
+            // 译文被删掉了（内存里字段整个 delete）：文件里也要清，
+            // 否则重启又从文件读回来，删了等于没删
+            if (TRANSLATION_FIELDS.includes(field) && record[field] !== undefined) {
+              delete record[field];
+              touched = true;
+            }
+            continue;
+          }
           const before = record[field];
           const same = typeof fresh === 'number' ? Number(before) === fresh : String(before ?? '') === String(fresh ?? '');
           if (same) continue;
@@ -2406,6 +2436,12 @@ async function flushDescriptionSaves() {
 function cleanDescription(raw) {
   return htmlToText(raw);
 }
+
+/**
+ * 一条作品上属于「译文」的全部字段。删除译文时一起清，
+ * 免得留下 trans_hash 让界面以为还有译文。
+ */
+const TRANSLATION_FIELDS = ['title_trans', 'desc_trans', 'trans_hash', 'trans_at', 'trans_model'];
 
 /**
  * 翻译对应的原文指纹。
@@ -2747,7 +2783,7 @@ async function handleApi(req, res, url) {
    */
   if (url === '/api/config' || url.startsWith('/api/config?')) {
     if (req.method !== 'POST') {
-      return sendJson(res, 200, { config: state.config, fields: CONFIG_FIELDS });
+      return sendJson(res, 200, { config: state.config, fields: configFieldsForClient() });
     }
 
     const body = await readBody(req);
@@ -3362,11 +3398,22 @@ async function handleApi(req, res, url) {
    * 手动触发，不排队、不批量 —— 想翻哪条点哪条。
    */
   if (url.startsWith('/api/translate/') && req.method === 'POST') {
-    const pid = url.split('?')[0].split('/').pop();
-    if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
+    const segments = url.split('?')[0].split('/').slice(3); // [pid] 或 [pid, 'delete']
+    const pid = segments[0] ?? '';
+    const action = segments[1] ?? '';
+    if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
 
     const record = state.byPid.get(String(pid));
     if (!record) return sendJson(res, 404, { error: '找不到这条收藏' });
+
+    // 删译文：只清这条作品的翻译字段，原文一个字都不动
+    if (action === 'delete') {
+      for (const field of TRANSLATION_FIELDS) delete record[field];
+      queueDescriptionSave(pid);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (action) return sendJson(res, 404, { error: '未知操作' });
+
     if (record.status === 'unavailable' || !hasUsableMeta(record)) {
       return sendJson(res, 400, { error: '失效作品的元数据是占位值，没有可翻译的内容' });
     }
@@ -3402,6 +3449,8 @@ async function handleApi(req, res, url) {
         desc_trans: record.desc_trans,
         trans_hash: record.trans_hash,
         truncated: result.truncated,
+        // 段数对不上时界面会退成整段显示，这里如实告诉前端
+        aligned: result.aligned,
       });
     } catch (err) {
       const status = err instanceof AiError ? 400 : 500;

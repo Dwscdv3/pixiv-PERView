@@ -1555,18 +1555,6 @@ body.right-open .edge-right { right: var(--side-right); }
 .lb-panel .chip-tag.type { background: rgba(106, 169, 255, .16); color: #9dc4ff; }
 .lb-panel .chip-tag.private { background: rgba(160, 140, 220, .2); color: #c9bcf5; }
 
-.lb-panel .desc {
-  color: #b9c2d0;
-  margin: 10px 0 14px;
-  padding: 10px 11px;
-  background: rgba(255, 255, 255, .04);
-  border-radius: 8px;
-  font-size: 12px;
-  line-height: 1.75;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 .lb-panel .section {
   margin: 14px 0 6px;
   color: var(--muted);
@@ -2950,7 +2938,7 @@ body.booting::after {
 }
 .lb-search-btn:hover { background: rgba(255, 255, 255, .14); color: var(--text); }
 
-/* ---------- 详情面板：译文三档 ---------- */
+/* ---------- 详情面板：译文（标题对照 + 简介卡片） ---------- */
 
 .title-trans {
   color: #7fb0ff;
@@ -2959,11 +2947,33 @@ body.booting::after {
   margin: -4px 0 8px;
 }
 
+/* 简介卡片：原文与译文同一张卡片，段落按段号穿插 */
+.trans-card {
+  border: 1px solid rgba(255, 255, 255, .09);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .035);
+  padding: 9px 11px 4px;
+}
+
+.trans-card p {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.75;
+}
+
+.trans-card p.tc-trans {
+  color: #9cc2ff;
+  border-left: 2px solid rgba(106, 169, 255, .45);
+  padding-left: 8px;
+}
+
+/* 三档切换与删除放在简介下方 */
 .trans-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-top: 8px;
 }
 
 .trans-seg {
@@ -2979,29 +2989,23 @@ body.booting::after {
   white-space: nowrap;
 }
 
-.trans-refresh,
-.trans-cta {
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, .06);
-  color: var(--text);
+.trans-del {
+  margin-left: auto;
+  padding: 1px 8px;
+  border: 1px solid rgba(255, 255, 255, .16);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
   font: inherit;
-  font-size: 11px;
-  padding: 4px 10px;
+  font-size: 10px;
+  letter-spacing: .3px;
   cursor: pointer;
   white-space: nowrap;
 }
-.trans-refresh { margin-left: auto; }
-.trans-refresh:hover,
-.trans-cta:hover { background: rgba(255, 255, 255, .13); }
-.trans-refresh:disabled,
-.trans-cta:disabled { opacity: .55; cursor: default; }
-
-.desc.trans {
-  color: #9cc2ff;
-  border-left: 2px solid rgba(106, 169, 255, .45);
-  padding-left: 9px;
-  margin-top: 6px;
+.trans-del:hover {
+  color: #e89090;
+  border-color: rgba(232, 144, 144, .5);
+  background: rgba(232, 144, 144, .08);
 }
 
 .media-actions.media-danger {

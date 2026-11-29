@@ -29,7 +29,7 @@ const DEFAULT_SETTINGS = {
   filterOpen: false, // 默认过滤器输入框是否展开（纯 UI 状态，不影响过滤是否生效）
   leftOpen: false,
   rightOpen: false,
-  transMode: 'orig', // 详情面板标题 / 简介显示哪一版：orig | trans | both
+  transMode: 'orig', // 详情面板简介显示哪一版：orig | trans | both（标题固定对照，不受影响）
 };
 
 /** 老版本把默认过滤器存成 -is:unavailable；现在只藏「失效且没有图」的，跟着升级一次。 */
@@ -3459,6 +3459,66 @@ function renderPageStrip(record, totalPages, currentPage) {
   els.lbPages.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
 }
 
+/**
+ * 简介切段：空行优先，整篇没有空行时按单换行切。
+ *
+ * 必须与 src/ai.mjs 的 splitParagraphs 完全一致 —— 那边按这个切法把段落发给模型，
+ * 这边按同一规则切原文与译文，段号才对得上。改一处就要改两处。
+ */
+function splitParagraphs(text) {
+  const MAX_PARAGRAPHS = 60;
+  const raw = String(text ?? '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return [];
+
+  let parts = raw
+    .split(/\n\s*\n/)
+    .map((piece) => piece.trim())
+    .filter(Boolean);
+  if (parts.length === 1 && raw.includes('\n')) {
+    parts = raw
+      .split('\n')
+      .map((piece) => piece.trim())
+      .filter(Boolean);
+  }
+  if (parts.length > MAX_PARAGRAPHS) {
+    const merged = parts.slice(0, MAX_PARAGRAPHS - 1);
+    merged.push(parts.slice(MAX_PARAGRAPHS - 1).join('\n'));
+    parts = merged;
+  }
+  return parts;
+}
+
+/**
+ * 简介卡片。
+ *
+ * 对照模式按段穿插：原文一段、它的译文紧跟在后（蓝色 + 左侧竖线）。
+ * 段数一致才穿插，对不上就退成「原文整块 + 译文整块」——
+ * 硬按位置拼会把完全无关的两段凑到一起，比不穿插更糟。
+ */
+function transCardHtml({ descParas, transParas, mode }) {
+  const orig = (piece) => `<p class="tc-orig">${escapeHtml(piece)}</p>`;
+  const trans = (piece) => `<p class="tc-trans">${escapeHtml(piece)}</p>`;
+
+  // 只有译文、原文为空（简介被清掉或抓取失败）：无论哪档都只能显示译文
+  if (!descParas.length) {
+    return transParas.length ? `<div class="trans-card">${transParas.map(trans).join('')}</div>` : '';
+  }
+
+  if (mode === 'trans' && transParas.length) {
+    return `<div class="trans-card">${transParas.map(trans).join('')}</div>`;
+  }
+
+  if (mode === 'both' && transParas.length) {
+    const body =
+      transParas.length === descParas.length
+        ? descParas.map((piece, index) => orig(piece) + trans(transParas[index])).join('')
+        : descParas.map(orig).join('') + transParas.map(trans).join('');
+    return `<div class="trans-card">${body}</div>`;
+  }
+
+  return `<div class="trans-card">${descParas.map(orig).join('')}</div>`;
+}
+
 function renderInfoPanel(record) {
   // 精简：分级 / AI / 类型做成胶囊，去掉来源和裸链接行
   const chips = [];
@@ -3490,40 +3550,17 @@ function renderInfoPanel(record) {
   const owned = record.bookmark_tags ?? [];
   const tags = record.tags ?? [];
 
-  // 译文三档：原文 / 译文 / 对照。译文本地永久保留，原文改过会标「原文已变」
+  // 译文：标题短，不用切 —— 有译文就永远显示「原文 + 译文」两行（对照样式）。
+  // 原文 / 译文 / 对照 三档只作用于简介，所以这里不看 transMode。
   const hasTranslation = Boolean(record.title_trans || record.desc_trans);
   const transMode = settings.transMode === 'trans' || settings.transMode === 'both' ? settings.transMode : 'orig';
-  const showTrans = hasTranslation && transMode !== 'orig';
   const titleText = displayTitle(record);
   const titleTrans = record.title_trans || '';
 
-  let html = `<h3 data-open="${escapeHtml(record.url ?? '')}" title="在 pixiv 打开">${escapeHtml(
-    showTrans && transMode === 'trans' ? titleTrans || titleText : titleText,
-  )}</h3>`;
+  let html = `<h3 data-open="${escapeHtml(record.url ?? '')}" title="在 pixiv 打开">${escapeHtml(titleText)}</h3>`;
 
-  if (showTrans && transMode === 'both' && titleTrans) {
+  if (titleTrans) {
     html += `<div class="title-trans">${escapeHtml(titleTrans)}</div>`;
-  }
-
-  if (hasTranslation) {
-    const stale = record.trans_fresh === false;
-    html +=
-      '<div class="trans-bar">' +
-      '<div class="seg trans-seg">' +
-      `<button type="button" data-trans-mode="orig" class="${transMode === 'orig' ? 'on' : ''}">原文</button>` +
-      `<button type="button" data-trans-mode="trans" class="${transMode === 'trans' ? 'on' : ''}">译文</button>` +
-      `<button type="button" data-trans-mode="both" class="${transMode === 'both' ? 'on' : ''}">对照</button>` +
-      '</div>' +
-      (stale ? '<span class="trans-stale" title="翻译之后原文又改过，旧译文可能不准">原文已变</span>' : '') +
-      `<button type="button" class="trans-refresh" data-translate="${escapeHtml(record.pid)}">${
-        stale ? '重翻' : '重新翻译'
-      }</button>` +
-      '</div>';
-  } else if (record.status !== 'unavailable' && record.removed !== 'yes') {
-    html +=
-      '<div class="trans-bar">' +
-      `<button type="button" class="trans-cta" data-translate="${escapeHtml(record.pid)}">翻译标题与简介</button>` +
-      '</div>';
   }
 
   if (record.author) {
@@ -3585,18 +3622,46 @@ function renderInfoPanel(record) {
     )} →</a>`;
   }
 
-  // 简介放在最底部，跟着面板一起滚动，不单独做成小滚动框
+  // 简介：翻译按钮挂在「作品简介」右侧，三档切换与删除放在简介下面
   const descText = isPlaceholderText(record.description) ? '' : String(record.description ?? '');
   const descTrans = record.desc_trans || '';
-  if (descText || (showTrans && descTrans)) {
-    html += '<div class="section">作品简介</div>';
-    if (transMode === 'trans' && descTrans) {
-      html += `<div class="desc trans">${escapeHtml(descTrans)}</div>`;
-    } else {
-      if (descText) html += `<div class="desc">${escapeHtml(descText)}</div>`;
-      else if (descTrans) html += `<div class="desc trans">${escapeHtml(descTrans)}</div>`;
-      // 对照：原文在上、译文在下，用颜色区分，不做逐段穿插（原文与译文的段落切分不一定一致）
-      if (transMode === 'both' && descTrans) html += `<div class="desc trans">${escapeHtml(descTrans)}</div>`;
+  const canTranslate = record.status !== 'unavailable' && record.removed !== 'yes';
+
+  // 没有简介的作品也要有这一行 —— 标题还能翻，翻完也要有地方删
+  if (descText || descTrans || canTranslate) {
+    html += `<div class="section section-row"><span>作品简介</span>${
+      canTranslate
+        ? `<button type="button" class="section-btn" data-translate="${escapeHtml(record.pid)}">${
+            hasTranslation ? '重新翻译' : '翻译'
+          }</button>`
+        : ''
+    }</div>`;
+
+    html += descText || descTrans
+      ? transCardHtml({
+          descParas: splitParagraphs(descText),
+          transParas: splitParagraphs(descTrans),
+          mode: hasTranslation ? transMode : 'orig',
+        })
+      : '<div class="empty-note">这个作品没有简介</div>';
+
+    if (hasTranslation) {
+      const stale = record.trans_fresh === false;
+      html +=
+        '<div class="trans-bar">' +
+        // 只翻了标题（简介为空）时三档没有意义，只留「删除翻译」
+        (descTrans
+          ? '<div class="seg trans-seg">' +
+            `<button type="button" data-trans-mode="orig" class="${transMode === 'orig' ? 'on' : ''}">原文</button>` +
+            `<button type="button" data-trans-mode="trans" class="${transMode === 'trans' ? 'on' : ''}">译文</button>` +
+            `<button type="button" data-trans-mode="both" class="${transMode === 'both' ? 'on' : ''}">对照</button>` +
+            '</div>'
+          : '') +
+        (stale ? '<span class="trans-stale" title="翻译之后原文又改过，旧译文可能不准">原文已变</span>' : '') +
+        `<button type="button" class="trans-del" data-trans-delete="${escapeHtml(
+          record.pid,
+        )}" title="只删除译文，原文与图片都不动">删除翻译</button>` +
+        '</div>';
     }
   }
 
@@ -3858,11 +3923,35 @@ async function runTranslation(record, button) {
       saveSettings();
     }
     if (lb.record === record) renderInfoPanel(record);
-    toast(res.truncated ? '翻译完成（简介过长，只翻了前 4000 字）' : '翻译完成');
+    toast(
+      res.truncated
+        ? '翻译完成（简介过长，只翻了前 4000 字）'
+        : res.aligned === false
+          ? '翻译完成（段落数没对齐，先按整段显示）'
+          : '翻译完成',
+    );
   } catch (err) {
     button.disabled = false;
     button.textContent = original;
     toast(err.message, 'warn');
+  }
+}
+
+/** 删除译文：只清这条作品的译文，原文和媒体都不动。想恢复再点一次「翻译」即可。 */
+async function deleteTranslation(record) {
+  if (!record) return;
+  try {
+    await postJson(`/api/translate/${record.pid}/delete`, {});
+    for (const field of ['title_trans', 'desc_trans', 'trans_hash', 'trans_at', 'trans_model']) {
+      delete record[field];
+    }
+    record.trans_fresh = false;
+    settings.transMode = 'orig';
+    saveSettings();
+    if (lb.record === record) renderInfoPanel(record);
+    toast('已删除译文');
+  } catch (err) {
+    toast(`删除失败：${err.message}`, 'warn');
   }
 }
 
@@ -3994,6 +4083,11 @@ els.lbPanel.addEventListener('click', (event) => {
   const translateBtn = event.target.closest('[data-translate]');
   if (translateBtn) {
     void runTranslation(lb.record, translateBtn);
+    return;
+  }
+
+  if (event.target.closest('[data-trans-delete]')) {
+    void deleteTranslation(lb.record);
     return;
   }
 
