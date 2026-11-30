@@ -41,6 +41,13 @@ import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
 import { buildTranslatePrompt, parseTranslation, splitParagraphs } from './ai.mjs';
 import { normalizeDelays } from '../viewer/ugoira.mjs';
 import { decodeHtmlEntities, htmlToText } from './html-text.mjs';
+import {
+  applyUserDataDir,
+  migrateLegacyData,
+  readAccounts,
+  userPaths,
+  writeAccounts,
+} from './accounts.mjs';
 
 let passed = 0;
 const failures = [];
@@ -1203,6 +1210,102 @@ await test('存储：译文与原文指纹能写进文件并读回来', () => {
   assert.equal(back.desc_trans, '说明');
   assert.equal(back.trans_hash, 'abc123');
   assert.equal(back.trans_model, 'gemma-4-31b-it');
+});
+
+await test('账号：数据与缓存目录按 uid 分开，images 不在其中', () => {
+  const root = path.join(tempRoot, 'acct-paths');
+  const paths = userPaths(root, '12345');
+
+  assert.equal(paths.dataDir, path.join(root, 'data', '12345'));
+  assert.equal(paths.cacheDir, path.join(root, '.cache', '12345'));
+  assert.equal(paths.tagGroups, path.join(root, 'data', '12345', 'tag-groups.json'));
+  assert.equal(
+    paths.output.illustPrivate,
+    path.join(root, 'data', '12345', 'bookmarks-illust-private.json'),
+  );
+  // 图片目录是全局的，userPaths 不应该把它也按账号分
+  assert.ok(!paths.dataDir.includes(path.join('images', '12345')));
+});
+
+await test('账号：applyUserDataDir 只改输出与缓存目录', () => {
+  const root = path.join(tempRoot, 'acct-apply');
+  const config = withDefaults({});
+  config.proxy = 'http://127.0.0.1:7897';
+
+  applyUserDataDir(config, root, '777');
+
+  assert.equal(
+    config.output.novelPublic,
+    path.join(root, 'data', '777', 'bookmarks-novel.json'),
+  );
+  assert.equal(config.bookmarkTags.cacheDir, path.join(root, '.cache', '777'));
+  assert.equal(config.proxy, 'http://127.0.0.1:7897', '其它配置不能被顺手改掉');
+
+  // 没有 uid 时保持原样（旧版单账号布局）
+  const legacy = withDefaults({});
+  applyUserDataDir(legacy, root, '');
+  assert.equal(legacy.output.illustPublic, 'data/bookmarks-illust.json');
+});
+
+await test('账号：账号库读写往返，坏条目被丢掉', async () => {
+  const root = path.join(tempRoot, 'acct-store');
+
+  await writeAccounts(root, {
+    current: '111',
+    legacyMigrated: true,
+    accounts: [
+      { uid: '111', name: '甲', cookie: 'PHPSESSID=a' },
+      { uid: '222', name: '', cookie: 'PHPSESSID=b', invalid: true, invalidAt: 1700000000000 },
+    ],
+  });
+
+  const doc = await readAccounts(root);
+  assert.equal(doc.current, '111');
+  assert.equal(doc.accounts.length, 2);
+  assert.equal(doc.accounts[1].uid, '222');
+  assert.equal(doc.accounts[1].name, '222', '空名字回退成 uid');
+  assert.equal(doc.accounts[1].invalid, true, 'Cookie 失效标记要能存下来');
+  assert.equal(doc.accounts[1].invalidAt, 1700000000000);
+  assert.equal(doc.accounts[0].invalid, false);
+  assert.equal(doc.legacyMigrated, true);
+
+  // 手改坏了就当空库处理，不能带着一条 uid 乱码的账号去切目录
+  await fs.writeFile(path.join(root, '.secrets', 'accounts.json'), '{ 坏掉的 json');
+  const broken = await readAccounts(root);
+  assert.deepEqual(broken.accounts, []);
+  assert.equal(broken.current, '');
+});
+
+await test('账号：旧版平铺数据迁移到 data/<uid>/，共用文件不动', async () => {
+  const root = path.join(tempRoot, 'acct-migrate');
+  const dataRoot = path.join(root, 'data');
+  const cacheRoot = path.join(root, '.cache');
+  await fs.mkdir(dataRoot, { recursive: true });
+  await fs.mkdir(cacheRoot, { recursive: true });
+
+  await fs.writeFile(path.join(dataRoot, 'bookmarks-illust.json'), '{}');
+  await fs.writeFile(path.join(dataRoot, 'bookmarks-novel-private.json.bak'), '{}');
+  await fs.writeFile(path.join(dataRoot, 'tag-groups.json'), '{"groups":[]}');
+  // 这两个是共用的，必须留在原地
+  await fs.writeFile(path.join(dataRoot, 'viewer-settings.json'), '{}');
+  await fs.writeFile(path.join(dataRoot, '.gitkeep'), '');
+  await fs.writeFile(path.join(cacheRoot, 'tags-illust-public.json'), '{}');
+
+  const result = await migrateLegacyData(root, '999');
+  assert.equal(result.moved.length, 4);
+  assert.equal(result.remaining, 0);
+
+  await fs.access(path.join(dataRoot, '999', 'bookmarks-illust.json'));
+  await fs.access(path.join(dataRoot, '999', 'bookmarks-novel-private.json.bak'));
+  await fs.access(path.join(dataRoot, '999', 'tag-groups.json'));
+  await fs.access(path.join(cacheRoot, '999', 'tags-illust-public.json'));
+  await fs.access(path.join(dataRoot, 'viewer-settings.json'));
+  await fs.access(path.join(dataRoot, '.gitkeep'));
+
+  // 再跑一次应该是空操作，不会把已经归位的数据再搬一遍
+  const again = await migrateLegacyData(root, '999');
+  assert.equal(again.moved.length, 0);
+  assert.equal(again.remaining, 0);
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

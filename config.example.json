@@ -4,9 +4,7 @@
   "proxy": "http://127.0.0.1:7897",
   "intervalMs": 2000,
 
-  "cookie": "",
-  "cookieFile": ".secrets/cookies.txt",
-  "userId": "",
+  "_账号说明": "账号与 Cookie 不在这里配。右上角账号菜单可以新增账号、编辑每个账号的 Cookie、切换账号；账号库在 .secrets/accounts.json。首次启动若还没有账号库，会用 .secrets/cookies.txt 里的 cookie 识别一次并建库，之后一律以账号库为准。收藏 JSON 与标签组在 data/<uid>/，标签缓存在 .cache/<uid>/；images/ 与守卫额度所有账号共用。",
 
   "includeNovels": true,
 

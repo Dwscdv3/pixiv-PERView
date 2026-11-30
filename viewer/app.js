@@ -235,6 +235,7 @@ for (const id of [
   'bmSave', 'bmCancel', 'bmStatus',
   'bmPick', 'bmPickClose', 'bmPickLead', 'bmPickList', 'bmPickStatus',
   'toast',
+  'accountMenu', 'btnAccount', 'accountName', 'accountAvatar', 'accountPop',
 ]) {
   els[id] = document.getElementById(id);
 }
@@ -6257,6 +6258,354 @@ for (const type of ['wheel', 'pointerdown', 'touchstart']) {
 // 窗口 / 侧栏尺寸变化会改变列数和卡片宽度，行高缓存要重建
 new ResizeObserver(() => scheduleGridPaint(true)).observe(gridWrap);
 
+// ---------- 账号 ----------
+
+const accountUi = { open: false, list: [], current: '', editing: null };
+
+function currentAccount() {
+  return accountUi.list.find((item) => item.uid === accountUi.current) ?? null;
+}
+
+function renderAccountButton() {
+  const account = currentAccount();
+  els.accountName.textContent = account?.name ?? (accountUi.list.length > 0 ? '选择账号' : '未登录');
+  els.btnAccount.title = account
+    ? `${account.name}（uid ${account.uid}）${account.invalid ? ' · Cookie 已失效' : ''}`
+    : '账号';
+  els.btnAccount.classList.toggle('invalid', Boolean(account?.invalid));
+
+  if (account) {
+    els.accountAvatar.src = `/api/avatar/${account.uid}`;
+    els.accountAvatar.hidden = false;
+  } else {
+    els.accountAvatar.removeAttribute('src');
+    els.accountAvatar.hidden = true;
+  }
+}
+
+/** Cookie 失效的小红标：列表与编辑页共用。 */
+function invalidBadge(item, text = 'Cookie 已失效') {
+  return item?.invalid ? `<div class="acct-bad">${text}</div>` : '';
+}
+
+function renderAccountList() {
+  const rows = accountUi.list
+    .map((item) => {
+      const active = item.uid === accountUi.current;
+      return (
+        `<div class="acct-row${active ? ' on' : ''}" data-uid="${escapeHtml(item.uid)}">` +
+        `<img class="acct-avatar" src="/api/avatar/${escapeHtml(item.uid)}" alt="">` +
+        '<div class="acct-id">' +
+        `<div class="acct-name">${escapeHtml(item.name)}</div>` +
+        `<div class="acct-uid">uid ${escapeHtml(item.uid)}${active ? ' · 当前' : ''}</div>` +
+        invalidBadge(item) +
+        '</div>' +
+        '<div class="acct-ops">' +
+        '<button type="button" data-op="cookie" title="更换这个账号的 Cookie">更换 Cookie</button>' +
+        '<button type="button" data-op="rename">改名</button>' +
+        '</div>' +
+        '</div>'
+      );
+    })
+    .join('');
+
+  els.accountPop.innerHTML =
+    '<div class="acct-title">账号</div>' +
+    (rows || '<div class="acct-empty">还没有账号，先添加一个</div>') +
+    '<div class="acct-form" hidden>' +
+    '<textarea class="acct-cookie" rows="3" placeholder="粘贴 PHPSESSID，或从浏览器整段复制 cookie"></textarea>' +
+    '<input class="acct-name-input" placeholder="备注名（可留空，默认用 pixiv 昵称）">' +
+    '<div class="acct-form-actions"><button type="button" data-act="cancel">取消</button>' +
+    '<button type="button" data-act="save">添加</button></div>' +
+    '</div>' +
+    '<button type="button" class="acct-add" data-act="add">＋ 添加账号</button>' +
+    '<div class="acct-hint">收藏、标签组、标签缓存按账号分开；图片共用一份。Cookie 失效会在这里标出；暂不支持删除账号。</div>';
+}
+
+/** 编辑某个账号的 Cookie：只换身份，不改这个账号的数据目录。 */
+function renderAccountEditor() {
+  const item = accountUi.editing;
+  const badge = invalidBadge(item, '当前 Cookie 已失效');
+
+  els.accountPop.innerHTML =
+    '<div class="acct-title">编辑 Cookie</div>' +
+    '<div class="acct-edit-head">' +
+    `<img class="acct-avatar" src="/api/avatar/${escapeHtml(item.uid)}" alt="">` +
+    '<div class="acct-id">' +
+    `<div class="acct-name">${escapeHtml(item.name)}</div>` +
+    `<div class="acct-uid">uid ${escapeHtml(item.uid)}</div>` +
+    badge +
+    '</div></div>' +
+    '<div class="acct-form">' +
+    '<textarea class="acct-edit-cookie" rows="3" placeholder="粘贴这个账号新的 PHPSESSID / 整段 cookie"></textarea>' +
+    '<div class="acct-form-actions"><button type="button" data-act="edit-cancel">取消</button>' +
+    '<button type="button" data-act="edit-save">保存并验证</button></div>' +
+    '</div>' +
+    '<div class="acct-hint">保存前会先向 pixiv 确认这个 Cookie 属于哪个账号；对不上不会写入，会问你要不要新增或切换过去。</div>';
+
+  els.accountPop.querySelector('.acct-edit-cookie')?.focus();
+}
+
+function renderAccountPop() {
+  if (accountUi.editing) renderAccountEditor();
+  else renderAccountList();
+}
+
+/**
+ * 拉账号列表。check=true 时让服务端顺手后台验一次当前 Cookie，
+ * 结果稍后通过第二次拉取体现（服务端返回 checking=true 才需要再拉）。
+ */
+async function loadAccounts({ check = false } = {}) {
+  try {
+    const data = await api(`/api/accounts${check ? '?check=1' : ''}`);
+    accountUi.list = Array.isArray(data.accounts) ? data.accounts : [];
+    accountUi.current = data.current || data.uid || '';
+    renderAccountButton();
+    // 正在编辑时不重绘，否则会把用户刚粘进去的 Cookie 冲掉
+    if (accountUi.open && !accountUi.editing) renderAccountPop();
+    if (data.checking) setTimeout(() => loadAccounts(), 1600);
+  } catch {
+    renderAccountButton();
+  }
+}
+
+function setAccountPop(open) {
+  accountUi.open = Boolean(open);
+  els.accountPop.hidden = !accountUi.open;
+  if (accountUi.open) {
+    accountUi.editing = null;
+    renderAccountPop();
+    loadAccounts({ check: true });
+  } else {
+    accountUi.editing = null;
+  }
+}
+
+async function switchToAccount(uid, message = '已切换账号，正在重新加载…') {
+  try {
+    await postJson('/api/accounts/switch', { uid });
+    toast(message);
+    setTimeout(() => location.reload(), 300);
+  } catch (err) {
+    toast(err.message, 'warn');
+  }
+}
+
+async function renameAccount(account) {
+  const name = prompt(`给「${account.name}」起个名字`, account.name);
+  if (name === null) return;
+  const trimmed = name.trim();
+  if (!trimmed) return;
+
+  try {
+    const data = await api(`/api/accounts/${account.uid}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: trimmed }),
+    });
+    accountUi.list = Array.isArray(data.accounts) ? data.accounts : accountUi.list;
+    accountUi.current = data.current || accountUi.current;
+    renderAccountButton();
+    renderAccountPop();
+    toast('已改名');
+  } catch (err) {
+    toast(err.message, 'warn');
+  }
+}
+
+/**
+ * 新 Cookie 属于别的账号时的处理。
+ *
+ * 铁律：**不把这个 Cookie 写到正在编辑的账号上**（服务端已经拒绝了，这里也不兜底）。
+ * 只给两个出口 —— 更新那个已有账号并切过去，或者把它新增成账号再切过去。
+ */
+async function handleCookieMismatch(target, cookie, info) {
+  const cookieLabel =
+    info.cookieName && info.cookieName !== info.cookieUid
+      ? `${info.cookieName}（uid ${info.cookieUid}）`
+      : `uid ${info.cookieUid}`;
+
+  if (info.existing) {
+    if (info.existing.uid === accountUi.current) {
+      alert(
+        `这个 Cookie 属于当前账号「${info.existing.name}」，不能再关联到「${target.name}」。`,
+      );
+      return;
+    }
+
+    const ok = confirm(
+      `这个 Cookie 属于账号「${info.existing.name}」（uid ${info.cookieUid}），` +
+        `不是「${target.name}」。\n\n要切换到「${info.existing.name}」并用这个新 Cookie 更新它吗？`,
+    );
+    if (!ok) return;
+
+    try {
+      await postJson(`/api/accounts/${info.existing.uid}/cookie`, { cookie });
+      await switchToAccount(info.existing.uid, '已更新 Cookie 并切换账号，正在重新加载…');
+    } catch (err) {
+      toast(err.message, 'warn');
+    }
+    return;
+  }
+
+  const ok = confirm(
+    `这个 Cookie 属于另一个账号（${cookieLabel}），不在列表里。\n\n要把它新增为账号并切换过去吗？`,
+  );
+  if (!ok) return;
+
+  try {
+    const data = await postJson('/api/accounts', { cookie });
+    const uid = data.added?.uid;
+    if (uid) await switchToAccount(uid, '已新增并切换账号，正在重新加载…');
+  } catch (err) {
+    // 并发情况下这个账号可能刚被加进来：直接切过去
+    if (err.status === 409 && err.data?.uid) {
+      await switchToAccount(err.data.uid);
+      return;
+    }
+    toast(err.message, 'warn');
+  }
+}
+
+async function saveAccountCookie(cookie) {
+  const target = accountUi.editing;
+  if (!target) return;
+
+  const saveBtn = els.accountPop.querySelector('button[data-act="edit-save"]');
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '验证中…';
+  }
+
+  try {
+    const data = await postJson(`/api/accounts/${target.uid}/cookie`, { cookie });
+    accountUi.list = Array.isArray(data.accounts) ? data.accounts : accountUi.list;
+    accountUi.current = data.current || accountUi.current;
+    accountUi.editing = null;
+    renderAccountButton();
+    renderAccountPop();
+    toast('已更新 Cookie');
+  } catch (err) {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存并验证';
+    }
+    if (err.status === 409 && err.data?.code === 'ACCOUNT_MISMATCH') {
+      await handleCookieMismatch(target, cookie, err.data);
+      return;
+    }
+    toast(err.message, 'warn');
+  }
+}
+
+async function submitAccountForm(form) {
+  const cookie = form.querySelector('.acct-cookie').value.trim();
+  const name = form.querySelector('.acct-name-input').value.trim();
+  if (!cookie) {
+    toast('请先粘贴 cookie', 'warn');
+    return;
+  }
+
+  const saveBtn = form.querySelector('button[data-act="save"]');
+  saveBtn.disabled = true;
+  saveBtn.textContent = '验证中…';
+
+  try {
+    const data = await postJson('/api/accounts', { cookie, name });
+    accountUi.list = Array.isArray(data.accounts) ? data.accounts : accountUi.list;
+    accountUi.current = data.current || accountUi.current;
+    renderAccountButton();
+    renderAccountPop();
+    toast(`已添加 ${data.added?.name ?? '账号'}`);
+  } catch (err) {
+    // 这个 Cookie 对应的账号已经在列表里：问一句要不要切过去
+    if (err.status === 409 && err.data?.uid) {
+      const existing = accountUi.list.find((item) => item.uid === String(err.data.uid));
+      const label = existing ? `「${existing.name}」` : `uid ${err.data.uid}`;
+      if (existing && confirm(`这个账号${label}已经在列表里，要切换过去吗？`)) {
+        await switchToAccount(existing.uid);
+        return;
+      }
+    }
+    saveBtn.disabled = false;
+    saveBtn.textContent = '添加';
+    toast(err.message, 'warn');
+  }
+}
+
+els.btnAccount.addEventListener('click', (event) => {
+  event.stopPropagation();
+  setAccountPop(!accountUi.open);
+});
+
+els.accountPop.addEventListener('click', (event) => {
+  const actBtn = event.target.closest('button[data-act]');
+  if (actBtn) {
+    const act = actBtn.dataset.act;
+
+    if (act === 'edit-cancel') {
+      accountUi.editing = null;
+      renderAccountPop();
+      return;
+    }
+    if (act === 'edit-save') {
+      const cookie = els.accountPop.querySelector('.acct-edit-cookie')?.value.trim() ?? '';
+      if (!cookie) {
+        toast('请先粘贴 cookie', 'warn');
+        return;
+      }
+      saveAccountCookie(cookie);
+      return;
+    }
+
+    const form = els.accountPop.querySelector('.acct-form');
+    if (act === 'add') {
+      form.hidden = false;
+      actBtn.hidden = true;
+      form.querySelector('.acct-cookie').focus();
+    } else if (act === 'cancel') {
+      form.hidden = true;
+      const addBtn = els.accountPop.querySelector('.acct-add');
+      if (addBtn) addBtn.hidden = false;
+      form.querySelector('.acct-cookie').value = '';
+      form.querySelector('.acct-name-input').value = '';
+    } else if (act === 'save') {
+      submitAccountForm(form);
+    }
+    return;
+  }
+
+  const row = event.target.closest('.acct-row');
+  if (!row) return;
+  const uid = row.dataset.uid;
+  const account = accountUi.list.find((item) => item.uid === uid);
+  if (!account) return;
+
+  const opBtn = event.target.closest('button[data-op]');
+  if (opBtn) {
+    if (opBtn.dataset.op === 'rename') renameAccount(account);
+    else if (opBtn.dataset.op === 'cookie') {
+      accountUi.editing = account;
+      renderAccountPop();
+    }
+    return;
+  }
+
+  if (uid !== accountUi.current) switchToAccount(uid);
+});
+
+document.addEventListener('click', (event) => {
+  if (!accountUi.open) return;
+
+  // 菜单里的按钮可能在这一次点击里把弹层内容整个重绘掉（「更换 Cookie」就是），
+  // 这时 event.target 已经脱离文档，closest('#accountMenu') 找不到祖先，会被
+  // 误判成「点了外面」，弹层一闪就关。composedPath 是派发瞬间定下的路径，
+  // 重绘后依然认得出这次点击来自菜单内部。
+  if (event.composedPath().includes(els.accountMenu)) return;
+
+  setAccountPop(false);
+});
+
 // ---------- 启动 ----------
 
 async function loadState() {
@@ -6700,6 +7049,8 @@ function watchServerMove(port) {
   applySettings();
   try {
     await loadState();
+    // 账号名/头像失败不该挡住首屏，loadAccounts 自己吞错
+    await loadAccounts();
     // 卡片标签位要按使用次数排序，先把这个表拿到再渲染第一屏
     await loadTagUsage();
     if (settings.leftOpen) await loadSidePanel();

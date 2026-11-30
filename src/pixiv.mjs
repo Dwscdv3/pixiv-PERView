@@ -66,13 +66,24 @@ export class PixivError extends Error {
 }
 
 export class PixivClient {
-  constructor({ cookie, proxy, limiter, userId = '', userAgent = DEFAULT_UA, verbose = false }) {
+  constructor({
+    cookie,
+    proxy,
+    limiter,
+    userId = '',
+    userAgent = DEFAULT_UA,
+    verbose = false,
+    // 鉴权状态回调：'invalid' 表示这次请求明确被判定为未登录 / cookie 失效，
+    // 'ok' 表示接口正常返回。查看器用它给账号菜单打「Cookie 已失效」标记。
+    onAuthState = null,
+  }) {
     this.cookie = normalizeCookie(cookie);
     this.proxy = proxy;
     this.limiter = limiter;
     this.userId = String(userId || '');
     this.userAgent = userAgent;
     this.verbose = verbose;
+    this.onAuthState = onAuthState;
     // CSRF token 跟 PHPSESSID 同一个会话周期，读过一次就能复用。
     // 缓存它等于省掉一次「读 120KB 编辑页」——改收藏时那是最贵的一步。
     this.csrfToken = '';
@@ -302,6 +313,11 @@ export class PixivClient {
 
     if (payload.error) {
       const message = payload.message || '未知错误';
+      // 只有「明确是身份问题」才标 cookie 失效：401，或错误文案里提到登录 / cookie / 会话。
+      // 光凭 403 就标会把「作品受限」「过度访问警告」也算进来，那种误报更烦人。
+      if (res.status === 401 || /登录|login|cookie|未授权|セッション|session/i.test(message)) {
+        this.onAuthState?.('invalid');
+      }
       const hint =
         res.status === 403 || /登录|login/i.test(message)
           ? 'cookie 可能已失效，请重新登录 pixiv 并复制新的 PHPSESSID。'
@@ -311,6 +327,7 @@ export class PixivClient {
       throw new PixivError(`Pixiv 返回错误：${message}`, { status: res.status, hint });
     }
 
+    this.onAuthState?.('ok');
     return payload.body;
   }
 

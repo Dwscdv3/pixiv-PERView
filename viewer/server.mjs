@@ -62,6 +62,15 @@ import { createMediaStore, ORIG_EXTENSIONS } from './media.mjs';
 import { encodeUgoira, resolveFfmpeg } from './ugoira.mjs';
 import { translateWithGoogle, AiError } from '../src/ai.mjs';
 import { htmlToText } from '../src/html-text.mjs';
+import {
+  applyUserDataDir,
+  ensureUserDirs,
+  migrateLegacyData,
+  normalizeCookieText,
+  readAccounts,
+  userPaths,
+  writeAccounts,
+} from '../src/accounts.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const IMAGES_DIR = path.join(ROOT, 'images');
@@ -71,7 +80,6 @@ const ORIG_DIR = path.join(IMAGES_DIR, 'orig');
 const THUMB_DIR = path.join(ROOT, 'viewer', '.thumbs');
 const VIEWER_DIR = path.join(ROOT, 'viewer');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
-const TAG_GROUPS_PATH = path.join(ROOT, 'data', 'tag-groups.json');
 
 const BASE_PORT = 7788;
 
@@ -92,14 +100,30 @@ const SOURCES = [
   { key: 'novelPrivate', file: 'bookmarks-novel-private.json', label: '小说·私密', kind: 'novel' },
 ];
 
-/** 来源键 → 数据文件的绝对路径。写回本地时用，和读入用的是同一份映射。 */
-const DATA_FILES = Object.fromEntries(
-  SOURCES.map((source) => [source.key, path.join(ROOT, 'data', source.file)]),
-);
+/**
+ * 来源键 → 数据文件的绝对路径。写回本地时用，和读入用的是同一份映射。
+ *
+ * 必须是函数而不是常量：切账号时 state.dataDir 会变，常量会把旧账号的路径
+ * 一直焊在闭包里，切过去之后写回的还是上一个账号的文件。
+ */
+function dataFiles() {
+  return Object.fromEntries(
+    SOURCES.map((source) => [source.key, path.join(state.dataDir, source.file)]),
+  );
+}
+
+/** 当前账号的标签组文件。 */
+function tagGroupsPath() {
+  return path.join(state.dataDir, 'tag-groups.json');
+}
 
 // ---- 状态 ----
 
 const state = {
+  // 当前账号：'' 表示还没识别出来（此时退回旧版平铺的 data/ 布局）
+  uid: '',
+  dataDir: path.join(ROOT, 'data'),
+  accounts: { format: '', current: '', accounts: [], legacyMigrated: false },
   records: [], // 全部记录，带 source 标记
   byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
@@ -228,9 +252,7 @@ const CONFIG_FIELDS = [
   // 常规
   { path: 'proxy', group: '常规', label: '代理', type: 'url', effect: 'live', def: 'http://127.0.0.1:7897', help: '所有出站请求都走它；写错不如留空' },
   { path: 'intervalMs', group: '常规', label: '接口请求间隔（毫秒）', type: 'int', min: 0, max: 600000, step: 100, effect: 'live', def: 2000, help: '安全范围：Powerful Pixiv Downloader 默认 1600ms，仍有用户触发 429；本项目默认 2000ms，低于 1000ms 风险明显上升，0 = 完全不限速（不建议）' },
-  { path: 'userId', group: '常规', label: '账号 userId', type: 'string', effect: 'live', help: '留空则启动时向 pixiv 询问；多账号切换落地后这一项会改成只读' },
-  { path: 'cookie', group: '常规', label: 'Cookie', type: 'text', effect: 'live', help: '留空则从 cookieFile 读；改完立即生效，并会清掉旧的 CSRF 缓存' },
-  { path: 'cookieFile', group: '常规', label: 'Cookie 文件', type: 'path', effect: 'live', def: '.secrets/cookies.txt' },
+  // 账号与 Cookie 不在这里配：统一走右上角账号菜单（每个账号单独一份 cookie）
 
   // 同步
   { path: 'pageSize.illust', group: '同步', label: '每页条数·插画', type: 'int', min: 1, max: 500, effect: 'live', def: 100 },
@@ -556,7 +578,7 @@ async function loadRecords() {
   const counts = new Map();
 
   for (const source of SOURCES) {
-    const filePath = path.join(ROOT, 'data', source.file);
+    const filePath = path.join(state.dataDir, source.file);
     let document;
     try {
       document = await readDocument(filePath);
@@ -715,7 +737,7 @@ function startConversion({ source, target, group, items }) {
         const result = await withBookmarkLock(() =>
           editBookmark({
             client: state.client,
-            files: DATA_FILES,
+            files: dataFiles(),
             kind: item.kind,
             pid: item.pid,
             tags: item.after,
@@ -2285,7 +2307,7 @@ async function markRecordUnavailable(record) {
   state.unavailable.add(String(record.pid));
   queue.failed.delete(String(record.pid));
 
-  const file = DATA_FILES[record.source];
+  const file = dataFiles()[record.source];
   if (!file) return;
 
   try {
@@ -3506,7 +3528,7 @@ async function flushDescriptionSaves() {
   }
 
   for (const [source, wanted] of bySource) {
-    const filePath = DATA_FILES[source];
+    const filePath = dataFiles()[source];
     if (!filePath) continue;
     try {
       const doc = await readDocument(filePath);
@@ -3938,6 +3960,193 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { total: authors.length, authors });
   }
 
+  /* ── 账号 ──────────────────────────────────────────────────
+   * GET    /api/accounts                列表（不含 cookie）；?check=1 顺带后台验一次当前 cookie
+   * POST   /api/accounts                新增 { cookie, name? }，先向 pixiv 验证再入库
+   * POST   /api/accounts/switch         切换 { uid }
+   * PATCH  /api/accounts/:uid           改名 { name }
+   * POST   /api/accounts/:uid/cookie    改某个账号的 cookie（cookie 必须属于同一个 uid）
+   *
+   * 不提供删除：账号和 data/<uid>/ 是绑定的，从列表里删掉只会让人以为数据也没了。
+   * 真不需要了，手动删 .secrets/accounts.json 里那一条。
+   */
+  if (url.startsWith('/api/accounts')) {
+    const rest = url.split('?')[0].slice('/api/accounts'.length);
+    const segments = rest.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
+
+    if (segments.length === 0) {
+      if (req.method === 'GET') {
+        if (params.get('check') === '1') checkCurrentAccountAuth();
+        return sendJson(res, 200, { ...accountSummary(), checking: Boolean(accountAuthCheck) });
+      }
+
+      if (req.method === 'POST') {
+        let body;
+        try {
+          body = await readBody(req);
+        } catch {
+          return sendJson(res, 400, { error: '请求体不是合法 JSON' });
+        }
+
+        const cookie = normalizeCookieText(body?.cookie ?? '');
+        if (!cookie) return sendJson(res, 400, { error: '请填写 cookie' });
+
+        // 用临时 client 验证，别动当前正在用的那个（验证失败也不影响现有账号）
+        const probeClient = new PixivClient({
+          cookie,
+          proxy: state.config.proxy,
+          limiter: state.client.limiter,
+          userId: '',
+        });
+
+        let probe;
+        try {
+          probe = await probeAccount(probeClient);
+        } catch (err) {
+          return sendJson(res, 400, {
+            code: 'COOKIE_INVALID',
+            error: `Cookie 验证失败：${err.message}`,
+          });
+        }
+
+        const doc = state.accounts;
+        if (doc.accounts.some((item) => item.uid === probe.uid)) {
+          return sendJson(res, 409, {
+            code: 'ACCOUNT_EXISTS',
+            error: `这个账号（uid ${probe.uid}）已经在列表里`,
+            uid: probe.uid,
+          });
+        }
+
+        const name = String(body?.name ?? '').trim() || probe.name;
+        doc.accounts.push({ uid: probe.uid, name, cookie, invalid: false, invalidAt: 0 });
+        await writeAccounts(ROOT, doc);
+        state.accounts = doc;
+
+        return sendJson(res, 200, {
+          ok: true,
+          added: { uid: probe.uid, name },
+          ...accountSummary(),
+        });
+      }
+
+      return sendJson(res, 405, { error: '只支持 GET / POST' });
+    }
+
+    if (segments.length === 1 && segments[0] === 'switch') {
+      if (req.method !== 'POST') return sendJson(res, 405, { error: '只支持 POST' });
+
+      let body;
+      try {
+        body = await readBody(req);
+      } catch {
+        return sendJson(res, 400, { error: '请求体不是合法 JSON' });
+      }
+
+      const uid = String(body?.uid ?? '').trim();
+      if (!/^\d+$/.test(uid)) return sendJson(res, 400, { error: 'uid 不合法' });
+
+      try {
+        const summary = await switchAccount(uid);
+        return sendJson(res, 200, { ok: true, ...summary });
+      } catch (err) {
+        return sendJson(res, err.status ?? 500, { error: err.message });
+      }
+    }
+
+    if (segments.length === 2 && segments[1] === 'cookie') {
+      const uid = segments[0];
+      if (!/^\d+$/.test(uid)) return sendJson(res, 400, { error: 'uid 不合法' });
+      if (req.method !== 'POST') return sendJson(res, 405, { error: '只支持 POST' });
+
+      const doc = state.accounts;
+      const account = doc.accounts.find((item) => item.uid === uid);
+      if (!account) return sendJson(res, 404, { error: '没有这个账号' });
+
+      let body;
+      try {
+        body = await readBody(req);
+      } catch {
+        return sendJson(res, 400, { error: '请求体不是合法 JSON' });
+      }
+
+      const cookie = normalizeCookieText(body?.cookie ?? '');
+      if (!cookie) return sendJson(res, 400, { error: '请填写 cookie' });
+
+      const probeClient = new PixivClient({
+        cookie,
+        proxy: state.config.proxy,
+        limiter: state.client.limiter,
+        userId: '',
+      });
+
+      let probe;
+      try {
+        probe = await probeAccount(probeClient);
+      } catch (err) {
+        return sendJson(res, 400, {
+          code: 'COOKIE_INVALID',
+          error: `Cookie 验证失败：${err.message}`,
+        });
+      }
+
+      // 最要紧的一条：cookie 属于谁，就只认谁。对不上时**什么都不写**，
+      // 把冲突交回前端，由用户决定「新增 / 切换」，绝不把别的账号的 cookie
+      // 挂到这个账号名下 —— 那会让两个账号共用同一个身份。
+      if (probe.uid !== uid) {
+        const conflict = doc.accounts.find((item) => item.uid === probe.uid) ?? null;
+        return sendJson(res, 409, {
+          code: 'ACCOUNT_MISMATCH',
+          error: `这个 Cookie 属于另一个账号（uid ${probe.uid}）`,
+          cookieUid: probe.uid,
+          cookieName: probe.name,
+          existing: conflict ? { uid: conflict.uid, name: conflict.name } : null,
+        });
+      }
+
+      account.cookie = cookie;
+      account.invalid = false;
+      account.invalidAt = 0;
+      await writeAccounts(ROOT, doc);
+
+      if (uid === state.uid) state.client.setCredentials({ cookie, userId: uid });
+
+      return sendJson(res, 200, { ok: true, ...accountSummary() });
+    }
+
+    if (segments.length === 1 && /^\d+$/.test(segments[0])) {
+      const doc = state.accounts;
+      const index = doc.accounts.findIndex((item) => item.uid === segments[0]);
+      if (index < 0) return sendJson(res, 404, { error: '没有这个账号' });
+
+      if (req.method === 'PATCH') {
+        let body;
+        try {
+          body = await readBody(req);
+        } catch {
+          return sendJson(res, 400, { error: '请求体不是合法 JSON' });
+        }
+
+        const name = String(body?.name ?? '').trim();
+        if (!name) return sendJson(res, 400, { error: '名字不能为空' });
+
+        doc.accounts[index].name = name;
+        await writeAccounts(ROOT, doc);
+        return sendJson(res, 200, { ok: true, ...accountSummary() });
+      }
+
+      if (req.method === 'DELETE') {
+        return sendJson(res, 405, {
+          error: '暂不支持删除账号；确实不需要的话，手动编辑 .secrets/accounts.json 移除那一条（data 目录原样保留）',
+        });
+      }
+
+      return sendJson(res, 405, { error: '只支持 PATCH' });
+    }
+
+    return sendJson(res, 404, { error: '未知的账号接口' });
+  }
+
   /* ── 后端配置 ──────────────────────────────────────────────
    * GET  返回 { config, fields }，面板照着 fields 渲染，不硬编码表单。
    * POST 接受 { patch: { 'pacer.pauseChance': 0.02 } }，逐项校验后原子写回 config.json。
@@ -3987,6 +4196,8 @@ async function handleApi(req, res, url) {
     // 运行时状态要叠默认值：文件里只写用户改过的项，
     // 直接拿 next 会让 video / ai / guard 这些整段变成 undefined
     state.config = withDefaults(next);
+    // 磁盘上的 output / cacheDir 是相对默认值，运行时必须换回当前账号的目录
+    applyUserDataDir(state.config, ROOT, state.uid);
 
     /* 热应用：能改字段就生效的就地改，别让用户为了改个间隔去重启。
      * 原则是「改不动的才需要重启」——现在只剩 launch.port（要重新监听）。 */
@@ -4015,21 +4226,6 @@ async function handleApi(req, res, url) {
     if (touchedPaths.has('download.imageIntervalMs') && state.imageLimiter) {
       state.imageLimiter.applySettings({ minIntervalMs: Number(next.download?.imageIntervalMs) || 0 });
       applied.push('图片限速');
-    }
-
-    // 凭据：cookie 为空时回到文件，和启动时的规则保持一致
-    if (touchedPaths.has('cookie') || touchedPaths.has('cookieFile') || touchedPaths.has('userId')) {
-      let cookie = next.cookie ?? '';
-      if (!cookie) {
-        const file = path.join(ROOT, next.cookieFile ?? '.secrets/cookies.txt');
-        try {
-          cookie = (await fsp.readFile(file, 'utf8')).trim();
-        } catch {
-          cookie = '';
-        }
-      }
-      state.client?.setCredentials({ cookie, userId: next.userId ?? '' });
-      applied.push('账号凭据');
     }
 
     // 打开方式是给托盘看的：补发一行握手，launcher 收到就换成新模式
@@ -4109,6 +4305,10 @@ async function handleApi(req, res, url) {
       })),
       downloaded: state.imageIndex.size,
       records: state.records.length,
+      account: {
+        uid: state.uid,
+        name: state.accounts.accounts.find((item) => item.uid === state.uid)?.name ?? '',
+      },
     });
   }
 
@@ -4864,7 +5064,7 @@ async function handleApi(req, res, url) {
       const result = await withBookmarkLock(() =>
         editBookmark({
           client: state.client,
-          files: DATA_FILES,
+          files: dataFiles(),
           kind,
           pid,
           tags,
@@ -4920,7 +5120,7 @@ async function handleApi(req, res, url) {
       const result = await withBookmarkLock(() =>
         setBookmarkRating({
           client: state.client,
-          files: DATA_FILES,
+          files: dataFiles(),
           kind,
           pid,
           rating,
@@ -5580,6 +5780,290 @@ function setupExitHandlers() {
   process.stdin.resume();
 }
 
+/* ── 多账号 ──────────────────────────────────────────────────
+ * 收藏 JSON、标签组、标签缓存按账号分目录（data/<uid>/、.cache/<uid>/）；
+ * images/ 按 pid 存图，跨账号天然共用；守卫额度也共用一个账本。
+ * 账号库本身由 src/accounts.mjs 管，这里只负责「启动时定下来、切换时换过去」。
+ */
+
+/** 旧版单账号布局的 cookie 来源：config.cookie 优先，其次 cookieFile。 */
+async function readLegacyCookie() {
+  const inline = normalizeCookieText(state.config?.cookie ?? '');
+  if (inline) return inline;
+
+  const file = path.join(ROOT, state.config?.cookieFile ?? '.secrets/cookies.txt');
+  try {
+    return normalizeCookieText(await fsp.readFile(file, 'utf8'));
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 识别账号的超时上限。
+ *
+ * 第一次建库要联网认人，但**启动不能一直等**：代理挂了、pixiv 慢、断网时，
+ * resolveUserId 内部会先试接口再试首页 HTML，两段超时叠起来能到一分钟以上，
+ * 期间界面根本打不开。超过这个时间就退回旧版 data/ 布局（数据不动），下次再试。
+ */
+const ACCOUNT_PROBE_TIMEOUT_MS = 15000;
+
+function withTimeout(promise, ms, message) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** 用给定 cookie 探测 uid 与昵称。失败或超时都抛错，由调用方决定怎么降级。 */
+async function probeAccount(client) {
+  return withTimeout(
+    (async () => {
+      const uid = String(await client.resolveUserId());
+      let name = uid;
+      try {
+        const body = await client.ajax(`/ajax/user/${uid}`, { lang: 'zh' }, { fast: true });
+        name = String(body?.name ?? body?.userId ?? uid).trim() || uid;
+      } catch {
+        // 昵称只是装饰，拿不到就退回 uid
+      }
+      return { uid, name };
+    })(),
+    ACCOUNT_PROBE_TIMEOUT_MS,
+    '识别账号超时',
+  );
+}
+
+/**
+ * 启动时把「当前用哪个账号、数据在哪个目录」定下来。
+ *
+ * 三种情况：
+ *   1. 账号库里有选中项 → 直接用；
+ *   2. 没有账号库，但能读到 cookie → 探一次 uid，建库，并把旧版平铺的数据归位；
+ *   3. 连 cookie 都没有 → 退回旧版 data/ 布局（不报错，界面照常能看已下载的图）。
+ *
+ * 第 2 步探测失败（离线 / cookie 失效）也走第 3 种：宁可先用旧布局，
+ * 也不能因为一次网络抖动把数据目录指到错误的地方。
+ */
+async function initAccounts() {
+  const doc = await readAccounts(ROOT);
+  let current = doc.accounts.find((item) => item.uid === doc.current) ?? null;
+
+  if (!current) {
+    const legacyCookie = await readLegacyCookie();
+    if (!legacyCookie) {
+      state.accounts = doc;
+      console.log('  账号：未配置 cookie，使用旧版 data/ 布局');
+      return;
+    }
+
+    state.client.setCredentials({ cookie: legacyCookie, userId: state.config.userId ?? '' });
+
+    let probe;
+    try {
+      probe = await probeAccount(state.client);
+    } catch (err) {
+      state.accounts = doc;
+      console.log(`  账号：自动识别失败（${err.message}），暂用旧版 data/ 布局`);
+      return;
+    }
+
+    const known = doc.accounts.find((item) => item.uid === probe.uid);
+    if (known) {
+      current = known;
+      known.cookie = legacyCookie;
+    } else {
+      current = { uid: probe.uid, name: probe.name, cookie: legacyCookie };
+      doc.accounts.push(current);
+    }
+    doc.current = current.uid;
+    await writeAccounts(ROOT, doc);
+  }
+
+  state.accounts = doc;
+  state.uid = current.uid;
+  state.dataDir = userPaths(ROOT, current.uid).dataDir;
+  applyUserDataDir(state.config, ROOT, current.uid);
+  await ensureUserDirs(ROOT, current.uid);
+  state.client.setCredentials({ cookie: current.cookie, userId: current.uid });
+  console.log(
+    `  账号：${current.name}（uid ${current.uid}） → ${path.relative(ROOT, state.dataDir)}`,
+  );
+
+  // 第一次启用多账号：把平铺在 data/ 与 .cache/ 根下的旧文件归位。只搬一次，
+  // 搬完（且没有遗留）才打标记；中途失败下次启动会接着搬。
+  if (!doc.legacyMigrated) {
+    const result = await migrateLegacyData(ROOT, current.uid, (text) =>
+      console.log(`  [迁移] ${text}`),
+    );
+    if (result.moved.length > 0) {
+      console.log(
+        `  [迁移] ${result.moved.length} 个文件已归位到 ${path.relative(ROOT, result.dataDir)}`,
+      );
+    }
+    if (result.remaining === 0) {
+      doc.legacyMigrated = true;
+      await writeAccounts(ROOT, doc);
+    }
+  }
+}
+
+/** 账号列表的对外形态（不含 cookie）。 */
+function accountSummary() {
+  const current = state.accounts.current || state.uid;
+  return {
+    current,
+    uid: state.uid,
+    accounts: state.accounts.accounts.map((item) => ({
+      uid: item.uid,
+      name: item.name,
+      current: item.uid === current,
+      // Cookie 失效标记：由真实请求的鉴权结果维护（见 noteAccountAuth），重启后仍保留
+      invalid: Boolean(item.invalid),
+      invalidAt: Number(item.invalidAt) || 0,
+    })),
+  };
+}
+
+/**
+ * 记一次鉴权结果。只在状态真的翻转时写盘，避免每个成功请求都去碰账号库。
+ */
+let authFlagTail = Promise.resolve();
+
+function applyAuthFlag(uid, ok) {
+  const account = state.accounts.accounts.find((item) => item.uid === uid);
+  if (!account) return;
+
+  const invalid = !ok;
+  if (Boolean(account.invalid) === invalid) return;
+
+  account.invalid = invalid;
+  account.invalidAt = invalid ? Date.now() : 0;
+
+  if (invalid) {
+    console.log(`[账号] ${account.name} 的 Cookie 已失效，请到右上角账号菜单更新`);
+  }
+
+  authFlagTail = authFlagTail
+    .then(() => writeAccounts(ROOT, state.accounts))
+    .catch(() => {});
+}
+
+/**
+ * 把一次请求的鉴权结果记到「当前账号」头上。
+ *
+ * 只认 client.userId 与 state.uid 一致的响应：切换账号时可能有旧请求迟到，
+ * 不能把上一个账号的失败算到新账号头上。
+ */
+function noteAccountAuth(ok) {
+  const uid = state.client?.userId;
+  if (!uid || uid !== state.uid) return;
+  applyAuthFlag(uid, ok);
+}
+
+/**
+ * 后台验一次当前账号还能不能用。结果不直接返回，而是落到账号库与内存，
+ * 前端稍后再拉一次列表就能看到标记。
+ *
+ * 用临时 client 而不是主 client：这样结果和发起时的 uid 绑在一起，
+ * 中途切账号也不会张冠李戴。30 秒内不重复踢，避免反复开菜单反复请求 pixiv。
+ */
+let accountAuthCheck = null;
+let lastAuthCheckAt = 0;
+
+function checkCurrentAccountAuth() {
+  const uid = state.uid;
+  if (!uid || accountAuthCheck) return;
+  if (Date.now() - lastAuthCheckAt < 30000) return;
+
+  const account = state.accounts.accounts.find((item) => item.uid === uid);
+  if (!account) return;
+
+  lastAuthCheckAt = Date.now();
+
+  const checker = new PixivClient({
+    cookie: account.cookie,
+    proxy: state.config.proxy,
+    limiter: state.client.limiter,
+    userId: uid,
+    onAuthState: (status) => {
+      // 已经切到别的账号了，这次结果作废
+      if (state.uid !== uid) return;
+      applyAuthFlag(uid, status === 'ok');
+    },
+  });
+
+  accountAuthCheck = checker
+    .ajax('/ajax/user/extra', { lang: 'zh' }, { fast: true })
+    .catch(() => {})
+    .finally(() => {
+      accountAuthCheck = null;
+    });
+}
+
+/** 切账号前检查有没有正在跑的任务 —— 有就拒绝，免得写回时两套数据串了。 */
+function accountSwitchBlocked() {
+  if (queue.queued.size > 0 || queue.running) return '还有下载任务在跑或排队';
+  if (syncJob.running) return '收藏同步正在运行';
+  if (state.convert?.running) return '批量转换标签正在运行';
+  if (encodeJob.running || encodeQueue.length > 0) return '编码队列还有任务';
+  if (mediaJob.running) return '媒体维护正在运行';
+  return '';
+}
+
+/**
+ * 切到另一个账号：热换 cookie + uid，重读数据与标签组，images 索引不动（共用）。
+ * 不走重启 —— 用户点在右上角就该立刻看到另一个账号的收藏。
+ */
+async function switchAccount(uid) {
+  const doc = state.accounts;
+  const target = doc.accounts.find((item) => item.uid === String(uid));
+  if (!target) {
+    const err = new Error('没有这个账号');
+    err.status = 404;
+    throw err;
+  }
+
+  const blocked = accountSwitchBlocked();
+  if (blocked) {
+    const err = new Error(blocked);
+    err.status = 409;
+    throw err;
+  }
+
+  state.client.setCredentials({ cookie: target.cookie, userId: target.uid });
+  state.uid = target.uid;
+  // 新账号第一次开菜单要能立刻验一次，别被上一个账号的冷却时间挡住
+  lastAuthCheckAt = 0;
+  state.dataDir = userPaths(ROOT, target.uid).dataDir;
+  applyUserDataDir(state.config, ROOT, target.uid);
+  await ensureUserDirs(ROOT, target.uid);
+
+  doc.current = target.uid;
+  await writeAccounts(ROOT, doc);
+  state.accounts = doc;
+
+  // 上一个账号的内存痕迹要清掉：失效标记、批量转换快照、失败账与「最近完成」
+  // 都是跟这一套收藏走的，串到另一个账号会让卡片莫名显示失败或已下载。
+  state.unavailable.clear();
+  state.convert = null;
+  queue.failed.clear();
+  queue.recentDone.splice(0);
+  queue.donePages.splice(0);
+
+  await loadRecords();
+  state.tagGroups = createTagGroupStore(tagGroupsPath(), {
+    log: (text) => console.log(`  [标签组] ${text}`),
+  });
+
+  console.log(
+    `[账号] 已切换到 ${target.name}（uid ${target.uid}），${state.records.length} 条记录`,
+  );
+  return accountSummary();
+}
+
 async function main() {
   await fsp.mkdir(THUMB_DIR, { recursive: true });
   await fsp.mkdir(TMP_DIR, { recursive: true });
@@ -5595,16 +6079,6 @@ async function main() {
   // 这一行是特意留的：这个开关以前会「静默关闭」（config.json 没写 bookmarkTags 段），
   // 同步进来的作品就是没有标签，界面上一点提示也没有。现在至少启动时能看见状态。
   console.log(`  收藏标签：同步时${state.config.bookmarkTags.enabled ? '会' : '不会'}抓取`);
-  await loadRecords();
-  await refreshIndex();
-
-  state.tagGroups = createTagGroupStore(TAG_GROUPS_PATH, {
-    log: (text) => console.log(`  [标签组] ${text}`),
-  });
-
-  const cookieFile = path.join(ROOT, state.config.cookieFile ?? '.secrets/cookies.txt');
-  let cookie = state.config.cookie ?? '';
-  if (!cookie && fs.existsSync(cookieFile)) cookie = (await fsp.readFile(cookieFile, 'utf8')).trim();
 
   // 节奏控制要在两个限速器之前建好：接口和图片共用同一本账，
   // 休息时整条下载线一起停，而不是各停各的。
@@ -5613,10 +6087,12 @@ async function main() {
   });
 
   state.client = new PixivClient({
-    cookie,
+    cookie: await readLegacyCookie(),
     proxy: state.config.proxy,
     limiter: new RateLimiter(state.config.intervalMs ?? 2000, 250, state.pacer),
     userId: state.config.userId,
+    // 真实请求的鉴权结果直接维护账号的「Cookie 已失效」标记，不用额外巡检
+    onAuthState: (status) => noteAccountAuth(status === 'ok'),
   });
   state.imageLimiter = new RateLimiter(
     state.config.download?.imageIntervalMs ?? 1000,
@@ -5629,6 +6105,16 @@ async function main() {
     statePath: path.join(ROOT, '.secrets', 'guard-state.json'),
     thresholds: { ...DEFAULT_GUARD, ...(state.config.guard ?? {}) },
     log: (text) => console.log(`  ${text}`),
+  });
+
+  // 账号库决定 dataDir，必须在读记录之前定下来
+  await initAccounts();
+
+  await loadRecords();
+  await refreshIndex();
+
+  state.tagGroups = createTagGroupStore(tagGroupsPath(), {
+    log: (text) => console.log(`  [标签组] ${text}`),
   });
 
   console.log(`已加载 ${state.records.length} 条记录，${state.imageIndex.size} 个作品已下载。`);

@@ -38,6 +38,7 @@ import { buildChannels, syncTagsForChannel } from './channels.mjs';
 import { createGuard, GuardTripped, DailyLimitReached } from './guard.mjs';
 import { RequestPacer, DEFAULT_PACER } from './pacer.mjs';
 import { DEFAULT_CONFIG, withDefaults } from './config.mjs';
+import { applyUserDataDir, readAccounts } from './accounts.mjs';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONFIG_PATH = path.join(PROJECT_ROOT, 'config.json');
@@ -101,11 +102,34 @@ async function loadConfig() {
   if (raw.output?.illust) legacyOutput.illustPublic = raw.output.illust;
   if (raw.output?.novel) legacyOutput.novelPublic = raw.output.novel;
 
-  return { ...merged, output: { ...legacyOutput, ...merged.output } };
+  const config = { ...merged, output: { ...legacyOutput, ...merged.output } };
+
+  // 账号库里有选中项时，数据目录跟着账号走（和查看器同一套规则）。
+  // 这里不发请求：只读 accounts.json 里的 current，命令行不需要为了一个路径去联网。
+  try {
+    const accounts = await readAccounts(PROJECT_ROOT);
+    const current = accounts.accounts.find((item) => item.uid === accounts.current);
+    if (current) applyUserDataDir(config, PROJECT_ROOT, current.uid);
+  } catch {
+    // 账号库坏了不影响命令行：退回 config 里的默认路径
+  }
+
+  return config;
 }
 
 async function resolveCookie(config) {
   if (process.env.PIXIV_COOKIE) return process.env.PIXIV_COOKIE.trim();
+
+  // 当前账号优先：账号库里选中的那一份是用户明确指定过的，
+  // 比 config.json 里可能过期的旧 cookie 更可信。
+  try {
+    const accounts = await readAccounts(PROJECT_ROOT);
+    const active = accounts.accounts.find((item) => item.uid === accounts.current);
+    if (active?.cookie) return active.cookie;
+  } catch {
+    // 账号库读不了就继续往下走
+  }
+
   if (config.cookie) return String(config.cookie).trim();
 
   if (config.cookieFile) {
@@ -200,7 +224,7 @@ async function buildClient(config, flags, { pacer = null } = {}) {
         '还差一步：没有找到 Pixiv cookie。任选一种方式提供 ——',
         `  1. 新建 ${relativeToRoot(path.join(PROJECT_ROOT, config.cookieFile))}，写入 PHPSESSID 的值`,
         '  2. 设置环境变量 PIXIV_COOKIE',
-        '  3. 在 config.json 里填 cookie 字段',
+        '  3. 启动查看器，在右上角账号菜单添加账号',
         '',
         '获取方法：浏览器登录 pixiv.net → F12 → Application/存储 → Cookies → 复制 PHPSESSID。',
       ].join('\n'),
@@ -309,6 +333,10 @@ async function commandSync(flags) {
 
   const userId = await client.resolveUserId();
   console.log(`账号 userId: ${userId}\n`);
+
+  // 数据目录以「这次真正登录的账号」为准：环境变量换了 cookie 时，
+  // 也不能把新账号的收藏写进上一个账号的 data/<uid>/。
+  applyUserDataDir(config, PROJECT_ROOT, userId);
 
   const channels = buildChannels(config, {
     novelOnly: Boolean(flags['novel-only']),
