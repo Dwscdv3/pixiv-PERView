@@ -49,8 +49,13 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
-/** 跑一个进程并收集输出；非 0 退出就抛，附带 stderr 尾部（ffmpeg 的报错都在那儿）。 */
-export function runProcess(command, args, { timeoutMs = 10 * 60 * 1000 } = {}) {
+/**
+ * 跑一个进程并收集输出；非 0 退出就抛，附带 stderr 尾部（ffmpeg 的报错都在那儿）。
+ *
+ * `onStdout(text)` 是给 `-progress pipe:1` 用的：ffmpeg 会把进度以 key=value 块打到
+ * stdout，我们要边跑边读，不能等进程结束才看。
+ */
+export function runProcess(command, args, { timeoutMs = 10 * 60 * 1000, onStdout } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -71,7 +76,9 @@ export function runProcess(command, args, { timeoutMs = 10 * 60 * 1000 } = {}) {
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk) => {
-      stdout += chunk;
+      const text = chunk.toString('utf8');
+      stdout += text;
+      onStdout?.(text);
     });
     child.stderr?.on('data', (chunk) => {
       stderr += chunk;
@@ -242,6 +249,7 @@ export async function encodeUgoira({
   ffmpegPath,
   crf = DEFAULT_CRF,
   preset = DEFAULT_PRESET,
+  onProgress = null,
 }) {
   if (!fs.existsSync(zipPath)) throw new UgoiraError('还没下载这个动图的 zip');
 
@@ -259,39 +267,70 @@ export async function encodeUgoira({
   await fsp.mkdir(path.dirname(videoPath), { recursive: true });
   const tmpVideo = `${videoPath}.tmp.mp4`;
 
+  // 进度按「已编到的时间 / 总时长」算。ffmpeg 的 -progress 会定期吐一块 key=value，
+  // out_time_us 是微秒；老版本只给同义但名字叫 out_time_ms 的字段，两个都认。
+  // 第一块常带一个 int64 下限的负值，直接丢掉。
+  const totalUs = Math.max(1, durationMs * 1000);
+  let reported = 0;
+  const report = (ratio) => {
+    const value = Math.max(0, Math.min(1, ratio));
+    if (value <= reported) return;
+    reported = value;
+    onProgress?.(value);
+  };
+  onProgress?.(0);
+
   try {
-    await runProcess(ffmpegPath, [
-      '-y',
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-f',
-      'concat',
-      '-safe',
-      '0',
-      '-i',
-      listPath,
-      // 帧时长是逐帧给的，必须走可变帧率；否则 ffmpeg 会把它当成恒定 25fps 重采样
-      '-fps_mode',
-      'vfr',
-      '-vf',
-      'pad=ceil(iw/2)*2:ceil(ih/2)*2',
-      '-c:v',
-      'libsvtav1',
-      '-preset',
-      String(preset),
-      '-crf',
-      String(crf),
-      '-pix_fmt',
-      'yuv420p',
-      // 动画向调优：主观画质优先，别为 PSNR 把细节磨平
-      '-svtav1-params',
-      'tune=0',
-      '-an',
-      '-movflags',
-      '+faststart',
-      tmpVideo,
-    ]);
+    await runProcess(
+      ffmpegPath,
+      [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        listPath,
+        // 帧时长是逐帧给的，必须走可变帧率；否则 ffmpeg 会把它当成恒定 25fps 重采样
+        '-fps_mode',
+        'vfr',
+        '-vf',
+        'pad=ceil(iw/2)*2:ceil(ih/2)*2',
+        '-c:v',
+        'libsvtav1',
+        '-preset',
+        String(preset),
+        '-crf',
+        String(crf),
+        '-pix_fmt',
+        'yuv420p',
+        // 动画向调优：主观画质优先，别为 PSNR 把细节磨平
+        '-svtav1-params',
+        'tune=0',
+        '-an',
+        '-movflags',
+        '+faststart',
+        // 进度走 stdout（机器可读），stderr 留给报错
+        '-progress',
+        'pipe:1',
+        '-nostats',
+        tmpVideo,
+      ],
+      {
+        onStdout: (text) => {
+          const matches = text.match(/out_time_(?:us|ms)=(-?\d+)/g);
+          if (!matches) return;
+          const last = matches[matches.length - 1];
+          const us = Number(last.slice(last.indexOf('=') + 1));
+          if (!Number.isFinite(us) || us < 0) return;
+          // 收尾那一下留给 end 之后统一报 1，避免编码器内部提前跳到 100%
+          report(Math.min(0.99, us / totalUs));
+        },
+      },
+    );
   } catch (err) {
     await fsp.rm(tmpVideo, { force: true }).catch(() => {});
     await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
@@ -300,6 +339,7 @@ export async function encodeUgoira({
 
   // 先写 tmp 再改名：中途失败不能留下半截 mp4 被当成「已编码」
   await fsp.rename(tmpVideo, videoPath);
+  report(1);
   const stat = await fsp.stat(videoPath);
 
   // 首帧当封面：网格与面板都用它，省得再解一次视频

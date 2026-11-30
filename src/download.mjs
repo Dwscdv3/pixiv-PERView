@@ -33,6 +33,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 import { httpsGet, httpsGetWithRetry } from './http.mjs';
+import { lastMagickProgress, stripMagickMonitor } from './magick.mjs';
 
 const REFERER = 'https://www.pixiv.net/';
 const USER_AGENT =
@@ -94,12 +95,20 @@ export async function detectGone(client, record) {
 }
 
 
-function runProcess(command, args) {
+/**
+ * 跑一条外部命令。
+ *
+ * `onStderr(text)` 用来读 magick `-monitor` 的进度；报错时会把进度行滤掉，
+ * 否则几百行「600 of 1200」会把真正的错误顶出前 300 个字符。
+ */
+function runProcess(command, args, { onStderr } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { windowsHide: true });
     let stderr = '';
     child.stderr.on('data', (chunk) => {
-      stderr += chunk;
+      const text = chunk.toString('utf8');
+      stderr += text;
+      onStderr?.(text);
     });
     child.on('error', (err) => {
       reject(
@@ -113,16 +122,24 @@ function runProcess(command, args) {
       if (code === 0) {
         resolve();
       } else {
-        reject(new DownloadError(`${command} 退出码 ${code}：${stderr.slice(0, 300)}`));
+        reject(new DownloadError(`${command} 退出码 ${code}：${stripMagickMonitor(stderr).slice(0, 300)}`));
       }
     });
   });
 }
 
+/**
+ * 「这个文件算已下好」的门槛，和 viewer 那边保持一致。
+ *
+ * 只看 access 会把「写到一半就断」的 0 字节文件当成已完成：此后每次下载都跳过它，
+ * 界面上却永远缺那一页。阈值压到 64 字节，只拦空壳和明显写断的。
+ */
+const MIN_VALID_BYTES = 64;
+
 async function fileExists(target) {
   try {
-    await fs.access(target);
-    return true;
+    const stat = await fs.stat(target);
+    return stat.isFile() && stat.size >= MIN_VALID_BYTES;
   } catch {
     return false;
   }
@@ -172,7 +189,7 @@ async function downloadOne(client, record, ctx) {
 }
 
 async function downloadOneInner(client, record, ctx) {
-  const { outDir, tmpDir, imageLimiter, proxy, quality, keepOriginal, dryRun, firstPageOnly } = ctx;
+  const { outDir, tmpDir, imageLimiter, proxy, quality, keepOriginal, dryRun, firstPageOnly, onBytes } = ctx;
   const result = { files: [], skipped: 0, originalBytes: 0, finalBytes: 0, kind: record.type };
 
   const saveBinary = async (url, target) => {
@@ -188,6 +205,8 @@ async function downloadOneInner(client, record, ctx) {
         binary: true,
         timeoutMs: 120000,
         headers: { Referer: REFERER, 'User-Agent': USER_AGENT, Accept: 'image/*,*/*' },
+        onBytes: (received, total) =>
+          onBytes?.({ pid: String(record.pid), page: null, phase: 'download', received, total }),
       }),
     );
     if (res.status !== 200) throw new DownloadError(`HTTP ${res.status}`);
@@ -280,6 +299,8 @@ async function downloadOneInner(client, record, ctx) {
         binary: true,
         timeoutMs: 180000,
         headers: { Referer: REFERER, 'User-Agent': USER_AGENT, Accept: 'image/*,*/*' },
+        onBytes: (received, total) =>
+          onBytes?.({ pid: String(record.pid), page: index, phase: 'download', received, total }),
       }),
     );
     if (res.status !== 200) throw new DownloadError(`HTTP ${res.status}`);
@@ -288,7 +309,21 @@ async function downloadOneInner(client, record, ctx) {
     result.originalBytes += res.bytes;
 
     try {
-      await runProcess('magick', [tempFile, '-quality', String(quality), target]);
+      await runProcess('magick', [tempFile, '-monitor', '-quality', String(quality), target], {
+        onStderr: (text) => {
+          const progress = lastMagickProgress(text);
+          if (progress) {
+            onBytes?.({
+              pid: String(record.pid),
+              page: index,
+              phase: 'compress',
+              received: progress.done,
+              total: progress.total,
+              ratio: progress.ratio,
+            });
+          }
+        },
+      });
     } finally {
       // 清理失败不能当成下载失败 —— 成品已经写好了，原图残留最多占点空间，
       // 一轮 rm 抛错就把整个作品判失败是不合理的。
@@ -330,6 +365,8 @@ export async function downloadRecords(client, options) {
     onProgress,
     // 单页进度：作品任务里每写完一页回调一次，界面按「第几页 / 共几页」显示
     onPage,
+    // 字节级进度（下载百分比）：{ pid, page, phase, received, total, ratio }
+    onBytes,
     tempDir,
     firstPageOnly = false,
   } = options;
@@ -373,6 +410,7 @@ export async function downloadRecords(client, options) {
           dryRun,
           firstPageOnly,
           onPage,
+          onBytes,
         });
 
         summary.ok += 1;
@@ -460,6 +498,11 @@ async function downloadSinglePageInner(client, options) {
     // 用户正盯着这一页看，所以这次请求走快速车道：不排后台队列、也不等随机休息
     bypassPacer = false,
     fast = false,
+    onBytes,
+    // 压缩这步可以交给调用方注入（比如丢进编码队列统一排队）；
+    // 不传就地跑 magick，行为和以前一致。签名：
+    //   ({ srcFile, target, quality, onProgress }) => Promise<void>
+    compress,
   } = options;
 
   const pages = await client.ajax(`/ajax/illust/${pid}/pages`, { lang: 'zh' }, { bypassPacer, fast });
@@ -480,6 +523,8 @@ async function downloadSinglePageInner(client, options) {
         binary: true,
         timeoutMs: 180000,
         headers: { Referer: REFERER, 'User-Agent': USER_AGENT, Accept: 'image/*,*/*' },
+        onBytes: (received, total) =>
+          onBytes?.({ pid: String(pid), page: Number(page), phase: 'download', received, total }),
       }),
     { bypassPacer, fast },
   );
@@ -489,7 +534,36 @@ async function downloadSinglePageInner(client, options) {
   await fs.writeFile(tempFile, res.buffer);
 
   try {
-    await runProcess('magick', [tempFile, '-quality', String(quality), target]);
+    if (typeof compress === 'function') {
+      // 压缩被接管（编码队列）：进度仍按 compress 阶段回报，worker 行的进度条才有数据
+      await compress({
+        srcFile: tempFile,
+        target,
+        quality,
+        onProgress: (ratio) =>
+          onBytes?.({
+            pid: String(pid),
+            page: Number(page),
+            phase: 'compress',
+            ratio: Number(ratio) || 0,
+          }),
+      });
+    } else {
+      await runProcess('magick', [tempFile, '-monitor', '-quality', String(quality), target], {
+        onStderr: (text) => {
+          const progress = lastMagickProgress(text);
+          if (!progress) return;
+          onBytes?.({
+            pid: String(pid),
+            page: Number(page),
+            phase: 'compress',
+            received: progress.done,
+            total: progress.total,
+            ratio: progress.ratio,
+          });
+        },
+      });
+    }
   } finally {
     if (!keepOriginal) {
       try {

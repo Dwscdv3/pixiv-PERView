@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=54">
+<link rel="stylesheet" href="style.css?v=60">
 </head>
 <body>
 
@@ -119,42 +119,94 @@
 
   <aside class="side side-right" id="sideRight">
     <div class="side-head">下载管理</div>
-    <div class="dl-summary" id="dlSummary"></div>
-    <div class="dl-bar"><div class="dl-bar-fill" id="dlBar"></div></div>
-    <div class="dl-meta" id="dlMeta">—</div>
-    <div class="dl-media" id="dlMedia" hidden></div>
-    <div class="dl-actions">
-      <button id="syncStart" class="primary" title="从 pixiv 同步收藏（增量或全量）">同步收藏</button>
-      <button id="syncStop" type="button" disabled>停止</button>
-    </div>
-    <div class="sync-meta" id="syncMeta" hidden></div>
-    <div class="sync-bar" id="syncBar" hidden><div class="sync-bar-fill" id="syncFill"></div></div>
-    <div class="dl-actions">
-      <button id="dlAll" class="primary">全部下载</button>
-      <button id="dlFirst" title="每个作品只下载第一页，已有任意一页的作品跳过">只下首页</button>
-      <button id="dlClear">清空</button>
-      <button id="dlVerify" title="逐个读取文件头，检查图片是否损坏">校验</button>
-    </div>
-    <div class="dl-keep" id="dlMaintain">
-      <div class="side-sub">媒体维护</div>
-      <div class="dl-actions">
-        <button id="dlBackfill" title="给已有压缩版、但缺原图的作品逐页补原图（按请求节奏走）">补齐原图</button>
-        <button id="dlCleanup" title="删除已有压缩版的原图，省出空间；压缩版不动">清理原图</button>
+
+    <!-- 概况：当前筛选下的页数账 + 一条两段的进度（已下载 / 待下载） -->
+    <section class="dl-group">
+      <div class="dl-summary" id="dlSummary" title="统计范围：当前筛选下的所有作品页（换分类、搜索、标签、评分都会跟着变）"></div>
+      <div class="dl-bar">
+        <div class="dl-bar-fill dl-bar-done" id="dlBarDone"></div>
+        <div class="dl-bar-fill dl-bar-miss" id="dlBarMiss"></div>
       </div>
-      <div class="dl-job" id="dlMaintStatus" hidden></div>
-    </div>
-    <div class="dl-keep" id="dlUgoira" hidden>
-      <div class="side-sub">动图</div>
-      <div class="dl-ugoira-meta" id="dlUgoiraMeta"></div>
-      <div class="dl-actions">
-        <button id="dlUgoiraAll" title="把还没编码的动图 zip 逐个转成 AV1/MP4">全部编码</button>
-        <button id="dlUgoiraStop" disabled>停止</button>
+      <div class="dl-scope" id="dlScope"></div>
+    </section>
+
+    <!-- 下载队列：在跑的 + 接下来要跑的最多 10 行，快速车道永远排在最前 -->
+    <section class="dl-group">
+      <div class="side-sub queue-head">
+        <span>下载队列</span>
+        <span class="queue-stats" id="dlQueueStats"></span>
       </div>
-      <div class="dl-job" id="dlUgoiraJob" hidden></div>
-    </div>
-    <div class="side-sub">按来源</div>
-    <div class="dl-sources" id="dlSources"></div>
-    <div id="dlFails"></div>
+      <div class="dl-queue-rows" id="dlQueueRows">空闲</div>
+    </section>
+
+    <!-- 编码队列：AVIF 压缩与动图编码共用，行样式与下载队列一致 -->
+    <section class="dl-group">
+      <div class="side-sub queue-head">
+        <span>编码队列</span>
+        <span class="queue-stats" id="dlEncodeStats"></span>
+      </div>
+      <div class="dl-queue-rows" id="dlEncodeRows">空闲</div>
+      <div class="dl-actions" id="dlEncodeActions" hidden>
+        <button id="dlEncodeStop" title="停下还没开始的任务，正在压/编的那一个会走完">停止编码</button>
+      </div>
+    </section>
+
+    <!-- 同步 -->
+    <section class="dl-group">
+      <div class="dl-actions">
+        <button id="syncStart" class="primary" title="从 pixiv 同步收藏（增量或全量）">同步收藏</button>
+        <button id="syncStop" type="button" disabled>停止</button>
+      </div>
+      <div class="sync-meta" id="syncMeta" hidden></div>
+      <div class="sync-bar" id="syncBar" hidden><div class="sync-bar-fill" id="syncFill"></div></div>
+    </section>
+
+    <!-- 下载 -->
+    <section class="dl-group">
+      <div class="dl-actions">
+        <button id="dlAll" class="primary">全部下载</button>
+        <button id="dlFirst" title="每个作品只下载第一页，已有任意一页的作品跳过">只下首页</button>
+        <button id="dlClear">清空</button>
+        <button id="dlVerify" title="逐个完整解码，检查图片是否损坏（两万多张，要跑半小时左右）">校验</button>
+      </div>
+    </section>
+
+    <!-- 维护 -->
+    <section class="dl-group">
+      <div class="dl-keep" id="dlMaintain">
+        <div class="side-sub">媒体维护</div>
+        <div class="dl-actions dl-maintain">
+          <button id="dlBackfill" title="给已有压缩版、但缺原图的页逐页补原图（按请求节奏走）">补齐原图</button>
+          <button id="dlCompressAll" title="把所有「有原图、没压缩」的页按配置的画质压成 AVIF，走编码队列">补齐压缩</button>
+          <button id="dlCleanup" title="只删除「已有压缩版」的页的原图，压缩版不动">清理原图</button>
+          <button id="dlCleanupUgoira" title="只删除「已经有视频」的动图 zip，视频保留照样能看">清理 zip</button>
+        </div>
+        <div class="dl-job" id="dlMaintStatus" hidden></div>
+        <div class="dl-actions" id="dlMaintActions" hidden>
+          <button id="dlMaintStop" title="停下还没处理的条目，正在做的那一个会走完">停止维护</button>
+        </div>
+      </div>
+      <div class="dl-keep" id="dlUgoira" hidden>
+        <div class="side-sub">动图</div>
+        <div class="dl-ugoira-meta" id="dlUgoiraMeta"></div>
+        <div class="dl-actions">
+          <button id="dlUgoiraAll" title="把还没编码的动图 zip 逐个转成 AV1/MP4">全部编码</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 按来源 -->
+    <section class="dl-group">
+      <div class="side-sub">按来源</div>
+      <div class="dl-sources" id="dlSources"></div>
+      <div id="dlFails"></div>
+    </section>
+
+    <!-- 存储空间：统计要 stat 上万个文件，放最底下，不跟进度抢位置 -->
+    <section class="dl-group">
+      <div class="side-sub">存储空间</div>
+      <div class="dl-media" id="dlMedia" hidden></div>
+    </section>
   </aside>
 </div>
 
@@ -445,7 +497,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=76"></script>
+<script src="app.js?v=89"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

@@ -32,7 +32,42 @@ import path from 'node:path';
 /** 改造前所有 AVIF 都是按默认质量压的，没有记录时可安全假设 50。 */
 export const LEGACY_QUALITY = 50;
 
-const ORIG_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif']);
+export const ORIG_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif']);
+
+/**
+ * 「这个文件算有内容」的门槛，和 server.mjs 的 MIN_VALID_BYTES 保持一致。
+ *
+ * 只拦 0 字节和写了一半就断的情况 —— 收藏里有像素画，几百字节的合法图很常见，
+ * 阈值放大就会把它们误判成没下载、反复重下。
+ */
+const MIN_VALID_BYTES = 64;
+
+/** 分批 stat 出一个目录里各文件的大小。两万个文件一次开句柄会被系统限流。 */
+async function readSizes(dir, names, batchSize = 400) {
+  const sizes = new Map();
+  for (let i = 0; i < names.length; i += batchSize) {
+    await Promise.all(
+      names.slice(i, i + batchSize).map(async (name) => {
+        try {
+          sizes.set(name, (await fsp.stat(path.join(dir, name))).size);
+        } catch {
+          sizes.set(name, 0);
+        }
+      }),
+    );
+  }
+  return sizes;
+}
+
+/** 同步版的单文件判定，给每次查询用（stat 一次，比 existsSync 只多一点点）。 */
+function isUsableFile(target) {
+  try {
+    const stat = fs.statSync(target);
+    return stat.isFile() && stat.size >= MIN_VALID_BYTES;
+  } catch {
+    return false;
+  }
+}
 
 export function createMediaStore(imagesDir, { log = () => {} } = {}) {
   const origDir = path.join(imagesDir, 'orig');
@@ -85,9 +120,14 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     } catch {
       /* 目录还没建 */
     }
+    const sizes = await readSizes(imagesDir, names);
+
     for (const name of names) {
       const match = name.match(/^(\d+)_p(\d+)\.avif$/);
       if (!match) continue;
+      // 0 字节 / 写到一半断掉的当没下载：以前只按文件名记账，半截文件会一直占着
+      // 「已下载」的位置，下载器也不会再补这一页。
+      if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
       const key = keyOf(match[1], match[2]);
       seen.add(key);
       const entry = files[key] ?? {};
@@ -100,11 +140,13 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     } catch {
       /* 还没有原图目录 */
     }
+    const origSizes = await readSizes(origDir, origNames);
     for (const name of origNames) {
       const match = name.match(/^(\d+)_p(\d+)\.([a-z0-9]+)$/i);
       if (!match) continue;
       const ext = match[3].toLowerCase();
       if (!ORIG_EXTENSIONS.has(ext)) continue;
+      if ((origSizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
       const key = keyOf(match[1], match[2]);
       seen.add(key);
       const entry = files[key] ?? {};
@@ -115,6 +157,7 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     for (const name of names) {
       const match = name.match(/^(\d+)_ugoira\.mp4$/);
       if (!match) continue;
+      if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
       const key = ugoiraKeyOf(match[1]);
       seen.add(key);
       files[key] = { ...(files[key] ?? {}) };
@@ -135,12 +178,14 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     const entry = files[key] ?? null;
 
     const avifPath = path.join(imagesDir, `${key}.avif`);
-    const hasCompressed = fs.existsSync(avifPath);
+    // 不只看存在：0 字节的空壳要当成没有，否则界面会端出一张碎图，
+    // 而索引那边已经把它算成「未下载」了，两边会对不上。
+    const hasCompressed = isUsableFile(avifPath);
 
     let origPath = null;
     if (entry?.ext) {
       const candidate = path.join(origDir, `${key}.${entry.ext}`);
-      if (fs.existsSync(candidate)) origPath = candidate;
+      if (isUsableFile(candidate)) origPath = candidate;
     }
     if (!origPath) {
       // 索引里没有扩展名（比如手动放进来的文件）：扫一遍目录
@@ -150,7 +195,9 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
           if (!name.startsWith(prefix)) continue;
           const ext = name.slice(prefix.length).toLowerCase();
           if (!ORIG_EXTENSIONS.has(ext)) continue;
-          origPath = path.join(origDir, name);
+          const candidate = path.join(origDir, name);
+          if (!isUsableFile(candidate)) continue;
+          origPath = candidate;
           break;
         }
       } catch {

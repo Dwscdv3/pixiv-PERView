@@ -21,6 +21,20 @@
 
 * { box-sizing: border-box; }
 
+/* hidden 属性永远赢：任何被设成 flex / grid 的元素加了 hidden 都直接消失，
+   不用再逐个补 .xxx[hidden] 规则（此前 .dl-actions[hidden] 就藏不掉） */
+[hidden] { display: none !important; }
+
+/* ---------- 字号层级 ----------
+   全站统一一套刻度，改字号先对照这里：
+   主标题（弹窗/浮层标题）14px / 600
+   作品标题（面板内）     14px / 600
+   区块标题（小节）       12px / 600 / 提亮
+   正文                   全局 13px，面板与弹窗 12px
+   辅助说明               11px muted
+   角标 / 计数            10px
+-------------------------------------- */
+
 html, body {
   margin: 0;
   height: 100%;
@@ -449,9 +463,16 @@ body {
 .side-right {
   width: var(--side-right);
   border-left: 1px solid var(--line);
-  padding: 12px;
-  gap: 10px;
+  padding: 14px 12px;
+  gap: 16px;
   overflow-y: auto;
+}
+
+/* 右栏按功能分包：组与组之间 16px，组内紧凑 8px —— 主次靠间距，不再全堆在一起 */
+.dl-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .side.collapsed { display: none; }
@@ -614,17 +635,20 @@ body {
 }
 
 .side-head {
-  font-size: 12px;
-  color: var(--muted);
-  letter-spacing: .5px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: .3px;
   margin-bottom: 2px;
 }
 
+/* 区块标题：和正文同字号但加粗提亮，层级靠字重与颜色，不靠缩字号 */
 .side-sub {
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 4px;
-  letter-spacing: .4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  margin-top: 2px;
+  letter-spacing: .3px;
 }
 
 .side-empty {
@@ -653,7 +677,9 @@ body {
 .dl-summary .done { color: #7bc47f; }
 .dl-summary .miss { color: var(--warn); }
 
+/* 进度条按「已下载 / 待下载」两段占满一条：绿的走完多少、剩下的灰底就是还差多少 */
 .dl-bar {
+  display: flex;
   height: 6px;
   background: var(--panel-2);
   border-radius: 3px;
@@ -663,23 +689,47 @@ body {
 .dl-bar-fill {
   height: 100%;
   width: 0%;
-  background: linear-gradient(90deg, #4a8fe7, var(--accent));
   transition: width .35s ease;
 }
 
-.dl-meta {
+.dl-bar-done { background: linear-gradient(90deg, #4e9a5c, #7bc47f); }
+.dl-bar-miss { background: rgba(152, 160, 173, .22); }
+
+/* 口径说明：这 4 个数是「当前筛选下」的还是整个收藏的，得让人一眼看见 */
+.dl-scope {
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 队列区块标题：左边是名字，右边挂完成 / 失败，行里就只剩任务 */
+.queue-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.queue-stats {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 下载队列 / 编码队列的行区：行底进度条由 .dl-line .row-bar 负责 */
+.dl-queue-rows {
   font-size: 11px;
   color: var(--muted);
   line-height: 1.6;
   word-break: break-all;
 }
 
-/* 原图 / 压缩的整体占用：和下载进度同一栏，数字用等宽，扫一眼就能比 */
+/* 原图 / 压缩的整体占用：放在右栏最底下，数字用等宽，扫一眼就能比 */
 .dl-media {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  margin: 2px 0 4px;
   font-size: 11px;
   color: var(--muted);
   line-height: 1.7;
@@ -701,8 +751,58 @@ body {
 
 .dl-media-row.warn b { color: #e0a100; }
 
-/* 队列里一个 worker 一行，pid 与页码都要能看清 */
-.dl-line { line-height: 1.6; }
+/* 静态图 / 动图分两段显示：区块标题统一 12px / 600，不再压成小字 */
+.dl-media-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .3px;
+  color: var(--text);
+}
+
+.dl-media-sub:first-child { margin-top: 0; }
+
+/* 队列里一个任务一行：文字底下垫一条半透明的背景进度条，
+   宽度由 JS 按 ratio 写入，下载按字节、压缩按 magick 行数 */
+.dl-line {
+  position: relative;
+  line-height: 1.6;
+}
+
+.dl-line .row-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-radius: 3px;
+  background: rgba(169, 198, 242, .16);
+  pointer-events: none;
+}
+
+/* 文字要抬到进度条上面（绝对定位的 i 会盖住普通文本流） */
+.dl-line .row-text { position: relative; }
+
+/* 刚跑完的那一行：淡出的时长由 JS 按「到下一个请求还要等多久」写进去 */
+.dl-line.ghost { pointer-events: none; }
+
+/* 轮到了但还在限速闸门后面（一个字节都还没收到）：文字压暗一档，也不画空条 */
+.dl-line.waiting { color: var(--muted); }
+
+/* 快速车道（用户当场点开的）：永远排在前面，用强调色区分普通排队 */
+.dl-line.fast { color: var(--accent); }
+.dl-line.fast .row-bar { background: rgba(106, 169, 255, .24); }
+
+/* 排队的任务：比在跑的更暗一档，读的时候一眼分得清 */
+.dl-line.dl-next { color: var(--muted); }
+.dl-line.dl-next.fast { color: var(--accent); }
+
+/* 「以及另外 x 个」：不是任务，只是把剩下的数量交代一声 */
+.dl-line.more {
+  color: var(--muted);
+  font-size: 10px;
+  opacity: .8;
+}
 
 .dl-line.now { color: var(--text); }
 
@@ -736,6 +836,21 @@ body {
 .dl-actions button:hover:not(:disabled) { border-color: var(--accent); }
 .dl-actions button.primary { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
 .dl-actions button:disabled { opacity: .45; cursor: not-allowed; }
+
+/* 媒体维护四个按钮：两列等宽，别让 flex 按文字长短把格子挤得参差不齐 */
+.dl-maintain {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.dl-maintain button {
+  padding-left: 2px;
+  padding-right: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .dl-sources {
   display: flex;
@@ -1206,7 +1321,8 @@ body.overlay-info .card .card-tag.own {
 
 .popover[hidden] { display: none; }
 
-.pop-title { font-size: 11px; color: var(--muted); letter-spacing: 1px; }
+/* 弹窗级主标题：和编辑收藏等弹窗的 h2（14px/600）同一档 */
+.pop-title { font-size: 14px; font-weight: 600; color: var(--text); letter-spacing: .3px; }
 
 .pop-field { display: flex; flex-direction: column; gap: 7px; }
 
@@ -1555,11 +1671,24 @@ body.right-open .edge-right { right: var(--side-right); }
 .lb-panel .chip-tag.type { background: rgba(106, 169, 255, .16); color: #9dc4ff; }
 .lb-panel .chip-tag.private { background: rgba(160, 140, 220, .2); color: #c9bcf5; }
 
+/* 区块标题：12px / 600 提亮，和 12px 正文拉开层级（原先 10px 比正文还小） */
 .lb-panel .section {
   margin: 14px 0 6px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .3px;
+}
+
+/* 标题上的计数：半透明胶囊，压一层不抢标题的视觉重量 */
+.lb-panel .sec-count {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .09);
   color: var(--muted);
-  font-size: 10px;
-  letter-spacing: .6px;
+  font-size: 10.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 
 .lb-panel .taglist { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -1572,10 +1701,12 @@ body.right-open .edge-right { right: var(--side-right); }
   gap: 8px;
 }
 
-/* 只有简介行塞了切换、重翻和两个图标，字体渲染偏宽时才需要换行兜底 */
+/* 简介这一行的控件：三档切换（紧凑）+ 重翻 + 铅笔 + 垃圾桶，全塞进 340px。
+   行本身是区块标题（600），控件不吃字重，标题字重只留给 .trans-label */
 .lb-panel .trans-row {
   flex-wrap: wrap;
   row-gap: 4px;
+  font-weight: 400;
 }
 
 .lb-panel .section-btn {
@@ -1586,6 +1717,8 @@ body.right-open .edge-right { right: var(--side-right); }
   color: var(--muted);
   font: inherit;
   font-size: 10px;
+  /* 标题行现在是 600，按钮不吃这个字重，保持轻一级 */
+  font-weight: 400;
   letter-spacing: .3px;
   cursor: pointer;
   transition: color .15s, border-color .15s, background .15s;
@@ -1609,6 +1742,7 @@ body.right-open .edge-right { right: var(--side-right); }
 .lb-panel .rating-score {
   font-variant-numeric: tabular-nums;
   font-size: 11px;
+  font-weight: 400;
   letter-spacing: 0;
   color: var(--muted);
 }
@@ -1703,8 +1837,9 @@ body.right-open .edge-right { right: var(--side-right); }
 
 .rd-side h3 {
   margin: 0 0 6px;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1.5;
+  font-weight: 600;
   word-break: break-word;
 }
 
@@ -1886,6 +2021,45 @@ body.right-open .edge-right { right: var(--side-right); }
   border-color: var(--accent);
   color: var(--accent);
 }
+
+/* 详情面板的等待进度：补原图 / 压缩都要等，得有条东西在动 */
+.media-progress {
+  margin-bottom: 9px;
+}
+
+.media-progress-bar {
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .1);
+  overflow: hidden;
+}
+
+.media-progress-bar i {
+  display: block;
+  height: 100%;
+  width: 34%;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: media-progress-slide 1.15s ease-in-out infinite;
+}
+
+/* 有真实比例时切成定长：宽度按数据走，不再往返滚 */
+.media-progress-bar i.determinate {
+  animation: none;
+  transition: width .25s linear;
+}
+
+@keyframes media-progress-slide {
+  0% { transform: translateX(-105%); }
+  100% { transform: translateX(305%); }
+}
+
+.media-progress-text {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 .toast.warn { border-color: rgba(224, 164, 88, .6); color: #f0d3a8; }
 
 @keyframes toast-in {
@@ -2024,7 +2198,13 @@ body.bm-open { overflow: hidden; }
   gap: 8px;
   margin-bottom: 6px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+}
+
+/* 区块标题统一处理：第一个 span 是标题本体，加粗提亮 */
+.bm-label > span:first-child {
+  color: var(--text);
+  font-weight: 600;
 }
 
 .bm-label .bm-count {
@@ -2482,7 +2662,7 @@ body.bm-open { overflow: hidden; }
 
 .side-menu .sm-title {
   padding: 5px 9px 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--muted);
   letter-spacing: .4px;
   overflow: hidden;
@@ -2986,6 +3166,8 @@ body.booting::after {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  font-weight: 600;
+  color: var(--text);
 }
 
 .trans-seg {
@@ -3050,7 +3232,8 @@ body.booting::after {
 
 /* ---------- 右栏：媒体维护与动图 ---------- */
 
-.dl-keep { margin-top: 12px; }
+/* 分包后组距由 .dl-group 的 gap 决定，dl-keep 自身不再加 margin */
+.dl-keep { margin-top: 0; }
 .dl-ugoira-meta {
   font-size: 11px;
   color: var(--muted);

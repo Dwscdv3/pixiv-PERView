@@ -283,6 +283,10 @@ function decodeBody(buffer, encoding) {
  * 默认把响应按 UTF-8 解成 `body` 字符串（接口都是 JSON）。
  * 传 `binary: true` 则只给 `buffer` —— 图片、zip 走这条路，按字符串解会损坏文件。
  *
+ * `onBytes(received, total)` 是给进度条用的：按时间节流（默认 120ms 一次），
+ * `total` 取 Content-Length，拿不到就是 0（分块传输）。
+ * 注意重试时计数会从头开始，调用方只当「当前这一次请求」的进度看。
+ *
  * `method` / `body` 是为写操作准备的：编辑收藏要 POST JSON，且必须带
  * `Content-Length`，否则 Pixiv 会把请求体当空。body 一律按 UTF-8 编码，
  * 因为唯一的写接口（bookmarks/add）只收 JSON。
@@ -292,7 +296,16 @@ function decodeBody(buffer, encoding) {
  */
 export async function httpsRequest(
   url,
-  { method = 'GET', headers = {}, body = null, proxy = null, timeoutMs = 60000, binary = false } = {},
+  {
+    method = 'GET',
+    headers = {},
+    body = null,
+    proxy = null,
+    timeoutMs = 60000,
+    binary = false,
+    onBytes = null,
+    bytesIntervalMs = 120,
+  } = {},
 ) {
   const target = new URL(url);
   const port = target.port ? Number(target.port) : 443;
@@ -328,10 +341,24 @@ export async function httpsRequest(
 
     const req = https.request(options, (res) => {
       const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
+      const total = Number(res.headers['content-length']) || 0;
+      let received = 0;
+      let lastReport = 0;
+
+      res.on('data', (chunk) => {
+        chunks.push(chunk);
+        received += chunk.length;
+        if (!onBytes) return;
+        const now = Date.now();
+        if (now - lastReport >= bytesIntervalMs) {
+          lastReport = now;
+          onBytes(received, total);
+        }
+      });
       res.on('end', () => {
         const raw = Buffer.concat(chunks);
         const collected = binary ? raw : decodeBody(raw, res.headers['content-encoding']);
+        if (onBytes) onBytes(received, total || received);
         resolve({
           status: res.statusCode,
           headers: res.headers,

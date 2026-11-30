@@ -220,8 +220,11 @@ for (const id of [
   'btnFilter', 'filterPill', 'filterEnabled', 'filterBox', 'defaultFilter', 'filterSuggest',
   'grid', 'sentinel', 'guardBanner', 'guardText', 'guardResume',
   'pacerBanner', 'pacerText', 'pacerSkip',
-  'dlSummary', 'dlBar', 'dlMeta', 'dlMedia', 'dlAll', 'dlFirst', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
-  'dlBackfill', 'dlCleanup', 'dlMaintStatus', 'dlUgoira', 'dlUgoiraMeta', 'dlUgoiraAll', 'dlUgoiraStop', 'dlUgoiraJob',
+  'dlSummary', 'dlBarDone', 'dlBarMiss', 'dlScope', 'dlQueueRows', 'dlQueueStats', 'dlMedia',
+  'dlAll', 'dlFirst', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
+  'dlBackfill', 'dlCompressAll', 'dlCleanup', 'dlCleanupUgoira', 'dlMaintStatus', 'dlMaintActions', 'dlMaintStop',
+  'dlEncodeRows', 'dlEncodeStats', 'dlEncodeActions', 'dlEncodeStop',
+  'dlUgoira', 'dlUgoiraMeta', 'dlUgoiraAll',
   'viewPopover', 'optRatio', 'optWidth', 'optWidthVal', 'optShowOwnTags', 'optShowTags',
   'optShowRating', 'optAutoDownload', 'optOverlayInfo', 'optReset',
   'lightbox', 'lbStage', 'lbImage', 'lbVideo', 'lbEmpty', 'lbPages', 'lbPanel', 'lbPanelBody',
@@ -296,22 +299,30 @@ function renderEmptyStage(record, kind) {
   wrap.className = 'lb-empty-inner';
 
   if (kind === 'ugoira') {
+    // 下载和编码都由后端负责，这里只负责说清楚「在等什么」——
+    // 有活干着就不给按钮，免得用户手动点一次把同一个任务又排一遍
+    const pending = Boolean(record.ugoiraPending);
+
     const title = document.createElement('div');
     title.className = 'lb-empty-note';
-    title.textContent = '动图已下载，但还没编码成视频';
+    title.textContent = pending ? '动图正在准备…' : '动图已下载，但还没编码成视频';
     wrap.appendChild(title);
 
     const hint = document.createElement('div');
     hint.className = 'lb-empty-hint';
-    hint.textContent = '编码后可以直接在这里循环播放；画质在配置面板「动图」里调。';
+    hint.textContent = pending
+      ? '下载 zip 和编码都排在后台，编好会自动换成视频，不用管。'
+      : '编码后可以直接在这里循环播放；画质在配置面板「动图」里调。';
     wrap.appendChild(hint);
 
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'lb-empty-btn';
-    button.dataset.encodeUgoira = String(record.pid);
-    button.textContent = '编码为视频';
-    wrap.appendChild(button);
+    if (!pending) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'lb-empty-btn';
+      button.dataset.encodeUgoira = String(record.pid);
+      button.textContent = '编码为视频';
+      wrap.appendChild(button);
+    }
 
     const status = document.createElement('div');
     status.className = 'lb-empty-hint';
@@ -1791,13 +1802,14 @@ function ratingQueryText() {
   return values.length === 1 ? `${values[0]}/10` : `(${values.map((value) => `${value}/10`).join(' OR ')})`;
 }
 
-function buildQuery(offset) {
-  const params = new URLSearchParams({
-    source: state.current,
-    offset: String(offset),
-    limit: String(PAGE_SIZE),
-    sort: settings.sort,
-  });
+/**
+ * 当前网格的筛选条件 —— 不含分页与排序。
+ *
+ * 网格列表和右栏那 4 个数字必须吃同一套参数：这里出一次，buildQuery 与
+ * /api/pagescope 都用它，否则「看到的作品数」和「统计的页数」迟早对不上。
+ */
+function filterParams() {
+  const params = new URLSearchParams({ source: state.current ?? '' });
   // 评分按钮和搜索框里的评分词是同一个筛选维度：按钮有选中时以按钮为准，
   // 否则「7 + 搜索框里写着 9/10」会直接筛成空集。
   const rating = ratingQueryText();
@@ -1810,6 +1822,14 @@ function buildQuery(offset) {
   if (rating) params.set('r', rating);
   if (state.tag) params.set('tag', state.tag);
   if (state.authorId) params.set('author_id', state.authorId);
+  return params;
+}
+
+function buildQuery(offset) {
+  const params = filterParams();
+  params.set('offset', String(offset));
+  params.set('limit', String(PAGE_SIZE));
+  params.set('sort', settings.sort);
   if (settings.sort === 'random') params.set('seed', String(state.seed));
   return `/api/records?${params}`;
 }
@@ -1828,6 +1848,8 @@ async function loadPage(reset) {
     state.records = [];
     hoveredRecord = null; // 旧卡片已经没了，别让 L / C 指到不存在的作品
     document.querySelector('.grid-wrap').scrollTop = 0;
+    // 换了筛选 / 分类，右栏那 4 个数字的口径也跟着换，立刻重算一次
+    void refreshScopeStats(true);
   }
 
   const seq = ++gridLoadSeq;
@@ -2184,7 +2206,9 @@ function ratioPadding(record) {
 function thumbUrl(record, page) {
   // 按卡片显示宽度 × 像素密度请求，服务端选不小于该目标的最小级别
   const target = Math.round(settings.cardWidth * (window.devicePixelRatio || 1));
-  return `/api/thumb/${record.pid}/${page}?w=${target}`;
+  // 重压过一版就带版本号：缩略图文件重新生成过，浏览器缓存必须绕开
+  const v = record._thumbV ? `&v=${record._thumbV}` : '';
+  return `/api/thumb/${record.pid}/${page}?w=${target}${v}`;
 }
 
 /** 把卡片里的缩略图从 data-src 切到真实 src。虚拟列表里卡片都在视口附近，直接加载。 */
@@ -2873,6 +2897,9 @@ async function flushEnqueue() {
 }
 
 let pollTimer = null;
+// 快轮询：只拉 /api/queue 轻量快照（纯内存对象），队列行的进度 100ms 一跳
+let fastTimer = null;
+let fastBusy = false;
 let idleTicks = 0;
 // 后端重启期间轮询会失败，这里退避重试，服务回来后自动接上（不用重开窗口）
 let pollRetry = 0;
@@ -2890,14 +2917,41 @@ function startPolling() {
   clearTimeout(pollRetryTimer);
   pollRetry = 0;
   idleTicks = 0;
-  pollTimer = setInterval(pollQueue, 1300);
+  pollTimer = setInterval(pollQueue, 1000);
+  fastTimer = setInterval(() => void fastPoll(), 100);
   pollQueue();
 }
 
 function stopPolling() {
   if (!pollTimer) return;
   clearInterval(pollTimer);
+  clearInterval(fastTimer);
   pollTimer = null;
+  fastTimer = null;
+}
+
+/**
+ * 100ms 快轮询：/api/queue 只回内存快照，服务端开销可以忽略。
+ * 只更新队列行区、编码队列、维护与动图计数；卡片和来源统计仍由 1.3s 的慢轮询管。
+ * 页面切到后台时干脆不发请求，回来后慢轮询会把界面拉齐。
+ */
+async function fastPoll() {
+  if (fastBusy || document.hidden) return;
+  fastBusy = true;
+  try {
+    const snapshot = await api('/api/queue');
+    renderQueueRows(snapshot);
+    // 限流暂停的倒计时与进度条也在快轮询里走，休息时一秒能跳十下而不是一下
+    renderPacerBanner(snapshot.pacer);
+    renderEncodePanel(snapshot.encode);
+    renderMaintPanel(snapshot.mediaJob);
+    renderUgoiraPanel(snapshot.ugoira);
+    handleEncodeDone(snapshot.encode?.doneList);
+  } catch {
+    /* 网络抖动交给慢轮询的退避逻辑 */
+  } finally {
+    fastBusy = false;
+  }
 }
 
 /** 服务端刚标成失效的作品：就地改状态，卡片和信息面板跟着更新，不用整页重载。 */
@@ -2915,7 +2969,7 @@ function applyUnavailable(pids) {
   }
 }
 
-/** 原图 / 压缩的整体占用（下载管理里那三行）。统计要 stat 一万多个文件，服务端有 30 秒缓存。 */
+/** 静态图 / 动图的整体占用（下载管理里那几行）。统计要 stat 上万个文件，服务端有 30 秒缓存。 */
 let mediaStatsAt = 0;
 
 async function refreshMediaStats(force = false) {
@@ -2925,17 +2979,34 @@ async function refreshMediaStats(force = false) {
   try {
     const stats = await api('/api/media/stats');
     els.dlMedia.hidden = false;
-    const savings = stats.savings === null ? '' : ` · 省 ${stats.savings}%`;
-    els.dlMedia.innerHTML =
-      `<div class="dl-media-row"><span>原图</span><b>${stats.originals.pages} 页 · ${formatBytes(stats.originals.bytes)}</b></div>` +
-      `<div class="dl-media-row"><span>压缩</span><b>${stats.compressed.pages} 页 · ${formatBytes(stats.compressed.bytes)}${savings}</b></div>` +
-      `<div class="dl-media-row${stats.missingOriginals ? ' warn' : ''}"><span>缺原图</span><b>${stats.missingOriginals} 页</b></div>`;
+
+    // 静态图（按页）和动图（按作品：zip + 视频）分开列，合在一起算平均体积没有意义
+    const still = stats.static ?? {};
+    const animated = stats.ugoira ?? {};
+    const savings = still.savings === null || still.savings === undefined ? '' : ` · 省 ${still.savings}%`;
+    const row = (label, value, warn = false) =>
+      `<div class="dl-media-row${warn ? ' warn' : ''}"><span>${label}</span><b>${value}</b></div>`;
+
+    const lines = [
+      '<div class="dl-media-sub">静态图</div>',
+      row('原图', `${still.originals?.pages ?? 0} 页 · ${formatBytes(still.originals?.bytes ?? 0)}`),
+      row(
+        '压缩',
+        `${still.compressed?.pages ?? 0} 页 · ${formatBytes(still.compressed?.bytes ?? 0)}${savings}`,
+      ),
+      row('缺原图', `${still.missingOriginals ?? 0} 页`, Boolean(still.missingOriginals)),
+      row('缺压缩', `${still.missingCompressed ?? 0} 页`, Boolean(still.missingCompressed)),
+      '<div class="dl-media-sub">动图</div>',
+      row('zip', `${animated.zips?.files ?? 0} 个 · ${formatBytes(animated.zips?.bytes ?? 0)}`),
+      row('视频', `${animated.videos?.files ?? 0} 个 · ${formatBytes(animated.videos?.bytes ?? 0)}`),
+    ];
+    els.dlMedia.innerHTML = lines.join('');
   } catch {
     // 统计失败不影响下载面板本身
   }
 }
 
-/** 右栏的动图区块：多少已编码、批量进度、停止。 */
+/** 右栏的动图区块：多少已编码、还有多少等着编。进度在「编码队列」里看。 */
 let lastUgoiraJob = null;
 
 function renderUgoiraPanel(info) {
@@ -2947,55 +3018,139 @@ function renderUgoiraPanel(info) {
   els.dlUgoiraMeta.textContent =
     `${info.encoded} / ${info.total} 已编码` + (info.pending > 0 ? ` · 待编码 ${info.pending}` : '');
   els.dlUgoiraAll.disabled = Boolean(job.running) || info.pending === 0;
-  els.dlUgoiraStop.disabled = !job.running;
-
-  const show = Boolean(job.running) || Number(job.total) > 0;
-  els.dlUgoiraJob.hidden = !show;
-  if (!show) return;
-
-  if (job.running) {
-    const label = job.kind === 'avif' ? '压缩' : '编码';
-    const percent = job.total > 0 ? Math.round(((job.done + job.failed) / job.total) * 100) : 0;
-    els.dlUgoiraJob.textContent =
-      `${label}中 ${job.done + job.failed}/${job.total}（${percent}%）` +
-      (job.current ? ` · ${job.current}` : '') +
-      (job.queued ? ` · 排队 ${job.queued}` : '') +
-      (job.failed ? ` · 失败 ${job.failed}` : '');
-  } else {
-    els.dlUgoiraJob.textContent =
-      `上次编码：完成 ${job.done}，失败 ${job.failed}` + (job.lastError ? ` · ${job.lastError}` : '');
-  }
 }
 
-/** 右栏的媒体维护区块：补齐原图 / 清理原图的进度。 */
-let lastMediaJob = null;
+/** 右栏的媒体维护区块：补原图 / 补压缩 / 清原图 / 清 zip 共用一条进度。 */
+const MAINT_LABELS = {
+  backfill: '补齐原图',
+  compress: '补齐压缩',
+  cleanup: '清理原图',
+  'cleanup-ugoira': '清理 zip',
+};
 
 function renderMaintPanel(job) {
   if (!job) return;
-  lastMediaJob = job;
-  const label = job.kind === 'cleanup' ? '清理原图' : '补齐原图';
+  const label = MAINT_LABELS[job.kind] ?? '媒体维护';
+  const busy = Boolean(job.running);
 
-  els.dlBackfill.disabled = Boolean(job.running);
-  els.dlCleanup.disabled = Boolean(job.running);
-  els.dlMaintStatus.hidden = !job.running && !Number(job.total);
+  els.dlBackfill.disabled = busy;
+  els.dlCompressAll.disabled = busy;
+  els.dlCleanup.disabled = busy;
+  els.dlCleanupUgoira.disabled = busy;
+  els.dlMaintActions.hidden = !busy;
+  els.dlMaintStatus.hidden = !busy && !Number(job.total);
   if (els.dlMaintStatus.hidden) return;
 
-  if (job.running) {
+  // 字节数的含义按任务不同：补原图是下载、补压缩是产出、清理是省出来的空间
+  const bytesLabel = job.kind === 'backfill' ? '下载 ' : job.kind === 'compress' ? '输出 ' : '省出 ';
+  const bytes = job.bytes ? ` · ${bytesLabel}${formatBytes(job.bytes)}` : '';
+
+  if (busy) {
     const percent = job.total > 0 ? Math.round(((job.done + job.failed) / job.total) * 100) : 0;
     els.dlMaintStatus.textContent =
       `${label} ${job.done + job.failed}/${job.total}（${percent}%）` +
       (job.current ? ` · ${job.current}` : '') +
-      (job.bytes ? ` · ${formatBytes(job.bytes)}` : '');
+      bytes;
   } else {
     els.dlMaintStatus.textContent =
       `上次${label}：完成 ${job.done}，失败 ${job.failed}` +
-      (job.bytes ? ` · ${formatBytes(job.bytes)}` : '') +
+      bytes +
       (job.lastError ? ` · ${job.lastError}` : '');
   }
 }
 
-let ugoiraWasRunning = false;
+/**
+ * 编码队列：AVIF 压缩（手动触发 + 批量下载借道）与动图编码共用一条，同一时间只跑一个。
+ *
+ * 一直显示（空闲也留着），行样式与下载队列一致：正在做的 ● 加进度条，
+ * 排队中的 ○ 一行一个，最多 10 行，再多折成「以及另外 x 个」；
+ * 完成 / 失败挪到标题右边，行里只留任务本身。
+ * 压缩和编码在她眼里是一回事，不按类型分开说。
+ */
+function renderEncodePanel(job) {
+  if (!job) return;
+
+  els.dlEncodeActions.hidden = !job.running;
+
+  const done = Number(job.done) || 0;
+  const failed = Number(job.failed) || 0;
+  els.dlEncodeStats.textContent = done || failed ? `完成 ${done} · 失败 ${failed}` : '';
+
+  const rows = [];
+
+  if (job.running) {
+    const label = job.kind === 'ugoira' ? `${job.current} · 动图` : job.current;
+    rows.push({
+      key: `enc:${job.kind}:${job.currentPid}`,
+      cls: job.currentFast ? 'dl-worker fast' : 'dl-worker',
+      bar: job.progress,
+      text: `${job.currentFast ? '⚡' : '●'} ${label}`,
+    });
+
+    const queued = job.queuedList ?? [];
+    const room = Math.max(0, MAX_QUEUE_ROWS - 1);
+    for (const task of queued.slice(0, room)) {
+      const what = task.kind === 'ugoira' ? `${task.pid} · 动图` : `${task.pid} · 第 ${Number(task.page) + 1} 页`;
+      rows.push({
+        key: `encq:${task.kind}:${task.pid}:${task.page ?? ''}`,
+        cls: task.fast ? 'dl-next fast' : 'dl-next',
+        text: `${task.fast ? '⚡' : '○'} ${what}`,
+      });
+    }
+
+    const hidden = (Number(job.queued) || 0) - Math.min(room, queued.length);
+    if (hidden > 0) rows.push({ key: 'more', cls: 'more', text: `以及另外 ${hidden} 个` });
+  } else {
+    // 空闲：完成 / 失败在标题右边，这里只在出过错时留一行原因
+    rows.push({ key: 'enc-idle', cls: '', text: job.lastError ? `上次失败：${job.lastError}` : '空闲' });
+  }
+
+  paintRows(els.dlEncodeRows, rows);
+}
+
 let maintWasRunning = false;
+
+/**
+ * 编码完成的任务：就地热刷新对应卡片的封面，不整页重载网格。
+ *
+ * 动图：本地标记直接置真，卡片从「动图待编码」占位换成海报图，悬停即预览视频。
+ * AVIF：缩略图按压缩版重新生成过，给 URL 加版本号绕开浏览器缓存再换图。
+ * 大图里正在看的那个作品由 pollUgoiraVideo / 媒体等待逻辑自己接管，这里不碰。
+ * seen 表按 60 秒过期：同一目标短时间内重复编码不再重复刷，隔久了（删了重编）还能再触发。
+ */
+const encodeDoneSeen = new Map();
+
+function handleEncodeDone(list) {
+  if (!Array.isArray(list) || list.length === 0) return;
+  const now = Date.now();
+  for (const [key, ts] of encodeDoneSeen) {
+    if (now - ts > 60000) encodeDoneSeen.delete(key);
+  }
+  for (const item of list) {
+    const key = `${item.kind}:${item.pid}`;
+    if (encodeDoneSeen.has(key)) continue;
+    encodeDoneSeen.set(key, now);
+    hotUpdateEncodedCard(item);
+  }
+}
+
+function hotUpdateEncodedCard({ kind, pid }) {
+  const record = state.records.find((item) => String(item.pid) === String(pid));
+  if (!record) return;
+
+  if (kind === 'ugoira') {
+    record.localUgoira = true;
+    record.localUgoiraVideo = true;
+  } else {
+    record._thumbV = Date.now();
+  }
+
+  const card = state.cardMap.get(String(pid));
+  if (card) {
+    refreshCard(card, record);
+    loadCardImage(card);
+  }
+}
 
 async function pollQueue() {
   try {
@@ -3015,8 +3170,11 @@ async function pollQueue() {
 
     applyQueueState(snapshot.queue);
     renderDownloadPanel(snapshot);
+    // 顶上 4 个数字的口径跟当前筛选走：跟着慢轮询一秒一算，下载时能看着数字往下减
+    void refreshScopeStats();
     renderUgoiraPanel(snapshot.ugoira);
     renderMaintPanel(snapshot.mediaJob);
+    renderEncodePanel(snapshot.encode);
     void refreshMediaStats();
     renderSync(snapshot.sync, snapshot.queue?.pacer);
     applyUnavailable(snapshot.unavailable);
@@ -3027,18 +3185,15 @@ async function pollQueue() {
     const converting = Boolean(snapshot.convert?.running);
     const syncing = Boolean(snapshot.sync?.running);
 
-    // 动图编码与媒体维护同样是后台任务，跑着就得继续轮询
+    // 动图编码、批量补压缩、媒体维护都是后台任务，跑着就得继续轮询。
+    // 编码队列只有一条，ugoira.job 与 encode 其实同源：前者还要驱动「编完刷新卡片」，两个都留
     const ugoiraBusy = Boolean(snapshot.ugoira?.job?.running);
+    const encodeBusy = Boolean(snapshot.encode?.running);
     const maintBusy = Boolean(snapshot.mediaJob?.running);
-    if (converting || syncing || ugoiraBusy || maintBusy) startPolling();
+    if (converting || syncing || ugoiraBusy || encodeBusy || maintBusy) startPolling();
 
-    // 动图编码结束后卡片上的「待编码」徽标与本地标记要跟着变
-    if (ugoiraWasRunning && !ugoiraBusy) {
-      loadState()
-        .then(() => reloadAll())
-        .catch(() => {});
-    }
-    ugoiraWasRunning = ugoiraBusy;
+    // 编码完成的卡片就地热刷新（快轮询里也调，这里兜一道）
+    handleEncodeDone(snapshot.encode?.doneList);
     // 批量维护改了磁盘，统计缓存要强制刷一次
     if (maintWasRunning && !maintBusy) void refreshMediaStats(true);
     maintWasRunning = maintBusy;
@@ -3057,14 +3212,21 @@ async function pollQueue() {
     if (
       !snapshot.queue.running &&
       inFlightCount(snapshot.queue) === 0 &&
+      // 还有行在淡出：再多轮询几拍到它淡完，否则那半透明的一行会留在原地
+      (snapshot.queue.ghosts?.length ?? 0) === 0 &&
       !paused &&
       !converting &&
       !syncing &&
       !ugoiraBusy &&
+      !encodeBusy &&
       !maintBusy
     ) {
       idleTicks += 1;
-      if (idleTicks >= 3) stopPolling();
+      if (idleTicks >= 3) {
+        stopPolling();
+        // 停下来之前把最后一点变化（刚下完的那几页）算进口径，别停在旧数字上
+        void refreshScopeStats(true);
+      }
     } else {
       idleTicks = 0;
     }
@@ -3083,6 +3245,9 @@ function inFlightCount(q) {
 }
 
 function applyQueueState(snapshot) {
+  // 先把「哪一页真的落盘了」记进去，下面判断封面要不要转圈才准
+  applyDonePages(snapshot.donePages);
+
   const done = new Set(snapshot.doneList ?? []);
   const failed = new Map(snapshot.failedList ?? []);
   const activeSet = new Set((snapshot.activeList ?? (snapshot.active ? [snapshot.active] : [])).map(String));
@@ -3090,105 +3255,336 @@ function applyQueueState(snapshot) {
   for (const record of state.records) {
     const pid = String(record.pid);
     const card = state.cardMap.get(pid);
+    let changed = false;
 
-    if (done.has(pid)) {
-      if (!record.hasImage && !record.hasCover) {
-        record.hasImage = true;
-        record.localPages = [0];
-        record.downloading = false;
-        if (card) refreshCard(card, record);
-      }
-      continue;
+    // 服务端说这一件有页落盘了：至少让它从「没封面」变成有封面
+    if (done.has(pid) && !record.hasImage && !record.hasCover) {
+      record.hasImage = true;
+      record.localPages = [0];
+      changed = true;
     }
 
     if (failed.has(pid) && !record.error) {
       record.error = failed.get(pid);
-      record.downloading = false;
-      if (card) refreshCard(card, record);
-      continue;
+      changed = true;
     }
 
-    const isActive = activeSet.has(pid);
-    if (isActive !== record.downloading) {
-      record.downloading = isActive;
-      if (card) refreshCard(card, record);
+    // 第一页只要在本地，封面就有东西可看：补后面几页、或者图片还在编码队列里排着，
+    // 都不该在封面上写「下载中」。每轮按事实重算，不沿用上一轮的值 ——
+    // 以前跑完一件之后那个 continue 会把 downloading 永远留在 true 上。
+    const firstReady = (record.localPages ?? []).includes(0);
+    const downloading = !firstReady && activeSet.has(pid);
+
+    if (downloading !== record.downloading) {
+      record.downloading = downloading;
+      changed = true;
+    }
+
+    if (changed && card) refreshCard(card, record);
+  }
+}
+
+/** 刚落盘的页（已压好、文件在）：补进 localPages，页条和大图跟着更新。 */
+const donePageSeen = new Set();
+
+function applyDonePages(list) {
+  if (!Array.isArray(list) || list.length === 0) return;
+
+  for (const item of list) {
+    const pid = String(item.pid ?? '');
+    const page = Number(item.page);
+    if (!pid || !Number.isInteger(page)) continue;
+
+    const key = `${pid}:${page}`;
+    if (donePageSeen.has(key)) continue;
+    if (donePageSeen.size > 2000) donePageSeen.clear();
+
+    const record = state.records.find((entry) => String(entry.pid) === pid);
+    if (!record) continue;
+    // 这一页本地早就有（重下一遍、或者删了又下）：不用动界面，但得记住处理过
+    if ((record.localPages ?? []).includes(page)) {
+      donePageSeen.add(key);
+      continue;
+    }
+    donePageSeen.add(key);
+
+    record.localPages = [...new Set([...(record.localPages ?? []), page])];
+    record.hasImage = true;
+
+    const card = state.cardMap.get(pid);
+    if (card) refreshCard(card, record);
+
+    if (lb.record && String(lb.record.pid) === pid) {
+      const total = Math.max(1, Number(record.pages) || 1);
+      stripPid = null;
+      renderPageStrip(record, total, lb.index);
+      // 正在看的那一页刚好到位：直接把图换上去
+      if (Number(lb.index) === page && !els.lightbox.hidden) showLightboxPage();
     }
   }
 }
 
 // ---------- 右栏：下载管理 ----------
 
+/** 队列行最多显示几条任务（在跑的 + 接下来要跑的），再多就折成「以及另外 x 个」。 */
+const MAX_QUEUE_ROWS = 10;
+
+/**
+ * 队列行区按 key 复用元素地重画。
+ *
+ * 早先是每次轮询重写 innerHTML —— 正在淡出的那一行会被整个重造，
+ * 过渡动画每次都被打断重来，永远淡不下去。所以这里按 key 留住元素、只改内容，
+ * 元素什么时候该消失由「这一轮的行里没有它了」决定。
+ *
+ * 行：{ key, cls, bar?, text, fadeMs? }
+ *   bar    进度条占比 0~1，不给就不画
+ *   fadeMs 这一行要在多少毫秒内淡到透明（只启动一次，之后不再碰它）
+ */
+const rowPools = new WeakMap(); // 容器 -> Map(key -> 元素)
+
+function paintRows(container, rows) {
+  let pool = rowPools.get(container);
+  if (!pool) {
+    pool = new Map();
+    rowPools.set(container, pool);
+    // 第一次画之前，容器里只有 index.html 里那句「空闲」纯文本，清掉它
+    container.textContent = '';
+  }
+
+  const seen = new Set();
+  let cursor = container.firstElementChild;
+
+  for (const row of rows) {
+    seen.add(row.key);
+
+    let el = pool.get(row.key);
+    if (!el) {
+      el = document.createElement('div');
+      el.innerHTML = '<i class="row-bar"></i><span class="row-text"></span>';
+      pool.set(row.key, el);
+    }
+
+    // 顺序：插到「下一个该在它前面的元素」之前就能保持列表顺序
+    if (el !== cursor) container.insertBefore(el, cursor);
+    else cursor = cursor.nextElementSibling;
+
+    const cls = row.cls ? `dl-line ${row.cls}` : 'dl-line';
+    if (el.className !== cls) el.className = cls;
+
+    const bar = el.firstElementChild;
+    const width = row.bar ? `${Math.min(100, Math.max(2, Math.round(row.bar * 100)))}%` : '0%';
+    if (bar.style.width !== width) bar.style.width = width;
+
+    const text = el.lastElementChild;
+    if (text.textContent !== row.text) text.textContent = row.text;
+
+    // 淡出只启动一次：反复重设 opacity / duration 会让动画一直从头再来
+    if (row.fadeMs && !el.dataset.fading) {
+      el.dataset.fading = '1';
+      el.style.transition = `opacity ${row.fadeMs}ms linear`;
+      el.style.opacity = '1';
+      void el.offsetWidth; // 逼一次回流，1 → 0 才真的走过渡
+      el.style.opacity = '0';
+    } else if (!row.fadeMs && el.dataset.fading) {
+      // 这一行被下一个任务接手了：撤掉淡出，快速亮回来（别用刚才那段很长的时长）
+      delete el.dataset.fading;
+      el.style.transition = 'opacity .18s ease';
+      el.style.opacity = '1';
+    }
+  }
+
+  for (const [key, el] of pool) {
+    if (seen.has(key)) continue;
+    el.remove();
+    pool.delete(key);
+  }
+}
+
+/**
+ * 下载队列的行区：休息行、现取的单页、刚跑完正在淡出的行、正在跑的行、接下来要跑的几个。
+ *
+ * 100ms 快轮询也只调这一个函数 —— 只碰 dlQueueRows / dlQueueStats / queueState，
+ * 不碰卡片、不碰来源统计，也不碰顶上那条进度（那条的宽度由口径统计算）。
+ *
+ * 任务之间要等限速：跑完的那一行占着位置淡出去，淡完了同一个位置才换上下一个任务；
+ * 下一个任务如果还没收到字节，就写明「等待」，而不是挂一根不动的空进度条。
+ */
+function renderQueueRows(q) {
+  // 两条车道（普通 / 快速）在界面上合成一条列表：快速车道的条目一律排在前面，
+  // 但内部顺序（谁在跑、谁在排队）照旧
+  const fastRows = [];
+  const normalRows = [];
+
+  // 一个 worker 一个槽位、一个槽位一行：跑完的那一行先淡着（ghost），
+  // 淡完 / 或者下一个任务真的收到字节之后，同一行换上新任务亮回来。
+  // 用槽位当 key 是刻意的 —— 换 key 就等于换元素，整块列表会往上一跳。
+  // 顺序上 ghost 优先：淡出还没走完时，这一行显示的仍是刚跑完的那个任务。
+  const slots = new Map();
+  for (const ghost of q.ghosts ?? []) {
+    slots.set(ghost.slot ?? ghost.key, { running: false, task: ghost });
+  }
+  for (const worker of q.workers ?? []) {
+    const slot = worker.slot ?? worker.key;
+    if (!slots.has(slot)) slots.set(slot, { running: true, task: worker });
+  }
+
+  const slotRows = [...slots.entries()].sort((a, b) => Number(a[0]) - Number(b[0]));
+
+  for (const [slot, entry] of slotRows) {
+    const task = entry.task;
+    const fast = task.fast ? ' fast' : '';
+    const target = task.fast ? fastRows : normalRows;
+
+    if (entry.running) {
+      target.push({
+        key: `slot:${slot}`,
+        // 还在等限速闸门：别画一根不动的空条，说明白它在等
+        cls: `dl-worker${fast}${task.waiting ? ' waiting' : ''}`,
+        bar: task.waiting ? null : task.ratio,
+        text: `${task.fast ? '⚡' : '●'} ${queueTaskText(task)}${task.waiting ? ' · 等待' : ''}`,
+      });
+      continue;
+    }
+    target.push({
+      key: `slot:${slot}`,
+      cls: `dl-worker ghost${fast}`,
+      bar: 1,
+      text: `${task.fast ? '⚡' : '●'} ${queueTaskText(task)}`,
+      // 用「到下一个请求还要等多久」当过渡时长：空档走完，这一行正好淡到透明
+      fadeMs: Math.max(120, Math.round(Number(task.gapLeftMs) || 0)),
+    });
+  }
+
+  // 接下来要跑的几个：快速车道先占位，挤不下就收成一行「以及另外 x 个」
+  const head = q.pacer?.paused ? 1 : 0;
+  const room = Math.max(0, MAX_QUEUE_ROWS - head - fastRows.length - normalRows.length);
+  const nextFast = [];
+  const nextNormal = [];
+  for (const task of q.next ?? []) {
+    if (task.fast) {
+      if (nextFast.length < room) nextFast.push(task);
+    } else if (nextFast.length + nextNormal.length < room) {
+      nextNormal.push(task);
+    }
+  }
+
+  const rows = [];
+  // 休息中先说这件事，否则「没有进度」看着像卡住了
+  if (q.pacer?.paused) {
+    rows.push({ key: 'pacer', cls: 'now', text: `☾ 休息 ${formatCountdown(q.pacer.remainingMs)}` });
+  }
+  rows.push(...fastRows);
+  for (const task of nextFast) {
+    rows.push({
+      key: task.key,
+      cls: 'dl-next fast',
+      text: `⚡ ${queueTaskText(task)}`,
+    });
+  }
+  rows.push(...normalRows);
+  for (const task of nextNormal) {
+    rows.push({
+      key: task.key,
+      cls: 'dl-next',
+      text: `○ ${queueTaskText(task)}`,
+    });
+  }
+
+  const hidden = (Number(q.pending) || 0) - nextFast.length - nextNormal.length;
+  if (hidden > 0) rows.push({ key: 'more', cls: 'more', text: `以及另外 ${hidden} 个` });
+
+  if (rows.length === 0) rows.push({ key: 'idle', cls: '', text: '空闲' });
+  paintRows(els.dlQueueRows, rows);
+
+  // 完成 / 失败挪到标题右边，行里只留任务
+  const done = Number(q.pagesDone) || 0;
+  const failed = Number(q.failedCount) || 0;
+  els.dlQueueStats.textContent = done || failed ? `完成 ${done} · 失败 ${failed}` : '';
+
+  const inFlight = inFlightCount(q);
+  els.queueState.classList.toggle('busy', Boolean(inFlight));
+  els.queueState.textContent = inFlight ? `队列 ${Number(q.pendingPages) || inFlight} 页` : '';
+}
+
+/** 一行任务的字：动图只说动图，页面任务说第几页（翻页任务标出「原图」）。 */
+function queueTaskText(task) {
+  if (task.kind === 'ugoira') return `${task.pid} · 动图`;
+  const page =
+    task.page === null || task.page === undefined
+      ? '取页…'
+      : `第 ${Number(task.page) + 1}${task.total ? `/${task.total}` : ''} 页`;
+  return task.version === 'orig' ? `${task.pid} · 原图 · ${page}` : `${task.pid} · ${page}`;
+}
+
+/**
+ * 右栏顶上那 4 个数和底下那条进度。
+ *
+ * 口径是「**当前筛选下**的所有作品页」—— 没加筛选时就是这个分类的全部（不是整个收藏）。
+ * 失效 / 取消按作品记，而且是 0 页可算的，所以不掺进这条：
+ * 两种单位混在一根条上，长度就不再代表任何东西了。
+ */
+function renderSummary(data, filtered) {
+  const pages = data?.pages ?? { total: 0, done: 0, missing: 0 };
+  const total = Number(pages.total) || 0;
+  const done = Number(pages.done) || 0;
+  const missing = Number(pages.missing) || 0;
+
+  els.dlSummary.innerHTML = `
+    <div class="cell"><div class="v">${total}</div><div class="k">总页数</div></div>
+    <div class="cell"><div class="v done">${done}</div><div class="k">已下载</div></div>
+    <div class="cell"><div class="v miss">${missing}</div><div class="k">待下载</div></div>
+    <div class="cell"><div class="v">${Number(data?.dead) || 0}</div><div class="k">失效/取消</div></div>
+  `;
+
+  // 两段按页数占满整条：左边已下载、右边待下载
+  els.dlBarDone.style.width = `${total > 0 ? (done / total) * 100 : 0}%`;
+  els.dlBarMiss.style.width = `${total > 0 ? (missing / total) * 100 : 0}%`;
+
+  const works = Number(data?.works) || 0;
+  // 不带额外筛选时口径就是这个分类（而不是「整个收藏」），名字直接写出来
+  const label = filtered
+    ? '当前筛选'
+    : (state.sources?.find((item) => item.key === state.current)?.label ?? '当前分类');
+  els.dlScope.textContent = `${label} · ${works} 个作品`;
+}
+
+/**
+ * 右栏数字的口径刷新。
+ *
+ * 网格是分页取的，前端手里只有看过的那几页，算不出全集，所以这个数问服务端；
+ * 筛选一变立刻重算，下载 / 编码在跑时跟着 1 秒的慢轮询往下走。
+ * 同一套参数 400ms 内不重复算，快慢两路轮询撞在一起时不会打两份。
+ */
+const scopeStats = { key: '', at: 0, seq: 0 };
+
+async function refreshScopeStats(force = false) {
+  const params = filterParams();
+  const key = params.toString();
+  if (!force && key === scopeStats.key && Date.now() - scopeStats.at < 400) return;
+
+  const seq = ++scopeStats.seq;
+  scopeStats.key = key;
+  scopeStats.at = Date.now();
+
+  try {
+    const data = await api(`/api/pagescope?${key}`);
+    if (seq !== scopeStats.seq) return; // 期间又换了筛选，这份已经是旧口径
+    renderSummary(data, [...params.keys()].some((name) => name !== 'source'));
+  } catch {
+    // 统计失败不影响下载面板本身
+  }
+}
+
 function renderDownloadPanel(data) {
   renderGuardBanner(data.guard);
   renderPacerBanner(data.queue?.pacer);
   renderConvertBanner(data.convert);
 
-  const sum = data.sources.reduce(
-    (acc, s) => {
-      acc.total += s.total;
-      acc.done += s.done;
-      acc.dead += s.removed + s.unavailable;
-      return acc;
-    },
-    { total: 0, done: 0, dead: 0 },
-  );
-
-  // 计数按「页」而不是「作品」：一个 13 页的作品只下了首张，按作品算会说它完成，
-  // 实际上大图翻到第二页还得现取。失效/取消按作品记，那种没有页可算。
-  const pages = data.pages ?? { total: 0, done: 0, missing: 0 };
-
-  els.dlSummary.innerHTML = `
-    <div class="cell"><div class="v">${pages.total}</div><div class="k">总页数</div></div>
-    <div class="cell"><div class="v done">${pages.done}</div><div class="k">已下载</div></div>
-    <div class="cell"><div class="v miss">${pages.missing}</div><div class="k">待下载</div></div>
-    <div class="cell"><div class="v">${sum.dead}</div><div class="k">失效/取消</div></div>
-  `;
-
+  // 顶上那 4 个数字走 /api/pagescope（当前筛选的口径），这里只管队列和按钮
   const q = data.queue;
+  renderQueueRows(q);
+
   const inFlight = inFlightCount(q);
-  // 计数按「页」走：一个 12 页的作品只下了首张，按作品算会说它完成
-  const pagesDone = Number(q.pagesDone) || 0;
-  const pendingPages = Number(q.pendingPages) || 0;
-
-  // 进度条按「已完成页 /（已完成页 + 待下载页）」算
-  const base = pagesDone + pendingPages;
-  els.dlBar.style.width = `${base > 0 ? Math.round((pagesDone / base) * 100) : 0}%`;
-
-  const lines = [];
-  // 休息中先说这件事，否则「没有进度」看着像卡住了
-  if (q.pacer?.paused) {
-    lines.push(`<div class="dl-line now">☾ 休息 ${formatCountdown(q.pacer.remainingMs)}</div>`);
-  }
-
-  // 一个 worker 一行：作品 ID + 这一任务在干什么（第几页 / 原图 / 动图）
-  for (const worker of q.workers ?? []) {
-    let what;
-    if (worker.kind === 'ugoira') {
-      what = '动图';
-    } else {
-      const page =
-        worker.page === null || worker.page === undefined
-          ? '取页…'
-          : `第 ${Number(worker.page) + 1}${worker.total ? `/${worker.total}` : ''} 页`;
-      what = worker.version === 'orig' ? `原图 · ${page}` : page;
-    }
-    lines.push(
-      `<div class="dl-line dl-worker">● ${escapeHtml(String(worker.pid))} · ${escapeHtml(what)}</div>`,
-    );
-  }
-
-  const bits = [];
-  if (pendingPages > 0) bits.push(`队列 ${pendingPages} 页`);
-  if (Number(q.pendingOrig) > 0) bits.push(`其中原图 ${q.pendingOrig} 页`);
-  if (Number(q.pendingUgoira) > 0) bits.push(`动图 ${q.pendingUgoira}`);
-  if (pagesDone > 0) bits.push(`本次完成 ${pagesDone} 页`);
-  if (q.failedCount > 0) bits.push(`失败 ${q.failedCount}`);
-  if (bits.length) lines.push(`<div class="dl-line">${bits.join(' · ')}</div>`);
-
-  els.dlMeta.innerHTML = lines.length ? lines.join('') : '队列空闲';
-
-  els.queueState.classList.toggle('busy', Boolean(inFlight));
-  els.queueState.textContent = inFlight ? `队列 ${pendingPages || inFlight} 页` : '';
 
   els.dlAll.disabled = inFlight > 0;
   const anyFirstMissing = data.sources.some((s) => (s.firstMissing ?? 0) > 0);
@@ -3263,28 +3659,36 @@ async function enqueueFirstPages(source, btn) {
 els.dlFirst.addEventListener('click', () => enqueueFirstPages(null, els.dlFirst));
 
 /**
- * 媒体维护：补齐原图 / 清理原图。
+ * 媒体维护：补齐原图 / 补齐压缩 / 清理原图 / 清理动图 zip。
  *
- * 跑着的时候按钮变成「停止」——批量补原图可能几千页，没有停止入口等于绑架。
+ * 跑着的时候四个按钮全锁住，停止走下面那个「停止维护」——
+ * 批量任务可能几千页，没有停止入口等于绑架。
  */
-async function startMaintenance(kind) {
-  if (lastMediaJob?.running) {
-    try {
-      await postJson('/api/media/job/stop', {});
-      toast('已请求停止，当前这一页走完就停');
-    } catch (err) {
-      toast(err.message, 'warn');
-    }
-    return;
-  }
+const MAINT_ENDPOINTS = {
+  backfill: '/api/media/backfill',
+  compress: '/api/media/compress-all',
+  cleanup: '/api/media/cleanup',
+  'cleanup-ugoira': '/api/media/cleanup-ugoira',
+};
 
-  if (kind === 'cleanup' && !window.confirm('将删除所有「已有压缩版」的作品原图（压缩版保留），无法撤销。确定继续？')) {
-    return;
-  }
+const MAINT_CONFIRMS = {
+  cleanup: '将删除所有「已有压缩版」的页的原图（压缩版保留），无法撤销。确定继续？',
+  compress: '把所有「有原图、没压缩」的页按配置画质压成 AVIF？压缩要占一段 CPU。',
+  'cleanup-ugoira': '将删除所有「已经有视频」的动图 zip（视频保留，作品照样能看），无法撤销。确定继续？',
+};
+
+async function startMaintenance(kind) {
+  const confirmText = MAINT_CONFIRMS[kind];
+  if (confirmText && !window.confirm(confirmText)) return;
 
   try {
-    await postJson(`/api/media/${kind}`, {});
-    toast(kind === 'cleanup' ? '开始清理原图' : '开始补齐原图');
+    const res = await postJson(MAINT_ENDPOINTS[kind] ?? `/api/media/${kind}`, {});
+    const queued = Number(res?.queued);
+    if (Number.isFinite(queued) && queued === 0) {
+      toast('没有需要处理的条目');
+      return;
+    }
+    toast(Number.isFinite(queued) ? `${MAINT_LABELS[kind] ?? '维护'}：${queued} 项` : `开始${MAINT_LABELS[kind] ?? '维护'}`);
     startPolling();
   } catch (err) {
     toast(err.message, 'warn');
@@ -3292,7 +3696,23 @@ async function startMaintenance(kind) {
 }
 
 els.dlBackfill.addEventListener('click', () => void startMaintenance('backfill'));
+els.dlCompressAll.addEventListener('click', () => void startMaintenance('compress'));
 els.dlCleanup.addEventListener('click', () => void startMaintenance('cleanup'));
+els.dlCleanupUgoira.addEventListener('click', () => void startMaintenance('cleanup-ugoira'));
+
+els.dlMaintStop.addEventListener('click', async () => {
+  // 补齐原图跑在下载队列里，其余三种在媒体任务里；两个都发，谁在跑谁停
+  try {
+    await Promise.all([
+      postJson('/api/media/job/stop', {}).catch(() => {}),
+      postJson('/api/media/backfill/stop', {}).catch(() => {}),
+    ]);
+    toast('已请求停止，当前这一条走完就停');
+    startPolling();
+  } catch (err) {
+    toast(err.message, 'warn');
+  }
+});
 
 els.dlUgoiraAll.addEventListener('click', async () => {
   if (lastUgoiraJob?.running) {
@@ -3315,10 +3735,10 @@ els.dlUgoiraAll.addEventListener('click', async () => {
   }
 });
 
-els.dlUgoiraStop.addEventListener('click', async () => {
+els.dlEncodeStop.addEventListener('click', async () => {
   try {
-    await postJson('/api/ugoira/batch/stop', {});
-    toast('已请求停止，当前这个编完就停');
+    await postJson('/api/encode/stop', {});
+    toast('已请求停止，当前这个走完就停');
   } catch (err) {
     toast(err.message, 'warn');
   }
@@ -3411,11 +3831,11 @@ async function openLightbox(record, card) {
   els.lightbox.hidden = false;
   document.body.style.overflow = 'hidden';
 
-  if (hasImage) {
-    // 动图的 record.pages 是帧数，不能拿它去逐页预取 —— 那会请求上百个并不存在的「页」
-    if (record.type !== 'ugoira') prefetchPages(record);
-    fetchDescription(record);
-  }
+  if (hasImage) fetchDescription(record);
+
+  // 打开作品就把还缺的页整批排进快速队列：一页一条任务、排在队头。
+  // 刚才没图的那些已经在 ensureDownloaded 里排过了，这里会因去重而新增 0 条。
+  void enqueueMissingPages(record);
 }
 
 /** 列表接口的简介大多是空的，打开时按需向详情接口要一次，抓到就缓存在服务端。 */
@@ -3434,39 +3854,28 @@ function fetchDescription(record) {
     .catch(() => {});
 }
 
-/** 点开作品后把尚未下载的分页逐个取回来（串行，避免抢占当前页的请求）。 */
-function prefetchPages(record) {
-  const total = Math.max(1, Number(record.pages) || 1);
-  if (total <= 1) return;
-
-  const local = new Set(record.localPages ?? []);
-  const missing = [];
-  for (let i = 0; i < total; i += 1) {
-    if (!local.has(i)) missing.push(i);
+/**
+ * 点开作品：把还没下载的页**整批**排进快速车道队头。
+ *
+ * 缺哪些页由服务端按磁盘实况算，一页一条任务；以前是在前端写个循环一张一张地
+ * 借着 /api/full 去下（一次只管一页、还占着一条请求等结果），队列里永远只有一两条。
+ * 哪一页落了盘由快照的 donePages 回来补页条，不用在这里等。
+ */
+async function enqueueMissingPages(record) {
+  if (record.type === 'ugoira' || record.type === 'novel') return 0;
+  try {
+    const data = await api('/api/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid: record.pid }),
+    });
+    startPolling();
+    state.submitted.add(String(record.pid));
+    return Number(data.added) || 0;
+  } catch (err) {
+    if (err.status !== 400) record.error = err.message;
+    return 0;
   }
-  if (missing.length === 0) return;
-
-  // 这些页会进服务端那条统一的下载队列（单页任务插队），开着轮询面板上的
-  // 「队列」和「已下载页」才会实时变
-  startPolling();
-
-  (async () => {
-    for (const page of missing) {
-      try {
-        const res = await fetch(`/api/full/${record.pid}/${page}`);
-        // 只有真的拿到图才算本地有这一页；队列被清空或额度用尽时会返回 5xx
-        if (res.ok) record.localPages = [...(record.localPages ?? []), page];
-      } catch {
-        /* 单页失败不影响其他页 */
-      }
-    }
-    if (lb.record === record) {
-      stripPid = null;
-      renderPageStrip(record, total, lb.index);
-    }
-    // 收尾再取一次统计，让「已下载 / 待下载」跟上（轮询可能已经因为空闲停了）
-    void pollQueue();
-  })();
 }
 
 function renderPageStrip(record, totalPages, currentPage) {
@@ -3650,7 +4059,7 @@ function renderInfoPanel(record) {
     pid: record.pid,
   })}</div>`;
 
-  html += `<div class="section section-row"><span>我的收藏标签</span>${
+  html += `<div class="section section-row"><span>我的收藏标签 <span class="sec-count">${owned.length}</span></span>${
     editable
       ? `<button type="button" class="section-btn" data-edit-bookmark="${escapeHtml(
           record.pid,
@@ -3668,7 +4077,7 @@ function renderInfoPanel(record) {
     : '<div class="empty-note">还没有打收藏标签</div>';
 
   if (tags.length) {
-    html += `<div class="section">作品标签 ${tags.length}</div><div class="taglist">${tags
+    html += `<div class="section">作品标签 <span class="sec-count">${tags.length}</span></div><div class="taglist">${tags
       .map((t) => `<span class="tag">${escapeHtml(t)}</span>`)
       .join('')}</div>`;
   }
@@ -3889,6 +4298,105 @@ async function renderUgoiraBox(record) {
     `<div class="media-actions">${actions.join('')}</div>`;
 }
 
+/* ── 详情页等待进度：补原图 / 压缩都要等，得有条东西在动 ────
+ * 单页的活儿说不清百分比（下载原图不知道总字节、压缩也不知道还剩多久），
+ * 所以用一条往返滚动的进度条，配一句「排队第几个 / 正在做」。
+ */
+
+const mediaWait = { pid: '', page: -1, kind: '', timer: 0 };
+
+function mediaProgressEl() {
+  return els.lbPanel.querySelector('.media-progress');
+}
+
+function paintMediaWait(text) {
+  const el = mediaProgressEl()?.querySelector('.media-progress-text');
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+/**
+ * 拿到真实比例就把进度条切成「定长」：宽度按比例走，不再往返滚动。
+ * 拿不到（分块传输没有 Content-Length、或还在排队）就退回不定态。
+ */
+function paintMediaWaitRatio(ratio) {
+  const bar = mediaProgressEl()?.querySelector('.media-progress-bar i');
+  if (!bar) return;
+  if (Number.isFinite(ratio)) {
+    bar.classList.add('determinate');
+    bar.style.width = `${Math.max(3, Math.min(100, Math.round(ratio * 100)))}%`;
+  } else {
+    bar.classList.remove('determinate');
+    bar.style.width = '';
+  }
+}
+
+/** 收起进度条并停掉轮询；重画媒体条时也会顺带把它清掉。 */
+function endMediaWait() {
+  clearInterval(mediaWait.timer);
+  mediaWait.timer = 0;
+  mediaWait.pid = '';
+  mediaWait.page = -1;
+  mediaWait.kind = '';
+  mediaProgressEl()?.remove();
+}
+
+async function pollMediaWait() {
+  const { pid, page, kind } = mediaWait;
+  if (!pid) return;
+
+  let info;
+  try {
+    info = await api(`/api/media/${pid}/${page}`);
+  } catch {
+    return;
+  }
+  // 这期间翻页 / 切作品 / 关掉了：别把文字写到别人的面板上
+  if (mediaWait.pid !== pid || mediaWait.page !== page) return;
+  if (String(lb.record?.pid ?? '') !== pid || Number(lb.index) !== Number(page)) {
+    endMediaWait();
+    return;
+  }
+
+  // 「前面还有 0 个」读着别扭：没排队就直接说正在做
+  const task = kind === 'compress' ? info.task?.encode : info.task?.download;
+  const ahead = task && !task.active ? task.ahead : 0;
+
+  if (ahead > 0) {
+    const verb = kind === 'compress' ? '压缩' : '下载原图';
+    paintMediaWait(`排队${verb} · 前面还有 ${ahead} 个`);
+    paintMediaWaitRatio(null);
+    return;
+  }
+
+  const ratio = Number.isFinite(task?.ratio) ? task.ratio : null;
+  const percent = ratio === null ? '' : ` ${Math.round(ratio * 100)}%`;
+  if (kind === 'compress') paintMediaWait(`正在压缩…${percent}`);
+  else if (task?.phase === 'compress') paintMediaWait(`正在压缩…${percent}`);
+  else paintMediaWait(`正在下载原图…${percent}`);
+  paintMediaWaitRatio(ratio);
+}
+
+function startMediaWait(record, page, kind) {
+  endMediaWait();
+  const box = els.lbPanel.querySelector('[data-media-box]');
+  if (!box) return;
+
+  mediaWait.pid = String(record.pid);
+  mediaWait.page = Number(page);
+  mediaWait.kind = kind;
+
+  box.insertAdjacentHTML(
+    'afterbegin',
+    '<div class="media-progress">' +
+      '<div class="media-progress-bar"><i></i></div>' +
+      `<div class="media-progress-text">${kind === 'compress' ? '正在压缩…' : '正在下载原图…'}</div>` +
+      '</div>',
+  );
+  mediaWait.timer = setInterval(() => void pollMediaWait(), 800);
+  // 右栏的编码队列 / 下载进度也得跟着动，别让它在空闲状态下睡着
+  startPolling();
+}
+
 /** 切版本：缺哪一版就按需补，补完再换图。只在本次打开内有效。 */
 async function switchMediaVersion(version) {
   const record = lb.record;
@@ -3904,7 +4412,7 @@ async function switchMediaVersion(version) {
   }
 
   if (version === 'orig' && !info.hasOriginal) {
-    toast('正在下载原图…');
+    startMediaWait(record, page, 'orig');
     try {
       await api('/api/media/original', {
         method: 'POST',
@@ -3912,9 +4420,11 @@ async function switchMediaVersion(version) {
         body: JSON.stringify({ pid: record.pid, page }),
       });
     } catch (err) {
+      endMediaWait();
       toast(`原图下载失败：${err.message}`, 'warn');
       return;
     }
+    endMediaWait();
   }
 
   if (version === 'compressed' && !info.hasCompressed) {
@@ -3922,6 +4432,7 @@ async function switchMediaVersion(version) {
       toast('没有原图，无法压缩', 'warn');
       return;
     }
+    startMediaWait(record, page, 'compress');
     try {
       await api('/api/media/compress', {
         method: 'POST',
@@ -3929,9 +4440,11 @@ async function switchMediaVersion(version) {
         body: JSON.stringify({ pid: record.pid, page }),
       });
     } catch (err) {
+      endMediaWait();
       toast(`压缩失败：${err.message}`, 'warn');
       return;
     }
+    endMediaWait();
   }
 
   lb.version = version;
@@ -3952,6 +4465,7 @@ async function compressWithQuality() {
     return;
   }
 
+  startMediaWait(record, page, 'compress');
   try {
     await api('/api/media/compress', {
       method: 'POST',
@@ -3960,9 +4474,11 @@ async function compressWithQuality() {
     });
     toast(`已按质量 ${Math.round(quality)} 重新压缩`);
   } catch (err) {
+    endMediaWait();
     toast(`压缩失败：${err.message}`, 'warn');
     return;
   }
+  endMediaWait();
 
   lb.version = 'compressed';
   els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
@@ -4253,18 +4769,36 @@ function pollUgoiraVideo(record) {
     try {
       const info = await api(`/api/ugoira/info/${record.pid}`);
       if (info.hasVideo) {
+        record.localUgoira = true;
         record.localUgoiraVideo = true;
+        record.ugoiraPending = false;
+        record.hasImage = true;
         const card = state.cardMap.get(String(record.pid));
         if (card) refreshCard(card, record);
         if (lb.record === record) showLightboxPage();
         return;
       }
+      // zip 刚落盘：把标记补上，舞台换成「编码中」，下一轮继续等视频
+      if (info.hasZip && !record.localUgoira) {
+        record.localUgoira = true;
+        record.hasImage = true;
+        record.ugoiraPending = true;
+        const card = state.cardMap.get(String(record.pid));
+        if (card) refreshCard(card, record);
+        if (lb.record === record) showLightboxPage();
+        return;
+      }
+      // 正在编就顺手报个百分比，等的人心里有数
+      if (Number.isFinite(info.encodingProgress)) {
+        const statusEl = els.lbEmpty.querySelector('[data-encode-status]');
+        if (statusEl) statusEl.textContent = `编码中 ${Math.round(info.encodingProgress * 100)}%`;
+      }
     } catch {
       /* 服务暂时不可用，等下一轮 */
     }
-    ugoiraReadyTimer = setTimeout(tick, 2500);
+    ugoiraReadyTimer = setTimeout(tick, 2000);
   };
-  ugoiraReadyTimer = setTimeout(tick, 1500);
+  ugoiraReadyTimer = setTimeout(tick, 1200);
 }
 
 function stopUgoiraPolling() {
@@ -4326,9 +4860,10 @@ function showLightboxPage() {
     els.lbImage.style.visibility = 'hidden';
     els.lbPages.innerHTML = '';
     stopStageVideo();
-    renderEmptyStage(record, hasZip ? 'ugoira' : 'plain');
-    // 有 zip 说明编码已排上队（或正在编）：等它出视频，别让用户自己去点
-    if (hasZip) pollUgoiraVideo(record);
+    renderEmptyStage(record, hasZip || record.ugoiraPending ? 'ugoira' : 'plain');
+    // 有 zip 说明编码已排上队（或正在编）；连 zip 都没有但后端正在下，
+    // 就一起等 —— 后端负责下和编，前端只看结果
+    if (hasZip || (isUgoira && record.ugoiraPending)) pollUgoiraVideo(record);
     else stopUgoiraPolling();
   }
 
@@ -4477,6 +5012,7 @@ function closeLightbox() {
   els.lbImage.removeAttribute('src');
   stopStageVideo();
   stopUgoiraPolling();
+  endMediaWait();
   els.lbEmpty.hidden = true;
   lb.record = null;
   document.body.style.overflow = '';
@@ -5116,18 +5652,35 @@ async function ensureDownloaded(record, card) {
 
   record.downloading = true;
   if (card) refreshCard(card, record);
-  startPolling();
+
+  // 动图：下 zip 还是排队编码，由后端决定；前端只记住「我要看这个」，
+  // 之后靠 /api/ugoira/info 的状态推进，不自己编排先后顺序
+  if (record.type === 'ugoira') {
+    try {
+      const res = await postJson('/api/ugoira/prepare', { pid: record.pid });
+      record.localUgoira = Boolean(res.hasZip);
+      record.localUgoiraVideo = Boolean(res.hasVideo);
+      record.ugoiraPending = res.state === 'downloading' || res.state === 'encoding';
+      record.hasImage = record.localUgoira || record.localUgoiraVideo;
+      return record.hasImage;
+    } catch (err) {
+      record.error = err.message;
+      return false;
+    } finally {
+      record.downloading = false;
+      if (card) refreshCard(card, record);
+    }
+  }
 
   try {
-    const data = await api('/api/download', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pid: record.pid }),
-    });
-    record.hasImage = true;
-    record.localPages = Array.from({ length: data.files || 1 }, (_, i) => i);
-    state.submitted.add(String(record.pid));
-    return true;
+    // 缺的每一页各排一条任务，整批插到快速车道队头（服务端按磁盘实况算缺哪些）
+    const added = await enqueueMissingPages(record);
+    // 被守卫拦下（额度 / 警告）就别等了，直接告诉调用方没戏
+    if (!added && record.error) return false;
+    // 只等第一张：先把画面给他看，其余页在队列里补，页条靠 donePages 自己长出来
+    const ready = await waitFirstPage(record);
+    record.hasImage = ready;
+    return ready;
   } catch (err) {
     record.error = err.message;
     return false;
@@ -5135,6 +5688,43 @@ async function ensureDownloaded(record, card) {
     record.downloading = false;
     if (card) refreshCard(card, record);
   }
+}
+
+/**
+ * 等这一件的第一张落盘。
+ *
+ * 队列每页一条任务，第 0 页排在队头，通常几秒就好；等不到（作品失效、
+ * 额度用尽）就返回 false，大图那边会显示空面板而不是干转圈。
+ */
+function waitFirstPage(record, timeoutMs = 15000) {
+  const pid = String(record.pid);
+  const deadline = Date.now() + timeoutMs;
+
+  return new Promise((resolve) => {
+    const tick = async () => {
+      if ((record.localPages ?? []).includes(0)) {
+        resolve(true);
+        return;
+      }
+      try {
+        const info = await api(`/api/media/${pid}/0`);
+        if (info.hasCompressed || info.hasOriginal) {
+          record.localPages = [...new Set([...(record.localPages ?? []), 0])];
+          record.hasImage = true;
+          resolve(true);
+          return;
+        }
+      } catch {
+        /* 还没落盘，继续等 */
+      }
+      if (Date.now() > deadline) {
+        resolve(Boolean(record.hasImage));
+        return;
+      }
+      setTimeout(() => void tick(), 300);
+    };
+    void tick();
+  });
 }
 
 // ---------- 防封号横幅 ----------
