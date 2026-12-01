@@ -592,6 +592,33 @@ export function loadRecords(db, account, sources = []) {
   return bySource;
 }
 
+/**
+ * 作品层里当前账号**没有收藏**的那些。
+ *
+ * 来源筛选一个都不选时，网格要显示「全部作品」—— 包括抓作者时带回来、
+ * 但还没有收藏的那些（这正是抓作者的意义：先看见，再决定收不收）。
+ * 它们没有 bookmarks 行，所以 `source` 是空的；界面据此显示空心红心。
+ *
+ * 只读：这些记录不进 docs（文档层一被 touch 就会写出 bookmarks 行，
+ * 等于凭空收藏）。收藏之后由 server 把它们从这份列表里搬走。
+ */
+export function loadLooseArtworks(db, account) {
+  const rows = db
+    .prepare(
+      `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
+              a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
+              a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
+              a.ai_type, a.status, a.url
+         FROM artworks a
+    LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+        WHERE b.pid IS NULL
+        ORDER BY a.published DESC, a.pid`,
+    )
+    .all(String(account));
+
+  return rows.map((row) => toRecord(row, null));
+}
+
 export function loadArtists(db) {
   return db.prepare('SELECT * FROM artists ORDER BY artist_id').all();
 }

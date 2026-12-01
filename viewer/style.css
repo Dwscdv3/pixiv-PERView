@@ -208,7 +208,10 @@ body {
 .sc-group {
   display: flex;
   gap: 2px;
-  padding: 1px;
+  /* 和搜索框、下拉框一样高（--ctl-h）：这一行的控件高度必须齐，
+     差 2px 在截图里就是一条明显的错位。 */
+  height: var(--ctl-h);
+  padding: 2px;
   border-radius: 8px;
   background: var(--panel-2);
   /* 两道细边把「来源」和「类型」分成两块：不写组名也看得出是两个维度 */
@@ -219,12 +222,15 @@ body {
   border: 0;
   background: transparent;
   color: var(--muted);
-  padding: 4px 9px;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 10px;
   border-radius: 6px;
   cursor: pointer;
   font: inherit;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1;
   white-space: nowrap;
   transition: background .15s, color .15s;
 }
@@ -238,8 +244,8 @@ body {
   border: 0;
   background: transparent;
   color: var(--muted);
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
   cursor: pointer;
   font: inherit;
@@ -763,18 +769,51 @@ body {
 
 .author-filter[hidden] { display: none; }
 
-.author-filter .sf-chip { flex: 0 0 auto; }
+/* 「只看关注」：和旁边的排序下拉、刷新按钮同高同圆角。
+   胶囊（radius 999px）在这个面板里没别处用过，看着像另一个界面借来的。 */
+.af-toggle {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  transition: background .15s, color .15s, border-color .15s;
+}
+
+.af-toggle:hover { color: var(--text); border-color: var(--muted); }
+
+.af-toggle.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.af-toggle .n {
+  font-size: 10px;
+  opacity: .75;
+  font-variant-numeric: tabular-nums;
+}
 
 /* 作者面板的排序下拉：和顶栏 .filters select 同一身衣服，只是压小一号 */
 .af-select {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 96px;
+  height: 22px;
   background: var(--panel-2);
   border: 1px solid var(--line);
   color: var(--text);
   border-radius: 6px;
-  padding: 2px 4px;
+  padding: 0 4px;
   font: inherit;
   font-size: 11px;
   line-height: 1.4;
@@ -791,7 +830,7 @@ body {
   background: var(--panel-2);
   color: var(--muted);
   width: 22px;
-  height: 20px;
+  height: 22px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 12px;
@@ -1019,6 +1058,9 @@ body {
 .side-item .grow { flex: 1 1 auto; min-width: 4px; }
 
 .side-item .name {
+  /* 标签行没有 .name-wrap，名字必须自己吃掉剩余空间，右边的数字才贴边。
+     作者行里它被包在 .name-wrap 中（那里用 .grow 顶开），flex:1 也不会越界。 */
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1472,6 +1514,30 @@ body {
 /* 这两个都盖在图片上，文字要能压住画面的细节 */
 .card .badge, .card .spinner { text-shadow: var(--text-shadow-on-image); }
 
+/* 封面右下角的收藏红心（常驻）。空心 = 没收藏，实心红 = 收藏着，
+   私密收藏在右下角压一把小锁。点它打开收藏编辑界面，不会顺手收藏 ——
+   收藏是个会写到 pixiv 上的动作，先看清楚再按保存。 */
+.card .card-bm {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, .52);
+  color: rgba(255, 255, 255, .95);
+  cursor: pointer;
+  transition: background .15s, color .15s, transform .15s;
+}
+
+.card .card-bm:hover { background: rgba(0, 0, 0, .78); transform: scale(1.06); }
+.card .card-bm.on { color: #ff4d6d; }
+.card .card-bm .lock { position: absolute; right: 2px; bottom: 2px; color: #fff; }
+
 /* ---------- 星级评分 ---------- */
 
 .stars {
@@ -1540,11 +1606,12 @@ body {
 }
 
 /* 卡片上的评分条：跟在作者名右边，没有底色也没有 × */
+/* 评分单独占一行，紧跟作者名下面：原来和名字挤在同一行，
+   长作者名会被星星压成省略号，而星星本身也不该跟名字抢宽度。 */
 .card .card-rating {
-  flex: 0 0 auto;
   display: flex;
   align-items: center;
-  margin-left: auto;
+  margin-top: 1px;
   opacity: .45;
   transition: opacity .15s;
 }
@@ -1703,7 +1770,7 @@ body.overlay-info .card .sub {
 
 /* 作者名要能单独点击筛选，星星要能点着打分，都从穿透里放出来 */
 body.overlay-info .card .sub .author-name,
-body.overlay-info .card .sub .card-rating { pointer-events: auto; }
+body.overlay-info .card .info .card-rating { pointer-events: auto; }
 
 body.overlay-info .card .card-tag {
   background: rgba(255, 255, 255, .2);
@@ -2843,6 +2910,20 @@ body.bm-open { overflow: hidden; }
 }
 
 .bm-primary:hover:not(:disabled) { background: #7fb6ff; }
+
+/* 「取消收藏」：危险的次要操作，用红色描边和右边的「取消」区分开 */
+.bm-danger {
+  border-color: rgba(224, 108, 117, .45);
+  background: transparent;
+  color: #e08c92;
+}
+
+.bm-danger:hover:not(:disabled) {
+  background: rgba(224, 108, 117, .14);
+  border-color: rgba(224, 108, 117, .72);
+}
+
+.bm-danger[hidden] { display: none; }
 
 /* 保存结果：成功淡出，失败常驻，写入中带一个跳动的小点 */
 .bm-status {

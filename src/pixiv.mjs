@@ -282,6 +282,46 @@ export class PixivClient {
   }
 
   /**
+   * 提交一个 **表单** 请求（`application/x-www-form-urlencoded`）。
+   *
+   * 收藏的增删走两套接口：加收藏是 `/ajax/illusts/bookmarks/add`（JSON），
+   * 取消收藏还是老脚本 `/bookmark_setting.php`（表单，参数来自编辑页里
+   * 那个 `<form class="remove-bookmark-form">`）。老脚本成功后是 302 跳回收藏列表，
+   * 所以只要不是 4xx/5xx 就算成功。
+   *
+   * `fields` 是数组顺序敏感的（`book_id[]` 这种键要原样出现），用 URLSearchParams 拼。
+   */
+  async postForm(pathname, fields, { retries = 2, bypassPacer = true, fast = true } = {}) {
+    const url = `${ORIGIN}${pathname}`;
+    const body = new URLSearchParams(fields).toString();
+    const headers = {
+      Cookie: this.cookie,
+      Referer: `${ORIGIN}/`,
+      Origin: ORIGIN,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'User-Agent': this.userAgent,
+    };
+    if (this.userId) headers['x-user-id'] = this.userId;
+
+    const res = await this.limiter.run(
+      () =>
+        httpsRequestWithRetry(
+          url,
+          { method: 'POST', headers, body, proxy: this.proxy, timeoutMs: 30000 },
+          { retries },
+        ),
+      { bypassPacer, fast },
+    );
+
+    if (res.status >= 400) {
+      throw new PixivError(`表单提交失败：HTTP ${res.status}（${pathname}）`, { status: res.status });
+    }
+    return res;
+  }
+
+  /**
    * 最近收到的站内信。
    *
    * 防封号守卫用它判断有没有「过度访问警告」。注意这是 rpc 接口而不是 ajax，

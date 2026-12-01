@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=72">
+<link rel="stylesheet" href="style.css?v=73">
 </head>
 <body>
 
@@ -100,7 +100,7 @@
     </div>
     <!-- 作者面板专属：只看关注 + 更新关注列表 -->
     <div class="author-filter" id="authorFilter">
-      <button type="button" class="sf-chip" id="followedOnly" aria-pressed="false"
+      <button type="button" class="af-toggle" id="followedOnly" aria-pressed="false"
               title="只列出你在 pixiv 关注了的作者">只看关注<span class="n" id="followedCount">0</span></button>
       <select id="authorSort" class="af-select" title="作者排序方式">
         <option value="count">按收藏数</option>
@@ -381,6 +381,8 @@
         <label><input type="radio" name="bm-restrict" value="0" checked><span>公开</span></label>
         <label><input type="radio" name="bm-restrict" value="1"><span>私密</span></label>
       </div>
+      <button id="bmRemove" class="bm-btn bm-danger" type="button" hidden
+              title="取消收藏：作品本身留在库里，只是回到「未收藏」">取消收藏</button>
       <div class="bm-actions">
         <button id="bmCancel" class="bm-btn" type="button">取消</button>
         <button id="bmSave" class="bm-btn bm-primary" type="button">保存</button>
@@ -565,7 +567,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=105"></script>
+<script src="app.js?v=106"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

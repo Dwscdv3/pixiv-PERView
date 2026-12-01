@@ -46,6 +46,7 @@ import {
   inTransaction,
   loadArtists,
   loadFollows,
+  loadLooseArtworks,
   loadRatings,
   loadTagGroups,
   loadRecords,
@@ -795,6 +796,39 @@ await test('编辑落盘：同文件改标签不动 id，跨文件按目标 max+
 
   const ids = pub.map((r) => Number(r.id));
   assert.equal(new Set(ids).size, ids.length, '同一文件内 id 必须唯一');
+});
+
+await test('未收藏的作品第一次收藏：作品层那条当底子，id 接在末尾（不留空位）', async () => {
+  const docs = createTestDocs({
+    illustPublic: { records: [{ id: 4, pid: '1' }, { id: 9, pid: '2' }] },
+    illustPrivate: { records: [] },
+    novelPublic: {},
+    novelPrivate: {},
+  });
+
+  // 中间被取消过几条（5~8 是空洞），新记录应当接在 max+1
+  const result = await writeLocalBookmark({
+    docs,
+    kind: 'illust',
+    pid: '300',
+    tags: ['新'],
+    isPrivate: false,
+    source: '',
+    seed: { pid: '300', type: 'illust', title: '作品层里的标题', author: '某人', tags: ['作品标签'] },
+  });
+
+  assert.equal(result.created, true);
+  const record = docs.recordsOf('illustPublic').find((r) => r.pid === '300');
+  assert.equal(record.id, 10, '新记录接在 max+1，空洞不补');
+  assert.equal(record.title, '作品层里的标题', '作品层字段照抄');
+  assert.deepEqual(record.bookmark_tags, ['新']);
+  assert.equal(record.source, 'illustPublic');
+  assert.match(record.first_seen ?? '', /^\d{4}-\d{2}-\d{2}$/, 'first_seen 记成今天');
+
+  // 没给 seed 就还是报错：不能凭空造一条记录出来
+  await assert.rejects(() =>
+    writeLocalBookmark({ docs, kind: 'illust', pid: '999', tags: [], isPrivate: false, source: '' }),
+  );
 });
 
 /* ── 评分标签 ───────────────────────────────────────────── */
@@ -1927,6 +1961,25 @@ await test('关注最后同步时间记在 meta 里', () => {
   assert.equal(readMetaValue(db, 'follows:A'), '2026-12-01T12:00:00.000Z');
   writeMetaValue(db, 'follows:A', '2026-12-02T12:00:00.000Z');
   assert.equal(readMetaValue(db, 'follows:A'), '2026-12-02T12:00:00.000Z', '同一个键要覆盖而不是插两条');
+  db.close();
+});
+
+await test('未收藏的作品：loadLooseArtworks 只挑没有收藏行的那批', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', title: '收藏了的' }, { account: 'A', source: 'illustPublic' });
+    writer.artwork({ pid: '2', title: '只抓了作品' });
+    writer.record({ pid: '3', title: '别人收藏的' }, { account: 'B', source: 'illustPrivate' });
+  });
+
+  // 2 谁都没收藏，3 只有 B 收藏 —— 对 A 来说这两条都算「没收藏」
+  const loose = loadLooseArtworks(db, 'A');
+  assert.deepEqual(loose.map((r) => r.pid), ['2', '3'], '只算这个账号没收藏的');
+  assert.equal(loose[0].source, undefined, '没有来源，界面据此画空心红心');
+  assert.equal(loose[0].title, '只抓了作品');
+
+  assert.deepEqual(loadLooseArtworks(db, 'B').map((r) => r.pid), ['1', '2'], '各账号各算各的');
   db.close();
 });
 

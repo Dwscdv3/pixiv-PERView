@@ -35,6 +35,7 @@
  */
 import { decodeHtmlEntities } from './html-text.mjs';
 import { applyRating, findRating } from './rating.mjs';
+import { localDateString } from './sync.mjs';
 
 /** Pixiv 的收藏标签上限，编辑页的 `data-limit` 也是 10。 */
 export const BOOKMARK_TAG_LIMIT = 10;
@@ -203,6 +204,16 @@ function nextId(records) {
   return records.reduce((max, record) => Math.max(max, Number(record.id) || 0), 0) + 1;
 }
 
+/** 这条记录现在落在哪个来源里。插画和小说各看两个文件。 */
+function findOriginKey(docs, kind, pid) {
+  const candidates = kind === 'novel' ? ['novelPublic', 'novelPrivate'] : ['illustPublic', 'illustPrivate'];
+  for (const key of candidates) {
+    const records = docs.recordsOf(key) ?? [];
+    if (records.some((record) => String(record.pid) === String(pid))) return key;
+  }
+  return null;
+}
+
 /** 把标签和可见性写进记录（空标签就删字段，和同步层的写法一致）。 */
 function applyFields(record, { tags, isPrivate }) {
   if (tags.length > 0) record.bookmark_tags = [...tags];
@@ -215,7 +226,7 @@ function applyFields(record, { tags, isPrivate }) {
 }
 
 /**
- * 改本地记录。返回 { moved, id, source, tags, record }。
+ * 改本地记录。返回 { moved, id, source, tags, record, created }。
  *
  * 只动内存：`docs` 是查看器的内存文档层（src/live-docs.mjs），
  * 改完标脏就行，什么时候落盘由它决定。以前这里是「读文件 → 改 → 整份写回」，
@@ -223,24 +234,19 @@ function applyFields(record, { tags, isPrivate }) {
  *
  * 跨文件搬移时先插目标、后删来源：中间万一抛了，最坏是多一条重复记录，
  * 不会把这个作品从两边都弄丢。
+ *
+ * `seed`：给「作品层里有、收藏里没有」的作品用（格子上那颗空心红心）。
+ * 它只提供作品固有字段（标题 / 作者 / 标签…），用户字段一律从空开始 ——
+ * 新记录的 `id` 取当前最大值 +1，取消收藏留下的空洞不会被补上。
  */
-export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, source }) {
+export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, source, seed }) {
   const targetKey = sourceKeyOf(kind, isPrivate);
   const targetRecords = docs.recordsOf(targetKey);
   if (!targetRecords) throw new Error(`没有配置 ${targetKey} 的输出文件`);
 
   // 兼容调用方没传 source 的情况：在同类两个文件里找
   let originKey = source && docs.has(source) ? source : null;
-  if (!originKey) {
-    const candidates = kind === 'novel' ? ['novelPublic', 'novelPrivate'] : ['illustPublic', 'illustPrivate'];
-    for (const key of candidates) {
-      const records = docs.recordsOf(key) ?? [];
-      if (records.some((record) => String(record.pid) === String(pid))) {
-        originKey = key;
-        break;
-      }
-    }
-  }
+  if (!originKey) originKey = findOriginKey(docs, kind, pid);
 
   const apply = (record) => {
     applyFields(record, { tags, isPrivate });
@@ -252,13 +258,26 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
 
   // ── 同一份文件：原地改 ──────────────────────────────
   if (!originKey || originKey === targetKey) {
-    const record = targetRecords.find((item) => String(item.pid) === String(pid));
-    if (!record) throw new Error('本地没有这条收藏记录，无法写入');
+    let record = targetRecords.find((item) => String(item.pid) === String(pid));
+    let created = false;
+
+    if (!record) {
+      if (!seed) throw new Error('本地没有这条收藏记录，无法写入');
+      // 第一次收藏：作品层的字段照抄，用户字段留空由 apply 填
+      record = {
+        ...seed,
+        pid: String(pid),
+        id: nextId(targetRecords),
+        first_seen: localDateString(),
+      };
+      created = true;
+      targetRecords.push(record);
+    }
 
     apply(record);
     // 只写这一条：改标签/改可见性就是一行 UPDATE
     docs.touch(targetKey, { record });
-    return { moved: false, id: record.id, source: targetKey, tags: [...tags], record };
+    return { moved: false, created, id: record.id, source: targetKey, tags: [...tags], record };
   }
 
   // ── 跨文件：从来源摘掉，放进目标 ────────────────────
@@ -288,7 +307,54 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
   docs.touch(targetKey, { record: updated });
   docs.remove(originKey, pid);
 
-  return { moved: true, id: updated.id, source: targetKey, tags: [...tags], record: updated };
+  return { moved: true, created: false, id: updated.id, source: targetKey, tags: [...tags], record: updated };
+}
+
+/**
+ * 取消收藏：先在 pixiv 上删掉，再摘掉本地那一行。
+ *
+ * 用的是编辑页里那个「取消收藏」表单（`/bookmark_setting.php` + `book_id[]` + `del=1`），
+ * 不是自己拼的 JSON 接口 —— 站点自己怎么提交就怎么提交，参数形状写在页面里，
+ * 比猜一份 API 文档可靠。
+ *
+ * 本地只删 `bookmarks` 那一行，作品层的元数据（标题 / 作者 / 作品标签）留着：
+ * 取消收藏之后它应该回到「未收藏也能看见」的那一批里，而不是整个从库里消失。
+ * 删除不重排 id —— 取消收藏留下的空洞就是空洞（用户 2026-12-01 明确）。
+ */
+export async function removeBookmark({ client, docs, kind, pid, source, fast = true }) {
+  const key = source && docs.has(source) ? source : findOriginKey(docs, kind, pid);
+  if (!key) throw new Error('本地没有这条收藏记录，无法取消');
+
+  const before = await readEditorState(client, kind, pid, { fast, bypassPacer: fast });
+  if (!before) throw new Error('读不到这个作品的编辑页（作品可能已失效，或 pixiv 改了页面）');
+  if (!before.bookmarkId) throw new Error('pixiv 上没有这件作品的收藏，可能已经在别处取消了');
+
+  const token = before.token || client.csrfToken;
+  if (!token) throw new Error('编辑页里没有找到 CSRF token，暂时无法取消收藏');
+
+  await client.postForm(
+    '/bookmark_setting.php',
+    {
+      tt: token,
+      p: '1',
+      untagged: '0',
+      // rest 是「从哪个列表页点进去的」：私密收藏在 hide 列表里
+      rest: before.isPrivate ? 'hide' : 'show',
+      'book_id[]': before.bookmarkId,
+      del: '1',
+    },
+    { fast },
+  );
+
+  const records = docs.recordsOf(key);
+  const index = records.findIndex((item) => String(item.pid) === String(pid));
+  if (index < 0) throw new Error('本地没有这条收藏记录，无法取消');
+
+  // 先摘数组再标脏：flush 抓快照时看到的已经是去掉后的样子
+  const [removed] = records.splice(index, 1);
+  docs.remove(key, pid);
+
+  return { removed: true, source: key, record: removed, bookmarkId: before.bookmarkId };
 }
 
 /** 收藏标签已满、评分塞不进去。带上当前标签，好让界面直接让用户挑一个删。 */
@@ -318,13 +384,14 @@ async function commitBookmark({
   tags,
   isPrivate,
   source,
+  seed,
   token,
   fast = true,
 }) {
   await saveBookmarkToPixiv(client, { kind, pid, tags, isPrivate, token, fast });
 
   // writeLocalBookmark 的返回值里已经带上了 tags，直接透传即可
-  return writeLocalBookmark({ docs, kind, pid, tags, isPrivate, source });
+  return writeLocalBookmark({ docs, kind, pid, tags, isPrivate, source, seed });
 }
 
 /**
@@ -344,6 +411,7 @@ export async function editBookmark({
   tags,
   isPrivate,
   source,
+  seed,
   fast = true,
 }) {
   // token 是会话级的。缓存命中就不必再读一遍 120KB 的编辑页 ——
@@ -360,7 +428,7 @@ export async function editBookmark({
   }
 
   const run = (useToken) =>
-    commitBookmark({ client, docs, kind, pid, tags, isPrivate, source, token: useToken, fast });
+    commitBookmark({ client, docs, kind, pid, tags, isPrivate, source, seed, token: useToken, fast });
 
   try {
     return await run(token);

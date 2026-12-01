@@ -196,8 +196,8 @@ function freshSeed() {
  * 拆开之后才能表达原来表达不了的组合：「公开的动图」「私密的小说 + 插画」。
  */
 const FILTER_SOURCES = [
-  { v: 'public', label: '公开', keys: ['illustPublic', 'novelPublic'] },
-  { v: 'private', label: '私密', keys: ['illustPrivate', 'novelPrivate'] },
+  { v: 'public', label: '公开收藏', keys: ['illustPublic', 'novelPublic'] },
+  { v: 'private', label: '私密收藏', keys: ['illustPrivate', 'novelPrivate'] },
 ];
 
 /** 类型按钮和原始 type 值的对应：动图是独立的 type，但和插画同一批来源。 */
@@ -206,8 +206,6 @@ const FILTER_TYPES = [
   { v: 'novel', label: '小说', types: ['novel'] },
   { v: 'ugoira', label: '动图', types: ['ugoira'] },
 ];
-
-const ALL_SOURCES = FILTER_SOURCES.flatMap((item) => item.keys);
 
 const state = {
   sources: [],
@@ -242,13 +240,19 @@ const state = {
   finishedConverts: new Set(),
 };
 
-/** 当前选中的具体来源键。来源这一维全不选时按「不限」处理。 */
+/**
+ * 当前选中的具体来源键。
+ *
+ * 空数组 = **不筛收藏**：网格显示全部作品，包括作品层里还没收藏的那些（空心红心）。
+ * 两个都选 = 只显示收藏（公开 OR 私密）。只选一个 = 只看那一档收藏。
+ * 这个三态是用户 2026-12-01 定的口径 —— 空的含义从「等于全部收藏」改成了「不限」。
+ */
 function activeSources() {
   const keys = [];
   for (const item of FILTER_SOURCES) {
     if (state.filters.sources.has(item.v)) keys.push(...item.keys);
   }
-  return keys.length > 0 ? [...new Set(keys)] : ALL_SOURCES;
+  return [...new Set(keys)];
 }
 
 /** 当前选中的原始 type 值。全不选 = 不限（返回空数组）。 */
@@ -327,7 +331,7 @@ for (const id of [
   'reader', 'rdCover', 'rdCoverBox', 'rdTitle', 'rdAuthor', 'rdTags', 'rdLink', 'rdBody', 'rdClose', 'rdEdit',
   'bmModal', 'bmClose', 'bmSub', 'bmThumb', 'bmWorkTitle', 'bmWorkAuthor', 'bmTagInput', 'bmTagEntry',
   'bmCount', 'bmHint', 'bmWorkTags', 'bmTagSearch', 'bmMineTags', 'bmMineCount', 'bmFetch', 'bmRestrict',
-  'bmSave', 'bmCancel', 'bmStatus',
+  'bmSave', 'bmCancel', 'bmStatus', 'bmRemove',
   'bmPick', 'bmPickClose', 'bmPickLead', 'bmPickList', 'bmPickStatus',
   'toast',
   'accountMenu', 'btnAccount', 'accountName', 'accountAvatar', 'accountPop',
@@ -957,6 +961,15 @@ function renderFilters() {
   ];
 
   const saved = filterDefaultMatches();
+
+  // 来源是三态，光看按钮看不出「两个都不选 = 全部作品」，提示里说清楚
+  const hintOf = (dim, on) => {
+    if (dim !== 'sources') return `${on ? '点一下取消' : '点一下加入'}（同一组内是或，两组之间是且）`;
+    return on
+      ? '点一下取消；两个都不选就是全部作品（含未收藏）'
+      : '点一下加入；两个都选 = 只看收藏';
+  };
+
   // 两组各一块，看着就是「来源一组、类型一组」；不给组名也不给数字，
   // 顶栏一行要省地方，按钮上的数也一直在变，看着反而吵。
   els.scopeBar.innerHTML =
@@ -968,7 +981,7 @@ function renderFilters() {
               const on = state.filters[group.dim].has(item.v);
               return `<button type="button" class="sc-btn${on ? ' on' : ''}"
                 data-dim="${group.dim}" data-v="${item.v}" aria-pressed="${on ? 'true' : 'false'}"
-                title="${on ? '点一下取消' : '点一下加入'}（同一组内是或，两组之间是且）"
+                title="${hintOf(group.dim, on)}"
                 >${escapeHtml(item.label)}</button>`;
             })
             .join('')}</div>`,
@@ -987,12 +1000,9 @@ function toggleFilter(dim, value) {
   const set = state.filters[dim];
   const wasOn = set.has(value);
 
-  if (dim === 'sources') {
-    // 这一组只有「公开 / 私密」两个，两个都选没有意义（就是全部）。
-    // 所以是单选语义：选中一个就取消另一个；再点一次已选中的 = 两个都不选 = 不限。
-    set.clear();
-    if (!wasOn) set.add(value);
-  } else if (wasOn) {
+  // 两个维度都是普通多选。「来源」那组虽然只有两个，但三态是刻意的：
+  // 都不选 = 不筛收藏（连未收藏的作品一起看），都选 = 只看收藏。
+  if (wasOn) {
     set.delete(value);
   } else {
     set.add(value);
@@ -3057,7 +3067,16 @@ function applyBookmarkResult(record, data) {
   if (Array.isArray(data.tags)) record.bookmark_tags = data.tags;
   if (data.source) record.source = data.source;
   if (data.id !== undefined) record.id = data.id;
+  record.bookmarked = Boolean(record.source);
   record.private_bookmark = /Private$/.test(record.source ?? '') ? 'yes' : 'no';
+}
+
+/** 取消收藏之后：这条作品回到「未收藏」，红心变空心、收藏标签清空。 */
+function applyUnbookmarkResult(record) {
+  delete record.source;
+  delete record.bookmark_tags;
+  record.bookmarked = false;
+  record.private_bookmark = 'no';
 }
 
 async function setRating(record, value) {
@@ -3198,6 +3217,20 @@ async function loadTagUsage() {
   }
 }
 
+/** 封面右下角那颗红心。`filled` 为真就是收藏着（公开），未收藏画空心。 */
+function heartIcon(filled) {
+  return `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+    <path d="M8 13.6C5.7 12.1 2.6 9.7 2.6 7 2.6 5.1 4 3.6 5.8 3.6c.9 0 1.7.4 2.2 1.1.5-.7 1.3-1.1 2.2-1.1C12 3.6 13.4 5.1 13.4 7c0 2.7-3.1 5.1-5.4 6.6z"
+      fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+  </svg>`;
+}
+
+/** 悄悄收藏（私密）在红心角上压一把小锁，和 pixiv 一样一眼能分开。 */
+const LOCK_ICON = `<svg class="lock" viewBox="0 0 10 10" width="7" height="7" aria-hidden="true">
+  <path d="M3.1 4.4V3.2a1.9 1.9 0 0 1 3.8 0v1.2" fill="none" stroke="currentColor" stroke-width="1.1"/>
+  <rect x="2" y="4.2" width="6" height="4.3" rx="1.1" fill="currentColor"/>
+</svg>`;
+
 function renderCardInner(card, record) {
   const firstPage = record.localPages?.[0] ?? 0;
   const isNovel = record.type === 'novel';
@@ -3278,7 +3311,10 @@ function renderCardInner(card, record) {
 
   // 星星和标题 / 作者同一个容器：没开「信息叠在图上」时它就落在封面外面，
   // 开了之后跟着整块信息区一起压到图底，不会再和文字打架
-  const ratingBadge = settings.showRating
+  // 评分就是 `n/10` 这个收藏标签，所以它只属于收藏；作品层里那些没收藏的
+  // 不画星星（画出来也点不了，点了还会在 pixiv 上凭空建一条收藏）
+  const rated = Boolean(record.source);
+  const ratingBadge = settings.showRating && rated
     ? `<div class="card-rating${rating ? ' rated' : ''}">${starsHtml(rating, {
         pid: record.pid,
         small: true,
@@ -3286,11 +3322,19 @@ function renderCardInner(card, record) {
       })}</div>`
     : '';
 
+  // 收藏状态决定红心的样子：空心 = 没收藏，实心 = 公开收藏，实心带锁 = 私密收藏
+  const isPrivateBm = /Private$/.test(record.source ?? '');
+  const bmClass = record.source ? (isPrivateBm ? ' on private' : ' on') : '';
+  const bmTitle = record.source
+    ? `编辑收藏（当前${isPrivateBm ? '私密' : '公开'}）`
+    : '收藏这件作品';
+
   card.innerHTML = `
-    <div class="frame" style="padding-top:${ratioPadding(record).toFixed(2)}%">${frame}${badge}${pageBadge}${spinner}<button class="card-copy" type="button" title="复制作品链接 (L)" aria-label="复制作品链接">${COPY_ICON}</button></div>
+    <div class="frame" style="padding-top:${ratioPadding(record).toFixed(2)}%">${frame}${badge}${pageBadge}${spinner}<button class="card-copy" type="button" title="复制作品链接 (L)" aria-label="复制作品链接">${COPY_ICON}</button><button class="card-bm${bmClass}" type="button" title="${bmTitle}" aria-label="${bmTitle}">${heartIcon(Boolean(record.source))}${isPrivateBm ? LOCK_ICON : ''}</button></div>
     <div class="info">
       <div class="title">${escapeHtml(displayTitle(record))}</div>
-      <div class="sub"><span class="author-name">${escapeHtml(displayAuthor(record))}</span>${ratingBadge}</div>
+      <div class="sub"><span class="author-name">${escapeHtml(displayAuthor(record))}</span></div>
+      ${ratingBadge}
       ${tagHtml}
     </div>
   `;
@@ -3301,6 +3345,14 @@ function renderCardInner(card, record) {
     () => ratingValueOf(record),
     (value) => setRating(record, value),
   );
+
+  const bmBtn = card.querySelector('.card-bm');
+  if (bmBtn) {
+    bmBtn.addEventListener('click', (event) => {
+      event.stopPropagation(); // 别顺带打开大图
+      openBookmarkEditor(record);
+    });
+  }
 
   const copyBtn = card.querySelector('.card-copy');
   if (copyBtn) {
@@ -5912,14 +5964,20 @@ async function openBookmarkEditor(record) {
   bm.record = record;
   bm.kind = record.type === 'novel' ? 'novel' : 'illust';
   bm.tags = [...(record.bookmark_tags ?? [])];
-  bm.isPrivate = /Private$/.test(record.source ?? '');
+  // 还没收藏的作品：默认私密（和 pixiv 一样，误点不会推进公开列表），
+  // 底部那个「取消收藏」也没有意义，藏起来
+  bm.isPrivate = record.source ? /Private$/.test(record.source) : true;
+  if (els.bmRemove) {
+    els.bmRemove.hidden = !record.source;
+    els.bmRemove.disabled = false;
+  }
   bm.workTags = record.tags ?? [];
   bm.myTags = [];
   bm.limit = 10;
   bm.saving = false;
   bm.filter = '';
 
-  els.bmSub.textContent = `pid ${record.pid}`;
+  els.bmSub.textContent = record.source ? `pid ${record.pid}` : `pid ${record.pid} · 未收藏`;
   els.bmWorkTitle.textContent = displayTitle(record);
   els.bmWorkAuthor.textContent = record.author ? `by ${record.author}` : '';
 
@@ -6049,6 +6107,52 @@ async function saveBookmarkEdit() {
   }
 }
 
+/**
+ * 取消收藏。
+ *
+ * 顺序和保存一致：先让 pixiv 删掉，成功之后才动本地 —— 失败时界面上的收藏还在，
+ * 不会出现「界面说没了、网站还留着」这种两边不一致。
+ *
+ * 本地只是把 `bookmarks` 那一行摘掉，作品层的元数据留着：取消之后它回到
+ * 「未收藏」那一批里（来源不限时网格里还能看见，空心红心）。取消掉的 id 不回收。
+ */
+async function removeCurrentBookmark() {
+  if (bm.saving || !bm.record || !bm.record.source) return;
+  const record = bm.record;
+
+  if (!window.confirm(`确定取消收藏「${displayTitle(record)}」？\n这件作品的收藏标签会一起删掉。`)) {
+    return;
+  }
+
+  bm.saving = true;
+  updateBmSaveState();
+  els.bmRemove.disabled = true;
+  setBmStatus('正在取消收藏…', 'busy');
+
+  try {
+    await api('/api/bookmark/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid: record.pid, source: record.source }),
+    });
+
+    els.bmModal.hidden = true;
+    document.body.classList.remove('bm-open');
+    bm.record = null;
+    bm.saving = false;
+
+    applyUnbookmarkResult(record);
+    toast('已取消收藏');
+    // 它已经不在当前来源里了：重载一遍，让它以「未收藏」的样子重新出现
+    await afterBookmarkSaved(record, true);
+  } catch (err) {
+    bm.saving = false;
+    updateBmSaveState();
+    els.bmRemove.disabled = false;
+    setBmStatus(`取消收藏失败：${err.message}`, 'err');
+  }
+}
+
 async function fetchBmFromPixiv() {
   if (!bm.record || bm.saving) return;
 
@@ -6131,6 +6235,7 @@ els.bmRestrict.addEventListener('change', (event) => {
 });
 
 els.bmSave.addEventListener('click', saveBookmarkEdit);
+els.bmRemove.addEventListener('click', removeCurrentBookmark);
 els.bmFetch.addEventListener('click', fetchBmFromPixiv);
 els.bmCancel.addEventListener('click', closeBookmarkEditor);
 els.bmClose.addEventListener('click', closeBookmarkEditor);
@@ -7163,14 +7268,14 @@ async function loadState() {
   }
 
   // 新口径：?sources=public&types=illust,novel
-  // 来源这一组是二选一，旧链接里写 public,private 的按「不限」处理。
+  // 来源留空 = 不筛收藏（全部作品，含未收藏）；两个都写 = 只看收藏。
   const sourcesParam = params.get('sources');
-  if (sourcesParam) {
+  if (sourcesParam !== null) {
     const picked = sourcesParam
       .split(',')
       .map((v) => v.trim())
       .filter((v) => FILTER_SOURCES.some((item) => item.v === v));
-    state.filters.sources = new Set(picked.length === 1 ? picked : []);
+    state.filters.sources = new Set(picked);
   }
   const typesParam = params.get('types');
   if (typesParam) {
@@ -7185,8 +7290,7 @@ async function loadState() {
   // 分享出去的 ?sources=... 不该被自己存的默认值改掉。
   if (!sourcesParam && !fromUrl) {
     const saved = (settings.filterSources ?? []).filter((v) => FILTER_SOURCES.some((item) => item.v === v));
-    // 存过的默认值也按单选处理：只认第一个，两个都在就是「不限」
-    state.filters.sources = new Set(saved.length === 1 ? saved : []);
+    state.filters.sources = new Set(saved);
   }
   if (!typesParam && !fromUrl) {
     const saved = (settings.filterTypes ?? []).filter((v) => FILTER_TYPES.some((item) => item.v === v));

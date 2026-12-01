@@ -50,6 +50,7 @@ import {
   loadRecords as loadRecordsFromDb,
   inTransaction,
   loadFollows,
+  loadLooseArtworks,
   loadPrivateFollows,
   maxArtistRating,
   pidsOfArtist,
@@ -68,6 +69,7 @@ import {
   editBookmark,
   normalizeTags,
   readEditorState,
+  removeBookmark,
   setBookmarkRating,
   sourceKeyOf,
 } from '../src/bookmark-edit.mjs';
@@ -134,7 +136,10 @@ const state = {
   uid: '',
   dataDir: path.join(ROOT, 'data'),
   accounts: { format: '', current: '', accounts: [], legacyMigrated: false },
-  records: [], // 全部记录，带 source 标记（与 docs 里的对象是同一批，不拷贝）
+  records: [], // 收藏记录，带 source 标记（与 docs 里的对象是同一批，不拷贝）
+  // 作品层里有、这个账号没收藏的那些。来源筛选一个都不选时它们也算在「全部作品」里，
+  // 只读：不进 docs（进来就会被当成收藏写出去），收藏之后从这份列表里搬走。
+  looseRecords: [],
   docs: null, // 内存副本，落盘由它安排，见 src/live-docs.mjs
   db: null, // data/dollery.db，见 src/db.mjs
   dbWriter: null, // 预编译好的写入语句
@@ -616,7 +621,20 @@ function rebuildRecordIndex() {
   state.records = all;
   state.bySource = counts;
   state.byType = typeCounts;
-  state.byPid = new Map(all.map((record) => [String(record.pid), record]));
+  // 查询池 = 收藏 + 未收藏。来源筛选一个都不选时网格要连没收藏的一起列出来，
+  // 每次请求都 concat 一遍（1.5 万条引用）不值当，索引重建时算一次。
+  state.pool = all.concat(state.looseRecords ?? []);
+  state.byPid = new Map(state.pool.map((record) => [String(record.pid), record]));
+}
+
+/**
+ * 这次筛选该扫哪一份。
+ *
+ * 来源一个都不选 = 「不限」= 连作品层里没收藏的那些一起；选了来源就是「只看收藏」，
+ * 那种场合未收藏的作品没有来源可言，本来也落不进任何一档。
+ */
+function poolFor(scope) {
+  return scope.sources.length > 0 ? state.records : (state.pool ?? state.records);
 }
 
 /**
@@ -643,6 +661,9 @@ async function loadRecords() {
   const bySource = loadRecordsFromDb(state.db, state.uid, SOURCES.map((source) => source.key));
   const meta = loadSourceMeta(state.db, state.uid);
 
+  // 作品层里有、这个账号没收藏的那些（抓作者带回来的）。只读，见 state.looseRecords
+  state.looseRecords = loadLooseArtworks(state.db, state.uid);
+
   for (const source of SOURCES) {
     const records = bySource.get(source.key) ?? [];
     for (const record of records) record.source = source.key;
@@ -656,6 +677,30 @@ async function loadRecords() {
   rebuildRecordIndex();
 }
 
+/** 收藏成功：把它从「未收藏」那份里摘掉（它已经进了某个来源的数组）。 */
+function dropLoose(pid) {
+  const key = String(pid);
+  const index = state.looseRecords.findIndex((record) => String(record.pid) === key);
+  if (index < 0) return false;
+  state.looseRecords.splice(index, 1);
+  rebuildRecordIndex();
+  return true;
+}
+
+/** 取消收藏：记录回到「未收藏」那份里，用户层字段一并清掉（库里的行已经删了）。 */
+function restoreLoose(record) {
+  const copy = { ...record };
+  delete copy.source;
+  delete copy.id;
+  delete copy.bookmark_tags;
+  delete copy.private_bookmark;
+  delete copy.first_seen;
+  delete copy.removed;
+  state.looseRecords.unshift(copy);
+  rebuildRecordIndex();
+  return copy;
+}
+
 /**
  * 落盘：把内存快照写进库。
  *
@@ -664,6 +709,24 @@ async function loadRecords() {
  *
  * 具体怎么写见 src/db.mjs 的 applyDelta（事务在里面）。
  */
+/**
+ * 改**作品层**字段（简介、译文、失效标记）。
+ *
+ * 有收藏的走文档层：一次 touch 把作品行和收藏行都写对。
+ * 没收藏的那些（作品层里有、bookmarks 里没有）没有来源可 touch，
+ * 直接写 artworks 这一行 —— 不然简介 / 失效标记改完只在内存里活到重启。
+ */
+function saveArtworkFields(record) {
+  if (record.source) return state.docs.touch(record.source, { record });
+  try {
+    inTransaction(state.db, () => state.dbWriter.artwork(record));
+    return Promise.resolve(true);
+  } catch (err) {
+    console.warn(`[作品层] 写 ${record.pid} 失败：${err.message}`);
+    return Promise.resolve(false);
+  }
+}
+
 function saveDoc(key, { records, pids, deleted, meta, persist }) {
   const account = persist?.account ?? state.uid;
   const source = persist?.source ?? key;
@@ -833,17 +896,16 @@ async function refreshIndex() {
 /** 按 pid 找内存记录。给了 source 就按来源精确定位 —— 同一个 pid 两边都可能有。 */
 function findRecord(pid, source) {
   const key = String(pid);
+  const pool = state.pool ?? state.records;
 
   if (source) {
-    const exact = state.records.find((r) => String(r.pid) === key && r.source === source);
+    const exact = pool.find((r) => String(r.pid) === key && r.source === source);
     if (exact) return exact;
   }
 
   return (
-    state.records.find(
-      (r) => String(r.pid) === key && r.removed !== 'yes' && r.status !== 'unavailable',
-    ) ??
-    state.records.find((r) => String(r.pid) === key) ??
+    pool.find((r) => String(r.pid) === key && r.removed !== 'yes' && r.status !== 'unavailable') ??
+    pool.find((r) => String(r.pid) === key) ??
     null
   );
 }
@@ -2530,7 +2592,7 @@ function markRecordUnavailable(record) {
   queue.failed.delete(String(record.pid));
 
   // 改的就是内存里的那一条，交给内存层写那一行
-  if (record.source) state.docs.touch(record.source, { record });
+  saveArtworkFields(record);
   console.log(`[失效] ${record.pid} 已标为 unavailable（${record.source}）`);
 }
 
@@ -2581,7 +2643,7 @@ function normalizeArtistWork(raw, kind, firstSeen) {
 /** 按筛选范围汇总作者，作品多的排前面。 */
 function artistsInScope(scope) {
   const hits = new Map();
-  for (const record of state.records) {
+  for (const record of poolFor(scope)) {
     if (!inScope(record, scope)) continue;
     const id = String(record.author_id ?? '').trim();
     if (!id || id === '0') continue;
@@ -3933,7 +3995,7 @@ async function ensureDescription(pid, { fast = true } = {}) {
     if (text) {
       record.description = text;
       // 简介是抓来的，不是用户输入：只写这一条，不重写整份
-      state.docs.touch(record.source, { record });
+      saveArtworkFields(record);
     } else {
       // 空简介也是结论：记下来，别在每轮「全部下载」里反复请求同一个作品
       descEmpty.add(key);
@@ -4081,10 +4143,28 @@ function isComplete(record) {
  * 各写一遍迟早会出现「网格里 120 个作品，右栏却说 118」这种对不上的情况。
  * 排序不在这里做：统计用不上排序，别为它白排一万多条。
  */
-/** 逗号分隔的参数拆成数组，去空去重。 */
+/**
+ * 逗号分隔的参数拆成数组，去空去重。
+ *
+ * 前端的「来源」用的是 `public` / `private` 这种**组名**，服务端只认四个具体来源键，
+ * 所以要在这里展开成 ['illustPublic','novelPublic'] 这种。不展开的话
+ * `sources=public` 谁都匹配不上，界面上就是「选了一个来源 → 0 条」。
+ */
+const SOURCE_GROUPS = {
+  public: ['illustPublic', 'novelPublic'],
+  private: ['illustPrivate', 'novelPrivate'],
+};
+
 function parseList(value) {
   if (!value) return [];
-  return [...new Set(String(value).split(',').map((item) => item.trim()).filter(Boolean))];
+  const out = [];
+  for (const raw of String(value).split(',')) {
+    const item = raw.trim();
+    if (!item) continue;
+    if (SOURCE_GROUPS[item]) out.push(...SOURCE_GROUPS[item]);
+    else out.push(item);
+  }
+  return [...new Set(out)];
 }
 
 /**
@@ -4126,7 +4206,7 @@ function selectRecords(params) {
   const missingOnly = params.get('missing') === '1';
   const showRemoved = params.get('removed') === '1';
 
-  let list = state.records.filter((r) => inScope(r, scope));
+  let list = poolFor(scope).filter((r) => inScope(r, scope));
   if (!showRemoved) list = list.filter((r) => r.removed !== 'yes');
 
   // 标签组：搜索词命中组员时展开成同义词的 OR
@@ -4176,6 +4256,9 @@ function decorate(record) {
     removed: record.removed ?? '',
     url: record.url ?? '',
     source: record.source,
+    // 有没有收藏：来源筛选一个都不选时网格里会混进作品层里那些还没收藏的，
+    // 界面据此画空心红心、并把这些卡片的评分按钮藏起来
+    bookmarked: Boolean(record.source),
     totalPages: stats.total,
     havePages: stats.have,
     complete: stats.have >= stats.total,
@@ -4311,7 +4394,7 @@ async function handleApi(req, res, url) {
 
     const map = new Map();
 
-    for (const record of state.records) {
+    for (const record of poolFor(scope)) {
       if (!inScope(record, scope)) continue;
       if (record.removed === 'yes') continue;
       if (ast && !matchQuery(ast, record)) continue;
@@ -4851,7 +4934,7 @@ async function handleApi(req, res, url) {
       byNorm.set(key, (byNorm.get(key) ?? 0) + 1);
     };
 
-    for (const record of state.records) {
+    for (const record of poolFor(scope)) {
       if (!inScope(record, scope)) continue;
 
       // 同一作品上的同名标签只算一次；大小写不同视为同一个（和卡片上的去重一致）
@@ -5455,8 +5538,7 @@ async function handleApi(req, res, url) {
     // 删译文：只清这条作品的翻译字段，原文一个字都不动
     if (action === 'delete') {
       for (const field of TRANSLATION_FIELDS) delete record[field];
-      // 译文是用户主动翻的，1 秒后就写下去
-      state.docs.touch(record.source, { record });
+      saveArtworkFields(record);
       return sendJson(res, 200, { ok: true });
     }
     if (action) return sendJson(res, 404, { error: '未知操作' });
@@ -5493,8 +5575,8 @@ async function handleApi(req, res, url) {
       record.trans_hash = translationHash(title, description);
       record.trans_at = Date.now();
       record.trans_model = result.model;
-      // 翻译花了额度，改完就写
-      state.docs.touch(record.source, { record });
+      // 翻译花了额度，改完就写（译文在作品层，没收藏的作品也存得住）
+      saveArtworkFields(record);
 
       return sendJson(res, 200, {
         ok: true,
@@ -5589,6 +5671,8 @@ async function handleApi(req, res, url) {
 
     const isPrivate = Boolean(body.private);
     const kind = kindOf(record);
+    // 还没收藏的作品（网格上那颗空心红心）：用作品层这条当底子新建一条用户记录
+    const seed = record.source ? undefined : record;
 
     try {
       const result = await withBookmarkLock(() =>
@@ -5600,8 +5684,12 @@ async function handleApi(req, res, url) {
           tags,
           isPrivate,
           source: record.source,
+          seed,
         }),
       );
+
+      // 从「未收藏」那一批里搬走：它现在有来源了，不能两边都在
+      if (result.created) dropLoose(pid);
 
       // 内存同步成刚写入磁盘的样子，界面不必重新拉一整页
       const merged = absorbEditResult(record, result);
@@ -5610,12 +5698,46 @@ async function handleApi(req, res, url) {
         ok: true,
         pid,
         moved: result.moved,
+        created: Boolean(result.created),
         id: result.id,
         source: result.source,
         private: isPrivate,
         tags: result.tags,
         record: decorate(merged),
       });
+    } catch (err) {
+      return sendJson(res, 502, { error: err.message });
+    }
+  }
+
+  /* ── 取消收藏 ──────────────────────────────────────────────
+   * 收藏编辑界面底部那个按钮。顺序和保存一致：先把 pixiv 上的删掉，成功之后才摘本地那一行。
+   * 本地只删 bookmarks 那一行，作品层的元数据留着 —— 取消之后它回到「未收藏」那一批里，
+   * 网格上还能看见（来源不限时），只是红心变回空心。取消掉的 id 不回收，留下空洞。
+   */
+  if (url === '/api/bookmark/remove' && req.method === 'POST') {
+    const body = await readBody(req);
+    const pid = String(body.pid ?? '');
+    if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
+
+    const record = findRecord(pid, String(body.source ?? ''));
+    if (!record) return sendJson(res, 404, { error: '找不到这件作品' });
+    if (!record.source) return sendJson(res, 400, { error: '这件作品现在没有被收藏' });
+
+    try {
+      const result = await withBookmarkLock(() =>
+        removeBookmark({
+          client: state.client,
+          docs: state.docs,
+          kind: kindOf(record),
+          pid,
+          source: record.source,
+        }),
+      );
+
+      restoreLoose(record);
+
+      return sendJson(res, 200, { ok: true, pid, source: result.source, bookmarkId: result.bookmarkId });
     } catch (err) {
       return sendJson(res, 502, { error: err.message });
     }
@@ -5637,6 +5759,8 @@ async function handleApi(req, res, url) {
 
     const record = findRecord(pid, String(body.source ?? ''));
     if (!record) return sendJson(res, 404, { error: '找不到这条收藏' });
+    // 评分就是收藏标签：没收藏的作品先收藏再评分，不在这里顺手替你收藏
+    if (!record.source) return sendJson(res, 400, { error: '这件作品还没收藏，先收藏再评分' });
     if (record.status === 'unavailable') {
       return sendJson(res, 400, { error: '作品已失效，不能评分' });
     }
@@ -5993,7 +6117,8 @@ async function handleApi(req, res, url) {
     // 图都齐了、只差简介的作品：不用排下载任务，后台慢慢补（普通通道，别扎堆）
     const descOnly = [];
 
-    for (const record of state.records) {
+    // 「全部下载」跟着当前筛选走；来源不限时连未收藏的作品一起排
+    for (const record of poolFor(scope)) {
       if (!inScope(record, scope)) continue;
       if (record.removed === 'yes') continue;
       if (record.status === 'unavailable') continue;
