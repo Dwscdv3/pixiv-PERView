@@ -3977,17 +3977,29 @@ async function openLightbox(record, card) {
   void enqueueMissingPages(record);
 }
 
-/** 列表接口的简介大多是空的，打开时按需向详情接口要一次，抓到就缓存在服务端。 */
-function fetchDescription(record) {
+/**
+ * 列表接口的简介大多是空的，打开时按需向详情接口要一次。
+ *
+ * 服务端不再在请求里等 pixiv：没缓存就先回 pending，后台去抓。所以这里要自己
+ * 隔一会儿再来问 —— 最多 4 次（约 5 秒）。好处是一口气翻多件没抓过简介的作品
+ * 时，浏览器同源那 6 个连接不会被一个个「等详情」的请求占住。
+ */
+function fetchDescription(record, attempt = 0) {
   if (record.description || record.descFetched) return;
   if (record.type === 'novel' || record.status === 'unavailable') return;
 
-  record.descFetched = true;
+  if (attempt === 0) record.descFetched = true;
+
   api(`/api/description/${record.pid}`)
     .then((data) => {
       if (data.description) {
         record.description = data.description;
         if (lb.record === record) renderInfoPanel(record);
+        return;
+      }
+      // 服务端说还在抓：等一秒再问。超过次数就作罢，下次打开再试。
+      if (data.pending && attempt < 4) {
+        setTimeout(() => fetchDescription(record, attempt + 1), 1200);
       }
     })
     .catch(() => {});

@@ -3578,6 +3578,37 @@ async function ensureDescription(pid, { fast = true } = {}) {
   return job;
 }
 
+/**
+ * 简介的「立刻给答案」版本，给打开作品时那个请求用。
+ *
+ * 没缓存时**不在请求里等 pixiv**。以前这里要等一整个来回（fast 车道也是串行的），
+ * 连着点开几件没抓过简介的作品，浏览器同源 6 个连接就被占满，/api/records
+ * 和缩略图只能排队 —— 表现就是「翻得越多越卡」。
+ *
+ * 现在立刻回 pending，后台去抓；前端过一秒再来问一次。抓到的那一秒里
+ * 界面本来就是空的，等一个来回和等一秒，观感没差别，但连接不堵了。
+ */
+function descriptionNow(pid) {
+  const key = String(pid);
+  const record = state.byPid.get(key);
+  if (!record) return { pid: key, description: '', pending: false };
+
+  if (record.description) return { pid: key, description: record.description, pending: false };
+  // 确认过没有简介，或者压根不适用（小说、已失效）
+  if (descEmpty.has(key)) return { pid: key, description: '', pending: false };
+  if (record.type === 'novel' || record.status === 'unavailable') {
+    return { pid: key, description: '', pending: false };
+  }
+
+  // 已经在抓了就共用那一次请求：descJobs 里有就直接回 pending
+  if (!descJobs.has(key)) {
+    void ensureDescription(key).catch((err) => {
+      console.warn(`[简介] ${key} 抓取失败：${err.message}`);
+    });
+  }
+  return { pid: key, description: '', pending: true };
+}
+
 /** 作者头像：按需拉一次，存到 .thumbs/avatar-{uid}.jpg 永久复用。 */
 /** 已落盘的头像路径；没有就返回 null（用户 id 不合法也返回 null）。 */
 function avatarPathOf(uid) {
@@ -3789,12 +3820,8 @@ async function handleApi(req, res, url) {
   if (url.startsWith('/api/description/')) {
     const pid = url.replace(/^\/api\/description\//, '').split('?')[0];
     if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
-    try {
-      const description = await ensureDescription(pid);
-      return sendJson(res, 200, { pid, description });
-    } catch (err) {
-      return sendJson(res, 502, { error: err.message });
-    }
+    // 不等网络：命中就给，没命中就回 pending 然后后台抓
+    return sendJson(res, 200, descriptionNow(pid));
   }
 
   // 小说正文（缺就现抓，含封面）
