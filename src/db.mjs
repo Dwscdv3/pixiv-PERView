@@ -41,7 +41,21 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+
+/**
+ * node:sqlite 是 Node 自带的内置模块，不引入依赖。它 22.5 进来、22.13 才不用加
+ * --experimental-sqlite，所以这里的下限是 22.13（engines 里写的是同一个数）。
+ *
+ * 用 getBuiltinModule 而不是 `import ... from 'node:sqlite'`：静态 import 在
+ * 版本不够时只会甩一句 "Cannot find module 'node:sqlite'"，看不出该升到哪一版。
+ */
+const sqlite = process.getBuiltinModule?.('node:sqlite');
+if (!sqlite?.DatabaseSync) {
+  throw new Error(
+    `当前 Node ${process.versions.node} 没有 node:sqlite，需要 Node 22.13 以上（建议 24 / 26）。`,
+  );
+}
+const { DatabaseSync } = sqlite;
 
 export const DB_FORMAT = 'dollery/db/1';
 

@@ -19,7 +19,7 @@
     "verify:sqlite": "node tools/migrate-sqlite.mjs --verify"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.13"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
