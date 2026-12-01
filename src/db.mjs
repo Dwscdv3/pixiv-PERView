@@ -65,7 +65,7 @@ export const DB_FORMAT = 'dollery/db/1';
  * 版本比代码新（用户装回了旧版）时直接报错，而不是让 `CREATE TABLE IF NOT EXISTS`
  * 悄悄跳过、然后读到一堆缺列的行。
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 /**
  * 结构升级：键是「升到第几版」，按顺序跑。
@@ -213,6 +213,18 @@ CREATE TABLE IF NOT EXISTS follows (
   seq        INTEGER,
   restricted INTEGER,
   PRIMARY KEY (account, artist_id)
+) WITHOUT ROWID;
+
+-- 标签组：把一个账号的同义标签并成一组，搜索时展开成 (a OR b OR c)。
+-- 组没有名字，id 只用于定位；一个标签只属于一个组（由 normalizeGroups 保证）。
+-- seq / tag_seq 记住组与成员的顺序：界面上组的先后、组内成员的先后都靠它们。
+CREATE TABLE IF NOT EXISTS tag_groups (
+  account  TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  tag      TEXT NOT NULL,
+  seq      INTEGER NOT NULL,
+  tag_seq  INTEGER NOT NULL,
+  PRIMARY KEY (account, group_id, tag)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS artist_ratings (
@@ -690,6 +702,53 @@ export function artistWorkCount(db, artistId) {
 }
 
 /** 所有账号里这个作者的最高分 —— 调度频率按它算，切账号不会让频率抖。 */
+/* ── 标签组 ─────────────────────────────────────────────────── */
+
+/**
+ * 一个账号的全部标签组，按存入时的顺序返回。
+ *
+ * 用 `(account, group_id, tag)` 一行一个成员，而不是把 tags 塞成一列 JSON：
+ * 以后想查「这个标签在哪一组」「某个组覆盖了多少件作品」都是普通 SQL，
+ * 也不用在每个调用点解析 JSON。
+ */
+export function loadTagGroups(db, account) {
+  const rows = db
+    .prepare('SELECT group_id, tag FROM tag_groups WHERE account = ? ORDER BY seq, tag_seq')
+    .all(String(account));
+
+  const groups = [];
+  const byId = new Map();
+  for (const row of rows) {
+    let group = byId.get(row.group_id);
+    if (!group) {
+      group = { id: row.group_id, tags: [] };
+      byId.set(row.group_id, group);
+      groups.push(group);
+    }
+    group.tags.push(row.tag);
+  }
+  return groups;
+}
+
+/**
+ * 整体替换某个账号的标签组（编辑器的「保存」就是一次整体提交）。
+ *
+ * 和 replaceFollows 一样不开自己的事务：调用方常常还要连带写别的，
+ * 由一个事务包住才不会出现「组删了、新的没写上」。
+ */
+export function replaceTagGroups(db, account, groups) {
+  const owner = String(account);
+  db.prepare('DELETE FROM tag_groups WHERE account = ?').run(owner);
+  const stmt = db.prepare(
+    'INSERT INTO tag_groups(account, group_id, tag, seq, tag_seq) VALUES(?, ?, ?, ?, ?)',
+  );
+  groups.forEach((group, seq) => {
+    group.tags.forEach((tag, tagSeq) => {
+      stmt.run(owner, String(group.id), String(tag), seq, tagSeq);
+    });
+  });
+}
+
 export function maxArtistRating(db, artistId) {
   const row = db
     .prepare('SELECT MAX(score) AS score FROM artist_ratings WHERE artist_id = ?')

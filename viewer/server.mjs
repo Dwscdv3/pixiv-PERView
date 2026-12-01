@@ -127,11 +127,6 @@ const SOURCES = [
   { key: 'novelPrivate', file: 'bookmarks-novel-private.json', label: '小说·私密', kind: 'novel' },
 ];
 
-/** 当前账号的标签组文件。 */
-function tagGroupsPath() {
-  return path.join(state.dataDir, 'tag-groups.json');
-}
-
 // ---- 状态 ----
 
 const state = {
@@ -6715,7 +6710,10 @@ async function switchAccount(uid) {
   await loadRecords();
   // 关注是账号维度的：换人之后必须换一份，否则「只看关注」会把上个账号的人算进来
   await loadFollowsIntoState();
-  state.tagGroups = createTagGroupStore(tagGroupsPath(), {
+  // 标签组跟着账号走，但存在共用的库里（tag_groups.account），不再有单独的文件
+  state.tagGroups = createTagGroupStore({
+    db: state.db,
+    account: state.uid,
     log: (text) => console.log(`  [标签组] ${text}`),
   });
 
@@ -6803,7 +6801,10 @@ async function main() {
   await loadFollowsIntoState();
   await refreshIndex();
 
-  state.tagGroups = createTagGroupStore(tagGroupsPath(), {
+  // 标签组跟着账号走，但存在共用的库里（tag_groups.account），不再有单独的文件
+  state.tagGroups = createTagGroupStore({
+    db: state.db,
+    account: state.uid,
     log: (text) => console.log(`  [标签组] ${text}`),
   });
 

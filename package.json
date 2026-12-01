@@ -16,7 +16,8 @@
   "scripts": {
     "selftest": "node src/selftest.mjs",
     "migrate:sqlite": "node tools/migrate-sqlite.mjs",
-    "verify:sqlite": "node tools/migrate-sqlite.mjs --verify"
+    "verify:sqlite": "node tools/migrate-sqlite.mjs --verify",
+    "migrate:tag-groups": "node tools/migrate-tag-groups.mjs"
   },
   "engines": {
     "node": ">=22.13"

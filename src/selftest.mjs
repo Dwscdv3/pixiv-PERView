@@ -47,6 +47,7 @@ import {
   loadArtists,
   loadFollows,
   loadRatings,
+  loadTagGroups,
   loadRecords,
   openDb,
   pidsOfArtist,
@@ -69,7 +70,7 @@ import { withDefaults } from './config.mjs';
 import { RateLimiter } from './http.mjs';
 import { planTagConversion } from './tag-convert.mjs';
 import { nextCheckAt, periodDays } from './artist-schedule.mjs';
-import { normalizeGroups } from '../viewer/tag-groups.mjs';
+import { createTagGroupStore, normalizeGroups } from '../viewer/tag-groups.mjs';
 import { hasUsableMeta, isPlaceholderText } from './placeholder.mjs';
 import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
 import { buildTranslatePrompt, parseTranslation, splitParagraphs } from './ai.mjs';
@@ -1548,6 +1549,41 @@ function freshDb() {
   for (const suffix of ['', '-wal', '-shm']) rmSync(`${dbFile}${suffix}`, { force: true });
   return openDb(dbFile, { create: true });
 }
+
+await test('标签组进库：写入、读回、按账号隔离', async () => {
+  const db = freshDb();
+  const store = createTagGroupStore({ db, account: 'A' });
+  const result = await store.replace([
+    { id: 'g1', tags: ['甲', 'A'] },
+    { id: 'g2', tags: ['乙', 'B'] },
+  ]);
+
+  assert.equal(result.groups.length, 2);
+  assert.deepEqual(store.list().map((group) => group.tags), [['甲', 'A'], ['乙', 'B']]);
+  assert.equal(store.groupOf('a').id, 'g1', '归一化比较：大小写不敏感');
+  assert.equal(store.groupOf('乙').id, 'g2');
+  assert.equal(store.groupOf('没有这个标签'), null);
+
+  // 换一个账号看同一张表：组的隔离靠 account 列，不是各存一个文件
+  const other = createTagGroupStore({ db, account: 'B' });
+  assert.equal(other.list().length, 0);
+  db.close();
+});
+
+await test('标签组整体替换：删掉的组不残留', async () => {
+  const db = freshDb();
+  const store = createTagGroupStore({ db, account: 'A' });
+  await store.replace([
+    { id: 'g1', tags: ['甲', 'A'] },
+    { id: 'g2', tags: ['乙', 'B'] },
+  ]);
+  await store.replace([{ id: 'g1', tags: ['甲', 'A'] }]);
+
+  assert.deepEqual(store.list().map((group) => group.id), ['g1']);
+  assert.equal(loadTagGroups(db, 'A').length, 1, '库里的行也要跟着消失');
+  db.close();
+});
+
 
 await test('记录写进两层再拼回来，字段一致（含 0 值与数组）', () => {
   const db = freshDb();

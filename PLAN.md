@@ -263,8 +263,12 @@
   收藏序号 seq / 私有标签 / 可见性 / first_seen / removed）、`artists`（作者名 / 游标 /
   下次检查时间，跨账号）、`artist_ratings`（账号 × 作者，**用户数据，绝不进 artists**）。
   作品层合并用 `COALESCE`（缺字段不覆盖已有的简介），只有 `status` 允许被清掉。
-- 仍是 `data/` 里的 JSON：`tag-groups.json`、`viewer-settings.json`、`.secrets/accounts.json`
+- 仍是 `data/` 里的 JSON：`viewer-settings.json`、`.secrets/accounts.json`
   —— 配置类、体量小、需要人手改。
+- **标签组后来也进了库**（2026-12-01 晚，`tag_groups` 表，按账号分）：
+  它本来是唯一还会丢的「用户数据」，丢过一次之后就没理由继续放 JSON。
+  `data/<uid>/tag-groups.json` 降级为历史快照，程序不再读写；
+  导入用 `tools/migrate-tag-groups.mjs`（`--force` / `--dry-run` / `--uid=`）。
 - 迁移脚本 `tools/migrate-sqlite.mjs`（`--rebuild` / `--force` / `--verify` / `--no-backup`），
   **原 JSON 一个字节都不改**，留在原地当历史快照；跑之前整份快照到 `data.bak-<时间戳>/`。
 - 已完成并校验：15540 条记录逐字段比对 **0 处差异**，2725 位作者（`author_id: '0'` 是 pixiv

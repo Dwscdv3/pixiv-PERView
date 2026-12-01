@@ -21,14 +21,11 @@
  * 组没有名字，`id` 只为编辑时定位；界面上要显示名字时取「计数最多的成员」
  * （由调用方算，这里只管成员本身）。
  *
- * 文件很小、读写都在本地，所以按 mtime + size 缓存：服务端是唯一写入口，
- * 但手改 JSON 之后也应该立刻生效，每次请求 stat 一下最省事。
+ * 2026-12-01 起存在 `data/dollery.db` 的 `tag_groups` 表里，不再是 JSON 文件：
+ * 这份数据丢过一次（目录被误清空），而库里有事务保护，也不会被一次 `rm` 带走。
+ * 组只有几十个，启动时读一次、写时同步内存，不必每次查库。
  */
-import fs from 'node:fs';
-import fsp from 'node:fs/promises';
-import path from 'node:path';
-
-const FORMAT_VERSION = 1;
+import { inTransaction, loadTagGroups, replaceTagGroups } from '../src/db.mjs';
 
 /**
  * pixiv 把「没打标签」的作品自动归到「未分類」，它不是用户的标签，
@@ -114,72 +111,44 @@ export function normalizeGroups(input) {
   return { groups, conflicts, dropped };
 }
 
-export function createTagGroupStore(filePath, { log = () => {} } = {}) {
-  let cache = { mtimeMs: -1, size: -1, groups: [] };
+export function createTagGroupStore({ db, account, log = () => {} } = {}) {
+  // 内存副本：组很少，读一次就够；写成功后同步，读失败也不会让查看器起不来
+  let groups = null;
 
-  /** 读文件（带缓存）。解析失败就当没有组，不要让查看器起不来。 */
   function read() {
-    let stat;
+    if (groups) return groups;
     try {
-      stat = fs.statSync(filePath);
-    } catch {
-      cache = { mtimeMs: -1, size: -1, groups: [] };
-      return cache;
-    }
-
-    if (stat.mtimeMs === cache.mtimeMs && stat.size === cache.size) return cache;
-
-    try {
-      const doc = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      const { groups } = normalizeGroups(doc?.groups ?? []);
-      cache = { mtimeMs: stat.mtimeMs, size: stat.size, groups };
+      groups = loadTagGroups(db, account);
     } catch (err) {
-      log(`标签组文件解析失败，暂时按空处理：${err.message}`);
-      cache = { mtimeMs: stat.mtimeMs, size: stat.size, groups: [] };
+      log(`读标签组失败，暂时按空处理：${err.message}`);
+      groups = [];
     }
-
-    return cache;
+    return groups;
   }
 
   /** @returns {Array<{id: string, tags: string[]}>} */
   function list() {
-    return read().groups;
+    return read();
   }
 
   /** 找到包含该标签的组（归一化比较），没有就返回 null。 */
   function groupOf(tag) {
     const key = normalizeTagKey(tag);
     if (!key) return null;
-    for (const group of read().groups) {
+    for (const group of read()) {
       if (group.tags.some((member) => normalizeTagKey(member) === key)) return group;
     }
     return null;
   }
 
-  /** 整体替换（编辑器的保存就是一次整体提交）。 */
+  /** 整体替换（编辑器的保存就是一次整体提交）。校验与去重都在 normalizeGroups 里。 */
   async function replace(input) {
     const result = normalizeGroups(input);
-
-    await fsp.mkdir(path.dirname(filePath), { recursive: true });
-    const doc = {
-      _meta: { version: FORMAT_VERSION, updatedAt: new Date().toISOString() },
-      groups: result.groups,
-    };
-
-    // 先写临时文件再改名：中途崩溃也不会留下半个 JSON
-    const tmp = `${filePath}.${process.pid}.tmp`;
-    await fsp.writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
-    await fsp.rename(tmp, filePath);
-
-    try {
-      const stat = fs.statSync(filePath);
-      cache = { mtimeMs: stat.mtimeMs, size: stat.size, groups: result.groups };
-    } catch {
-      cache = { mtimeMs: -1, size: -1, groups: result.groups };
-    }
-
+    // 一个事务写完：中途崩掉不会留下「旧组删了、新组只写了一半」
+    inTransaction(db, () => replaceTagGroups(db, account, result.groups));
+    groups = result.groups;
     return result;
   }
 
-  return { list, groupOf, replace, path: filePath };
+  return { list, groupOf, replace, account };
 }
