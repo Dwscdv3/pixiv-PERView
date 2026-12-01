@@ -196,6 +196,62 @@ body {
 .tabs button.active { background: var(--accent); color: #0b1220; font-weight: 600; }
 .tabs button .n { opacity: .7; font-size: 10px; margin-left: 4px; }
 
+/* 顶栏那行筛选（来源 × 类型）。用和 .tabs / .side-tabs 一样的分段控件：
+   一块 panel-2 底，选中的用主题色实心 —— 满屏都在用的样子，不要再发明一种胶囊。 */
+.scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.sc-group {
+  display: flex;
+  gap: 2px;
+  padding: 1px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  /* 两道细边把「来源」和「类型」分成两块：不写组名也看得出是两个维度 */
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.sc-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+  transition: background .15s, color .15s;
+}
+
+.sc-btn:hover { color: var(--text); }
+.sc-btn.on { background: var(--accent); color: #0b1220; font-weight: 600; }
+
+/* 「存为默认」缩成一枚星：功能还在，但不占顶栏的地方 */
+.sc-save {
+  margin-left: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0;
+  transition: color .15s, background .15s;
+}
+
+.sc-save:hover { color: var(--text); background: var(--panel-2); }
+.sc-save.on { color: #f5c542; }
+
 .filters {
   display: flex;
   align-items: center;
@@ -670,35 +726,8 @@ body {
 
 .side-tabs button.active { background: var(--accent); color: #0b1220; font-weight: 600; }
 
-/* 筛选：来源 / 类型两组，组内多选（OR），两组之间 AND。
-   卡片比原来顶栏的分类页签小一号，因为侧栏宽度有限，而这里是常驻的。 */
-.side-filters {
-  padding: 8px 8px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.sf-group {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-}
-
-.sf-label {
-  flex: 0 0 auto;
-  color: var(--muted);
-  font-size: 11px;
-  width: 26px;
-}
-
-.sf-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  min-width: 0;
-}
-
+/* 侧栏那枚小开关（「只看关注」）：边角料按钮，和顶栏的分段控件不是一套，
+   它更像一个可切换的标签，圆一点无所谓。 */
 .sf-chip {
   border: 1px solid var(--line);
   background: var(--panel-2);
@@ -724,30 +753,6 @@ body {
 
 .sf-chip .n { opacity: .7; font-size: 10px; margin-left: 3px; }
 
-/* 「存为默认」：跟上面的筛选按钮同一条视觉线，但更轻、更像操作而不是选项 */
-.sf-save-row { padding-top: 2px; }
-
-.sf-save {
-  border: 1px dashed var(--line);
-  background: transparent;
-  color: var(--muted);
-  padding: 3px 8px;
-  border-radius: 999px;
-  cursor: pointer;
-  font: inherit;
-  font-size: 11px;
-  transition: color .15s, border-color .15s, background .15s;
-}
-
-.sf-save:hover { color: var(--text); border-color: var(--muted); }
-
-.sf-save.on {
-  border-style: solid;
-  border-color: var(--accent);
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-}
-
 /* 作者面板专属：只看关注 + 更新按钮 */
 .author-filter {
   display: flex;
@@ -759,6 +764,28 @@ body {
 .author-filter[hidden] { display: none; }
 
 .author-filter .sf-chip { flex: 0 0 auto; }
+
+.af-sort {
+  flex: 0 0 auto;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.4;
+  transition: color .15s, border-color .15s, background .15s;
+}
+
+.af-sort:hover { color: var(--text); border-color: var(--muted); }
+
+.af-sort[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 
 .af-refresh {
   margin-left: auto;
@@ -780,27 +807,31 @@ body {
 
 @keyframes af-spin { to { transform: rotate(360deg); } }
 
-/* 作者行上那个「未抓」的角标：小、不抢眼，但一眼能扫到 */
-.fetch-flag {
+/* 「还没抓过」只留一个红点：一行里最不占地方，又能一眼扫到。
+   上次/下次抓取时间都在行的 tooltip 里。 */
+.fetch-dot {
   flex: 0 0 auto;
-  font-size: 9px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 4px;
-  border: 1px solid var(--line);
-  color: var(--muted);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 20%, transparent);
 }
 
-/* 悄悄关注的角标：和「未抓」同样是极小的标记，但颜色区分开 */
-.follow-flag {
-  flex: 0 0 auto;
-  font-size: 9px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 4px;
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
-  color: var(--accent);
+/* 按评分分组时的组头：一行淡字，夹在作者行之间充当分隔。
+   类名避开 .side-head —— 那是右栏「下载管理」的区块标题，样式不一样。 */
+.side-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px 3px;
+  color: var(--muted);
+  font-size: 11px;
+  user-select: none;
 }
+
+.side-group-head .label { font-weight: 600; }
+.side-group-head .n { opacity: .65; font-variant-numeric: tabular-nums; }
 
 /* 抓取作者作品的弹窗里那两处小修饰 */
 .af-skip-row { display: flex; align-items: center; gap: 6px; }
@@ -976,8 +1007,21 @@ body {
 .side-item:hover { background: var(--panel-2); }
 .side-item.active { background: rgba(106, 169, 255, .16); border-color: rgba(106, 169, 255, .4); }
 
+/* 名字 + 后面的红点绑在一起：红点是「这个作者还没抓过」的属性，
+   应该紧挨着名字，而不是被推到最右边贴着收藏数。 */
+.side-item .name-wrap {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+/* 名字后面那块弹性空白：把分数 / 星星 / 收藏数推到右边，红点就留在名字旁边 */
+.side-item .grow { flex: 1 1 auto; min-width: 4px; }
+
 .side-item .name {
-  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1001,15 +1045,18 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* 作者评分：平时只显示一个小数字，鼠标移到这一行才把 10 颗星换出来。
-   星星只占数字那点位置，所以悬停时把 .cnt 藏起来 —— 侧栏一行放不下两样东西。 */
-.side-item .as-score {
-  flex: 0 0 auto;
-  color: #f5c542;
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
+/* 作者评分染在名字上：1 分冷、10 分暖，扫一眼就能分出高低，不用再读数字。
+   具体的分值在 tooltip 里，鼠标移上去还有点亮的星星。 */
+.side-item .name.s1 { color: #a8b0c0; }
+.side-item .name.s2 { color: #8a9bf0; }
+.side-item .name.s3 { color: #5fb3f0; }
+.side-item .name.s4 { color: #5ccfc0; }
+.side-item .name.s5 { color: #7fd48a; }
+.side-item .name.s6 { color: #c8d94f; }
+.side-item .name.s7 { color: #f5c542; }
+.side-item .name.s8 { color: #ff9f45; }
+.side-item .name.s9 { color: #ff7a59; }
+.side-item .name.s10 { color: #ff5f6d; }
 
 .side-item .as-stars {
   display: none;
@@ -1019,7 +1066,6 @@ body {
 }
 
 .side-item:hover .as-stars { display: flex; }
-.side-item:hover .as-score { display: none; }
 .side-item:hover .cnt { display: none; }
 
 .as-star {

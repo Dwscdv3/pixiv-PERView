@@ -4361,8 +4361,10 @@ async function handleApi(req, res, url) {
         sources: [...item.sources],
         works: state.artistWorks.get(item.author_id) ?? item.count,
         score: scores.get(item.author_id)?.score ?? 0,
-        // 最后抓取时间：为空 = 从没完整抓过（界面显示「未抓取」，抓取时按全量）
+        // 最后抓取时间：为空 = 从没完整抓过（界面显示红点，抓取时按全量）
         last_sync: state.artists.get(item.author_id)?.last_sync ?? '',
+        // 下次计划：按评分算出来的调度时间，悬停提示里要看，也方便判断「怎么还没轮到我」
+        next_check_at: state.artists.get(item.author_id)?.next_check_at ?? '',
         followed: state.follows.has(item.author_id),
         // 悄悄关注：只对当前账号成立，不写进作者索引
         followPrivate: state.privateFollows.has(item.author_id),

@@ -5,12 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=68">
+<link rel="stylesheet" href="style.css?v=70">
 </head>
 <body>
 
 <header class="toolbar">
   <button id="btnLeft" class="icon-btn edge-in-toolbar" title="筛选 / 作者 / 标签">☰</button>
+
+  <!-- 来源 × 类型：组内多选（OR），两组之间 AND。原先在侧栏占两行，挪到顶栏一行更省地方 -->
+  <div class="scope-bar" id="scopeBar" role="group" aria-label="收藏筛选（同一组内可多选）"></div>
 
   <div class="filters">
     <div class="filter-pill" id="filterPill">
@@ -99,11 +102,11 @@
     <div class="author-filter" id="authorFilter">
       <button type="button" class="sf-chip" id="followedOnly" aria-pressed="false"
               title="只列出你在 pixiv 关注了的作者">只看关注<span class="n" id="followedCount">0</span></button>
+      <button type="button" class="af-sort" id="authorSort" aria-pressed="false"
+              title="按评分分组排序：9~10 / 7~8 / 5~6 / 3~4 / 1~2 / 未评分">评分</button>
       <button type="button" class="af-refresh" id="followsRefresh"
               title="从 pixiv 更新关注列表（平时每天自动更新一次）">↻</button>
     </div>
-    <!-- 来源 × 类型：原来是顶栏那 4 个分类，现在拆成两组可多选的按钮 -->
-    <div class="side-filters" id="sideFilters" role="group" aria-label="收藏筛选（同一组内可多选）"></div>
     <div class="side-query-row">
       <input id="sideQuery" class="side-query" placeholder="筛选…" autocomplete="off" spellcheck="false">
       <button id="tagSettingsToggle" class="side-query-btn" type="button" hidden
@@ -560,7 +563,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=100"></script>
+<script src="app.js?v=102"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

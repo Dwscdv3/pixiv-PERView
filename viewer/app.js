@@ -38,6 +38,7 @@ const DEFAULT_SETTINGS = {
   filterSources: [],
   filterTypes: [],
   followedOnly: false, // 作者面板：只显示当前账号关注的作者
+  authorSort: 'count', // 作者面板排序：count（收藏数）| score（按评分分组）
 };
 
 /** 老版本把默认过滤器存成 -is:unavailable；现在只藏「失效且没有图」的，跟着升级一次。 */
@@ -210,7 +211,6 @@ const ALL_SOURCES = FILTER_SOURCES.flatMap((item) => item.keys);
 
 const state = {
   sources: [],
-  typeCounts: {},
   followsTotal: 0, // 当前账号关注了多少位作者（/api/state 的 artists.followed）
   // 默认全选 = 全部收藏
   filters: {
@@ -299,8 +299,8 @@ for (const id of [
   'syncModal', 'syncClose', 'syncCancel', 'syncGo', 'syncDryRun', 'syncNovels', 'syncPrivate',
   'artistFetchStart', 'artistFetchStop', 'artistFetchMeta', 'artistFetchBar', 'artistFetchFill',
   'artistFetchModal', 'afClose', 'afCancel', 'afGo', 'afSkip', 'afCountFiltered', 'afCountAll',
-  'reload', 'sideLeft', 'sideTabs', 'sideFilters', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
-  'authorFilter', 'followedOnly', 'followedCount', 'followsRefresh',
+  'reload', 'sideLeft', 'sideTabs', 'scopeBar', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
+  'authorFilter', 'followedOnly', 'followedCount', 'followsRefresh', 'authorSort',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
   'onlyGroupsWrap', 'onlyGroups', 'sideMenu', 'ctxMenu',
   'tagSettingsToggle', 'tagSettings', 'ratingFilter', 'specialFilter', 'hidePopularWrap', 'hidePopularTags',
@@ -879,17 +879,6 @@ function applySettings({ rerender = true } = {}) {
 
 // ---------- 筛选（来源 × 类型） ----------
 
-/** 一个按钮上那个数字：来源看 /api/state 的分来源计数，类型看按 type 的分布。 */
-function filterCount(dim, item) {
-  if (dim === 'sources') {
-    return item.keys.reduce(
-      (sum, key) => sum + (state.sources.find((source) => source.key === key)?.count ?? 0),
-      0,
-    );
-  }
-  return item.types.reduce((sum, type) => sum + (state.typeCounts[type] ?? 0), 0);
-}
-
 /** 相对时间：刚刚 / N 分钟前 / N 小时前 / N 天前，超过一个月给日期。 */
 function formatWhen(iso) {
   const at = Date.parse(iso);
@@ -902,6 +891,15 @@ function formatWhen(iso) {
   const days = Math.round(hours / 24);
   if (days < 31) return `${days} 天前`;
   return new Date(at).toLocaleDateString('zh-CN');
+}
+
+/** 绝对时间，给 tooltip 用：2026-12-01 21:08。 */
+function formatStamp(iso) {
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at)) return '';
+  const d = new Date(at);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 /**
@@ -945,31 +943,31 @@ function saveFilterDefault() {
 
 function renderFilters() {
   const groups = [
-    { dim: 'sources', label: '来源', items: FILTER_SOURCES },
-    { dim: 'types', label: '类型', items: FILTER_TYPES },
+    { dim: 'sources', items: FILTER_SOURCES },
+    { dim: 'types', items: FILTER_TYPES },
   ];
 
   const saved = filterDefaultMatches();
-  els.sideFilters.innerHTML =
+  // 两组各一块，看着就是「来源一组、类型一组」；不给组名也不给数字，
+  // 顶栏一行要省地方，按钮上的数也一直在变，看着反而吵。
+  els.scopeBar.innerHTML =
     groups
-      .map((group) => {
-        const chips = group.items
-          .map((item) => {
-            const on = state.filters[group.dim].has(item.v);
-            return `<button type="button" class="sf-chip${on ? ' on' : ''}"
-            data-dim="${group.dim}" data-v="${item.v}" aria-pressed="${on ? 'true' : 'false'}"
-            title="${on ? '点一下取消' : '点一下加入'}（同一组内是或，两组之间是且）"
-            >${escapeHtml(item.label)}<span class="n">${filterCount(group.dim, item)}</span></button>`;
-          })
-          .join('');
-        return `<div class="sf-group"><span class="sf-label">${group.label}</span><div class="sf-chips">${chips}</div></div>`;
-      })
+      .map(
+        (group) =>
+          `<div class="sc-group">${group.items
+            .map((item) => {
+              const on = state.filters[group.dim].has(item.v);
+              return `<button type="button" class="sc-btn${on ? ' on' : ''}"
+                data-dim="${group.dim}" data-v="${item.v}" aria-pressed="${on ? 'true' : 'false'}"
+                title="${on ? '点一下取消' : '点一下加入'}（同一组内是或，两组之间是且）"
+                >${escapeHtml(item.label)}</button>`;
+            })
+            .join('')}</div>`,
+      )
       .join('') +
-    `<div class="sf-group sf-save-row">
-       <button type="button" class="sf-save${saved ? ' on' : ''}"
-         title="${saved ? '再点一次取消默认，下次恢复全选' : '把这两组选择记为默认，下次打开自动套用'}"
-         >${saved ? '✓ 已存默认' : '存为默认'}</button>
-     </div>`;
+    `<button type="button" class="sc-save${saved ? ' on' : ''}" aria-pressed="${saved ? 'true' : 'false'}"
+       title="${saved ? '已存为默认，再点一次取消' : '把当前的来源 / 类型选择存为默认，下次打开自动套用'}"
+       >${saved ? '★' : '☆'}</button>`;
 }
 
 /**
@@ -1010,14 +1008,21 @@ els.followsRefresh.addEventListener('click', async () => {
   }
 });
 
-els.sideFilters.addEventListener('click', (event) => {
-  if (event.target.closest('.sf-save')) {
+els.scopeBar.addEventListener('click', (event) => {
+  if (event.target.closest('.sc-save')) {
     saveFilterDefault();
     return;
   }
-  const chip = event.target.closest('.sf-chip');
-  if (!chip) return;
-  toggleFilter(chip.dataset.dim, chip.dataset.v);
+  const btn = event.target.closest('.sc-btn');
+  if (!btn) return;
+  toggleFilter(btn.dataset.dim, btn.dataset.v);
+});
+
+els.authorSort.addEventListener('click', () => {
+  settings.authorSort = settings.authorSort === 'score' ? 'count' : 'score';
+  saveSettings();
+  renderAuthorSort();
+  renderAuthors();
 });
 
 // ---------- 左栏 ----------
@@ -1038,6 +1043,7 @@ async function loadSidePanel() {
   renderSideTabs();
   // 「只看关注」是作者面板专属的，标签面板上藏起来
   els.authorFilter.hidden = panel !== 'authors';
+  if (panel === 'authors') renderAuthorSort();
   els.followedOnly.classList.toggle('on', Boolean(settings.followedOnly));
   els.followedOnly.setAttribute('aria-pressed', settings.followedOnly ? 'true' : 'false');
   els.followedCount.textContent = String(state.followsTotal);
@@ -1101,6 +1107,9 @@ const sidebarView = {
 };
 
 function sidebarItemHtml(item) {
+  if (item.kind === 'head') {
+    return `<div class="side-group-head"><span class="label">${escapeHtml(item.data.label)}</span><span class="n">${item.data.count}</span></div>`;
+  }
   if (item.kind === 'author') return authorRowHtml(item.data);
   if (item.kind === 'group') return groupCardHtml(item.data.group, item.data.expanded, item.data.filtering);
   return tagRowHtml(item.data, item.showBadge);
@@ -1120,22 +1129,29 @@ function authorStarsHtml(a) {
 
 function authorRowHtml(a) {
   const score = Number(a.score) || 0;
-  // 打过分的行在名字后面挂一个小数字，星星只在悬停时出现（侧栏一行放不下 10 颗常驻）
-  const badge = score > 0 ? `<span class="as-score" title="作者评分 ${score}/10">${score}</span>` : '';
-  const count = a.count !== a.works && a.works
-    ? `${a.count}/${a.works}`
-    : String(a.count);
-  const fetchedTitle = a.last_sync ? `最后抓取：${formatWhen(a.last_sync)}` : '还没抓过全部作品';
+  // 评分不再写成数字：名字本身的颜色就是分数（见 style.css 里 .name.sN）。
+  // 一行里再塞一个金色小数字太吵，而颜色扫一眼就能分出高低。
+  const fetched = Boolean(a.last_sync);
+
+  // 一行放不下四个角标，能挪的都挪进提示里：
+  // 悄悄关注不是高频信息，抓取时间更是只有想追进度时才看。
+  const tip = [`${a.name} · ${a.count} 个收藏`];
+  if (score > 0) tip.push(`评分 ${score}/10`);
+  if (a.followPrivate) tip.push('悄悄关注（别人看不到）');
+  tip.push(fetched ? `上次抓取 ${formatStamp(a.last_sync)}（${formatWhen(a.last_sync)}）` : '还没抓过全部作品');
+  tip.push(a.next_check_at ? `下次计划 ${formatStamp(a.next_check_at)}` : '下次计划：未安排');
+
   return `
     <div class="side-item${a.author_id === state.authorId ? ' active' : ''}"
-         data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(a.name)} · ${fetchedTitle}">
+         data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(tip.join(' · '))}">
       <img class="avatar" src="/api/avatar/${encodeURIComponent(a.author_id)}" loading="lazy" alt="">
-      <span class="name">${escapeHtml(a.name)}</span>
-      ${a.followPrivate ? '<span class="follow-flag" title="悄悄关注：别人看不到你关注了这位作者">私</span>' : ''}
-      ${a.last_sync ? '' : '<span class="fetch-flag" title="还没抓取过这位作者的全部作品">未抓</span>'}
-      ${badge}
+      <span class="name-wrap">
+        <span class="name${score > 0 ? ` s${Math.min(10, Math.round(score))}` : ''}">${escapeHtml(a.name)}</span>
+        ${fetched ? '' : '<span class="fetch-dot" aria-hidden="true"></span>'}
+      </span>
+      <span class="grow"></span>
       ${authorStarsHtml(a)}
-      <span class="cnt" title="${a.count} 个收藏${a.works ? ` / 库里 ${a.works} 件` : ''} · ${fetchedTitle}">${count}</span>
+      <span class="cnt" title="${a.count} 个收藏">${a.count}</span>
     </div>`;
 }
 
@@ -1242,14 +1258,64 @@ function setSidebarItems(items, emptyText) {
   paintSidebar(true);
 }
 
+/**
+ * 评分分组：一分一组，从 10 往下排，未评分的单独放最后（用户 2026-12-01 定的口径）。
+ * 不按「9~10 / 7~8」这种档位合并 —— 相邻两分之间的差别正是打分时想区分的东西。
+ */
+const AUTHOR_SCORE_BUCKETS = [
+  ...Array.from({ length: 10 }, (_, index) => {
+    const value = 10 - index;
+    return { key: String(value), label: `${value} 分` };
+  }),
+  { key: '0', label: '未评分' },
+];
+
+/** 分数直接当组键；越界或非数字按未评分处理。 */
+function scoreBucketOf(score) {
+  const value = Math.round(Number(score) || 0);
+  return String(Math.max(0, Math.min(10, value)));
+}
+
 function renderAuthors() {
   const filter = state.sideQuery.trim().toLowerCase();
   const list = filter ? state.authors.filter((a) => a.name.toLowerCase().includes(filter)) : state.authors;
 
-  setSidebarItems(
-    list.map((a) => ({ kind: 'author', key: `a:${a.author_id}`, estimate: 46, data: a })),
-    '没有匹配的作者',
-  );
+  if (settings.authorSort !== 'score') {
+    setSidebarItems(
+      list.map((a) => ({ kind: 'author', key: `a:${a.author_id}`, estimate: 46, data: a })),
+      '没有匹配的作者',
+    );
+    return;
+  }
+
+  // 按档分组，组内分数从高到低；同分的按收藏数、再按名字，保证刷新前后顺序稳定。
+  const buckets = new Map(AUTHOR_SCORE_BUCKETS.map((bucket) => [bucket.key, []]));
+  for (const a of list) buckets.get(scoreBucketOf(Number(a.score) || 0)).push(a);
+
+  const items = [];
+  for (const bucket of AUTHOR_SCORE_BUCKETS) {
+    const rows = buckets.get(bucket.key).sort(
+      (x, y) =>
+        (Number(y.score) || 0) - (Number(x.score) || 0) ||
+        y.count - x.count ||
+        x.name.localeCompare(y.name),
+    );
+    if (rows.length === 0) continue;
+    items.push({ kind: 'head', key: `h:${bucket.key}`, estimate: 28, data: { label: bucket.label, count: rows.length } });
+    for (const a of rows) items.push({ kind: 'author', key: `a:${a.author_id}`, estimate: 46, data: a });
+  }
+
+  setSidebarItems(items, '没有匹配的作者');
+}
+
+/** 顶栏那个排序按钮：当前是否按评分分组。 */
+function renderAuthorSort() {
+  const on = settings.authorSort === 'score';
+  if (!els.authorSort) return;
+  els.authorSort.setAttribute('aria-pressed', on ? 'true' : 'false');
+  els.authorSort.title = on
+    ? '当前按评分分组排序，点一下回到按收藏数'
+    : '按评分分组排序：9~10 / 7~8 / 5~6 / 3~4 / 1~2 / 未评分';
 }
 
 /* ── 标签面板的显示过滤 ──────────────────────────────────
@@ -2292,7 +2358,8 @@ async function loadPage(reset) {
 }
 
 function updateCounter() {
-  els.counter.textContent = `${state.records.length} / ${state.total}`;
+  // 只留当前筛选下的总数。「已加载 / 总数」在滚动时一路往上跳，看着比信息本身更吵。
+  els.counter.textContent = state.total > 0 ? `共 ${state.total} 项` : '—';
 }
 
 function reloadAll() {
@@ -5884,8 +5951,6 @@ async function afterBookmarkSaved(record, moved) {
   try {
     const data = await api('/api/state');
     state.sources = data.sources;
-    state.typeCounts = {};
-    for (const item of data.types ?? []) state.typeCounts[item.value] = item.count;
     renderFilters();
   } catch {
     /* 计数没刷上不影响主流程 */
@@ -7053,8 +7118,6 @@ async function loadState() {
 
   const params = new URLSearchParams(location.search);
 
-  state.typeCounts = {};
-  for (const item of data.types ?? []) state.typeCounts[item.value] = item.count;
   state.followsTotal = Number(data.artists?.followed) || 0;
   if (els.followedCount) els.followedCount.textContent = String(state.followsTotal);
 
