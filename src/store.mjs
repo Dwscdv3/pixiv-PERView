@@ -29,6 +29,7 @@
  *   2. 排序稳定 —— 按 id 升序（收藏顺序），取消收藏不会重排。
  *   3. 字段顺序固定 —— FIELD_ORDER 决定书写顺序，不随对象键序漂移。
  */
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -247,6 +248,31 @@ export async function readRecords(filePath) {
 }
 
 /**
+ * 数据文件写入的串行闸门。
+ *
+ * 「读文件 → 改 → 写回」不是原子操作。两路同时进来时，后写的那份会把先写的改动
+ * 整份盖掉 —— 简介/译文批量写回冲掉刚加的评分就是这么发生的（2026-12-01 那次
+ * 数据文件末尾多出重复片段，另外半边也是它）。这把锁把整段读改写串起来，
+ * 后进来的那次会读到前一次的结果再动手。
+ *
+ * 用法：所有「读了再写」的地方都包一层 `await withDataWriteLock(async () => { ... })`。
+ * 只写不读（比如同步已经拿着合并结果）也该过一遍，至少保证不会两路同时落盘。
+ *
+ * 边界：只在本进程内有效。命令行和查看器同时跑是两个进程，靠的是下面唯一化之后的
+ * 临时文件名 —— 那种情况下不会把文件写坏，但仍可能出现「谁最后写谁赢」。
+ */
+let dataWriteTail = Promise.resolve();
+
+export function withDataWriteLock(task) {
+  const run = dataWriteTail.then(task, task);
+  dataWriteTail = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+/**
  * 原子写：先写临时文件再 rename。中途崩溃不会留下半截文件，
  * 这对一个用 git 追踪的备份文件很重要 —— 半个文件会让后续所有 diff 失效。
  */
@@ -255,10 +281,51 @@ export async function writeRecords(filePath, records, meta = {}) {
   await fs.mkdir(path.dirname(absolute), { recursive: true });
 
   const text = serialize(sortRecords(records), meta);
-  const tempPath = `${absolute}.tmp`;
+  // 临时文件名必须唯一。以前固定用 `${absolute}.tmp`：两路并发时各自以 `w` 打开
+  // 同一个 inode 从头写，短的那份写完后，长的那份的尾巴留在后面，rename 一发布
+  // 文件末尾就多出一截 —— 看起来像「把最后一条记录重复粘了一遍」。
+  const tempPath = `${absolute}.${process.pid}.${randomUUID()}.tmp`;
 
-  await fs.writeFile(tempPath, text, 'utf8');
-  await fs.rename(tempPath, absolute);
+  try {
+    await fs.writeFile(tempPath, text, 'utf8');
+    await fs.rename(tempPath, absolute);
+  } catch (err) {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+    throw err;
+  }
 
   return text;
+}
+
+/**
+ * 清掉以前崩溃留下的临时文件。
+ *
+ * 只认两种名字：唯一化之后的 `<名字>.<pid>.<uuid>.tmp`，和旧版本固定用的 `<名字>.tmp`。
+ * 默认只删一小时以前的 —— 别的进程可能正在写它自己那份，不能一看到 `.tmp` 就下手。
+ */
+export async function sweepTempFiles(dir, { olderThanMs = 3600_000 } = {}) {
+  let names;
+  try {
+    names = await fs.readdir(dir);
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  }
+
+  const removed = [];
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.endsWith('.tmp')) continue;
+    const full = path.join(dir, name);
+    try {
+      const info = await fs.stat(full);
+      if (!info.isFile() || now - info.mtimeMs < olderThanMs) continue;
+      await fs.rm(full, { force: true });
+      removed.push(name);
+    } catch {
+      /* 清扫失败不影响启动 */
+    }
+  }
+
+  return removed;
 }

@@ -35,7 +35,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
-import { readDocument, writeRecords } from '../src/store.mjs';
+import { readDocument, sweepTempFiles, withDataWriteLock, writeRecords } from '../src/store.mjs';
 import { downloadRecords, downloadSinglePage, detectGone, WorkUnavailableError } from '../src/download.mjs';
 import { PixivClient } from '../src/pixiv.mjs';
 import {
@@ -2312,11 +2312,14 @@ async function markRecordUnavailable(record) {
   if (!file) return;
 
   try {
-    const doc = await readDocument(file);
-    const target = doc.records.find((item) => String(item.pid) === String(record.pid));
-    if (!target) return;
-    target.status = 'unavailable';
-    await writeRecords(file, doc.records, doc.meta);
+    // 和简介写回、评分编辑共用一把写锁：三处都可能落在同一个文件上
+    await withDataWriteLock(async () => {
+      const doc = await readDocument(file);
+      const target = doc.records.find((item) => String(item.pid) === String(record.pid));
+      if (!target) return;
+      target.status = 'unavailable';
+      await writeRecords(file, doc.records, doc.meta);
+    });
     console.log(`[失效] ${record.pid} 已标为 unavailable（${record.source}）`);
   } catch (err) {
     console.error(`[失效] ${record.pid} 写盘失败：${err.message}`);
@@ -3532,36 +3535,40 @@ async function flushDescriptionSaves() {
     const filePath = dataFiles()[source];
     if (!filePath) continue;
     try {
-      const doc = await readDocument(filePath);
-      let changed = 0;
-      for (const record of doc.records) {
-        const key = String(record.pid);
-        if (!wanted.has(key)) continue;
-        const current = state.byPid.get(key);
-        // 记录在这段时间里被同步移除了：别拿空值把文件里的内容抹掉
-        if (!current) continue;
+      // 整段读改写要在写锁里：这里读的是文件、不是内存，和评分/标签编辑撞在一起时，
+      // 晚写的那份会把对方刚落的改动整份盖掉（2026-12-01 那次数据文件损坏的另一半原因）。
+      await withDataWriteLock(async () => {
+        const doc = await readDocument(filePath);
+        let changed = 0;
+        for (const record of doc.records) {
+          const key = String(record.pid);
+          if (!wanted.has(key)) continue;
+          const current = state.byPid.get(key);
+          // 记录在这段时间里被同步移除了：别拿空值把文件里的内容抹掉
+          if (!current) continue;
 
-        let touched = false;
-        for (const field of SYNC_FIELDS) {
-          const fresh = current[field];
-          if (fresh === undefined) {
-            // 译文被删掉了（内存里字段整个 delete）：文件里也要清，
-            // 否则重启又从文件读回来，删了等于没删
-            if (TRANSLATION_FIELDS.includes(field) && record[field] !== undefined) {
-              delete record[field];
-              touched = true;
+          let touched = false;
+          for (const field of SYNC_FIELDS) {
+            const fresh = current[field];
+            if (fresh === undefined) {
+              // 译文被删掉了（内存里字段整个 delete）：文件里也要清，
+              // 否则重启又从文件读回来，删了等于没删
+              if (TRANSLATION_FIELDS.includes(field) && record[field] !== undefined) {
+                delete record[field];
+                touched = true;
+              }
+              continue;
             }
-            continue;
+            const before = record[field];
+            const same = typeof fresh === 'number' ? Number(before) === fresh : String(before ?? '') === String(fresh ?? '');
+            if (same) continue;
+            record[field] = fresh;
+            touched = true;
           }
-          const before = record[field];
-          const same = typeof fresh === 'number' ? Number(before) === fresh : String(before ?? '') === String(fresh ?? '');
-          if (same) continue;
-          record[field] = fresh;
-          touched = true;
+          if (touched) changed += 1;
         }
-        if (touched) changed += 1;
-      }
-      if (changed > 0) await writeRecords(filePath, doc.records, doc.meta);
+        if (changed > 0) await writeRecords(filePath, doc.records, doc.meta);
+      });
     } catch (err) {
       console.warn(`简介写回 ${source} 失败：${err.message}`);
     }
@@ -6136,6 +6143,10 @@ async function main() {
 
   // 账号库决定 dataDir，必须在读记录之前定下来
   await initAccounts();
+
+  // 写盘崩溃留下的 .tmp 顺手清掉。只认一小时以前的 —— 别的进程可能正在写自己那份
+  const sweptTemps = await sweepTempFiles(state.dataDir).catch(() => []);
+  if (sweptTemps.length > 0) console.log(`  清掉遗留临时文件：${sweptTemps.length} 个`);
 
   await loadRecords();
   await refreshIndex();

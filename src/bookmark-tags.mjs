@@ -36,7 +36,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { decodeHtmlEntities } from './html-text.mjs';
-import { readRecords, writeRecords } from './store.mjs';
+import { readRecords, withDataWriteLock, writeRecords } from './store.mjs';
 
 const CACHE_FORMAT = 'pixiv-export/tags/1';
 
@@ -268,25 +268,28 @@ export async function updateBookmarkTagMap(client, options) {
  * 把标签映射写进数据文件。只改 bookmark_tags 字段，其他字段原样保留。
  * 返回实际发生变化的记录数。
  */
-export async function applyBookmarkTags(filePath, map, meta = {}) {  const records = await readRecords(filePath);
-  if (records.length === 0) return 0;
+export async function applyBookmarkTags(filePath, map, meta = {}) {
+  return withDataWriteLock(async () => {
+    const records = await readRecords(filePath);
+    if (records.length === 0) return 0;
 
-  let changed = 0;
+    let changed = 0;
 
-  for (const record of records) {
-    const tags = map.get(String(record.pid)) ?? [];
-    const current = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
+    for (const record of records) {
+      const tags = map.get(String(record.pid)) ?? [];
+      const current = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
 
-    if (JSON.stringify(tags) !== JSON.stringify(current)) {
-      if (tags.length > 0) record.bookmark_tags = tags;
-      else delete record.bookmark_tags;
-      changed += 1;
+      if (JSON.stringify(tags) !== JSON.stringify(current)) {
+        if (tags.length > 0) record.bookmark_tags = tags;
+        else delete record.bookmark_tags;
+        changed += 1;
+      }
     }
-  }
 
-  if (changed > 0) await writeRecords(filePath, records, meta);
+    if (changed > 0) await writeRecords(filePath, records, meta);
 
-  return changed;
+    return changed;
+  });
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -405,7 +408,11 @@ export async function refreshBookmarkTags(client, options) {
   } finally {
     // 被「停止」打断时也要把已经查到的写回去 —— 每一条都是独立完整的，
     // 不像下载那样会留下半截文件，没理由整批丢掉。
-    if (changed > 0) await writeRecords(filePath, records, meta);
+    //
+    // 只把落盘这一步放进写锁：上面的读取和查标签要跑几分钟（一条一条请求 pixiv），
+    // 整段抱着锁会把简介写回、评分编辑全堵住。代价是这期间别人改的记录可能被
+    // 这份「几分钟前的快照」盖掉 —— 唯一临时文件名保证不会把文件写坏。
+    if (changed > 0) await withDataWriteLock(() => writeRecords(filePath, records, meta));
   }
 
   return { total: targets.length, checked, changed, failed };

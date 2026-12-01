@@ -27,7 +27,17 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { diffRecords, parse, readRecords, serialize, sortRecords, writeRecords } from './store.mjs';
+import {
+  diffRecords,
+  parse,
+  readDocument,
+  readRecords,
+  serialize,
+  sortRecords,
+  sweepTempFiles,
+  withDataWriteLock,
+  writeRecords,
+} from './store.mjs';
 import { normalizeTags, parseEditorPage, writeLocalBookmark } from './bookmark-edit.mjs';
 import { applyRating, findRating, parseRatingTag, stripRating } from './rating.mjs';
 import { keepPreviousMeta, syncKind, SyncAbort } from './sync.mjs';
@@ -1339,6 +1349,84 @@ await test('账号：旧版平铺数据迁移到 data/<uid>/，共用文件不�
   const again = await migrateLegacyData(root, '999');
   assert.equal(again.moved.length, 0);
   assert.equal(again.remaining, 0);
+});
+
+console.log('\n数据文件写入 —— 并发\n');
+
+await test('并发「读改写」：两处改动都在，文件结构完好', async () => {
+  const file = path.join(tempRoot, 'concurrent.json');
+  await writeRecords(
+    file,
+    [
+      { id: 1, pid: '1', type: 'illust', title: 'A' },
+      { id: 2, pid: '2', type: 'illust', title: 'B' },
+    ],
+    { lastSync: 'before' },
+  );
+
+  // 模拟真实场景：两路各自「重读文件 → 改一个字段 → 写回」
+  const update = (pid, field, value) =>
+    withDataWriteLock(async () => {
+      const doc = await readDocument(file);
+      const record = doc.records.find((item) => String(item.pid) === pid);
+      record[field] = value;
+      await writeRecords(file, doc.records, doc.meta);
+    });
+
+  await Promise.all([
+    update('1', 'description', '甲写的简介'),
+    update('2', 'description', '乙写的简介'),
+    update('1', 'title_trans', '第一件作品的译文'),
+  ]);
+
+  const doc = await readDocument(file);
+  assert.equal(doc.records.length, 2, '不该多出重复记录');
+  assert.equal(doc.records.find((r) => r.pid === '1').description, '甲写的简介');
+  assert.equal(doc.records.find((r) => r.pid === '1').title_trans, '第一件作品的译文');
+  assert.equal(doc.records.find((r) => r.pid === '2').description, '乙写的简介');
+});
+
+await test('并发写同一路径不会把 JSON 写坏，且不留临时文件', async () => {
+  const file = path.join(tempRoot, 'raw-concurrent.json');
+  const many = Array.from({ length: 400 }, (_, i) => ({
+    id: i + 1,
+    pid: String(i + 1),
+    type: 'illust',
+    title: `作品 ${i}`,
+  }));
+  const fewer = many.slice(0, 399);
+
+  // 两份内容长度差一整条记录。旧实现固定用 `${path}.tmp`：两路以 `w` 打开同一个
+  // 文件从头写，短的那份写完后长的那份的尾巴留在后面，rename 一发布文件末尾就多一截。
+  await Promise.all([writeRecords(file, many, {}), writeRecords(file, fewer, {})]);
+
+  const text = await fs.readFile(file, 'utf8');
+  const doc = parse(text); // 结构坏了这里会抛「多余的字符」
+  assert.ok(doc.records.length === 400 || doc.records.length === 399, '应当是完整的两份之一');
+
+  const leftovers = (await fs.readdir(tempRoot)).filter((name) => name.endsWith('.tmp'));
+  assert.deepEqual(leftovers, [], `不该留下临时文件：${leftovers.join(', ')}`);
+});
+
+await test('遗留临时文件只清旧的，不碰新写的', async () => {
+  const dir = path.join(tempRoot, 'sweep');
+  await fs.mkdir(dir, { recursive: true });
+  const oldFile = path.join(dir, 'bookmarks-illust.json.1234.0f8fad5b-d9cb-469f-a165-70867728950e.tmp');
+  const newFile = path.join(dir, 'bookmarks-novel.json.4321.0f8fad5b-d9cb-469f-a165-70867728950e.tmp');
+  const legacy = path.join(dir, 'bookmarks-illust-private.json.tmp');
+  await fs.writeFile(oldFile, '{}');
+  await fs.writeFile(newFile, '{}');
+  await fs.writeFile(legacy, '{}');
+
+  const twoHoursAgo = new Date(Date.now() - 2 * 3600_000);
+  await fs.utimes(oldFile, twoHoursAgo, twoHoursAgo);
+  await fs.utimes(legacy, twoHoursAgo, twoHoursAgo);
+
+  const removed = await sweepTempFiles(dir);
+  const left = (await fs.readdir(dir)).sort();
+
+  assert.equal(removed.length, 2, '一小时以前的两份应当被清掉');
+  assert.deepEqual(left, [path.basename(newFile)], '刚写的这份必须留着，可能是别的进程正在写');
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

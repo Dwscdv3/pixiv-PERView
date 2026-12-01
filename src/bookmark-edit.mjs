@@ -33,7 +33,7 @@
  * 不会重置收藏时间。所以跨文件搬迁时只能把记录排到目标文件末尾（id = max+1），
  * 本地顺序会与网站上的真实顺序有偏差 —— 服务端不返回收藏时间戳，没有更好的办法。
  */
-import { readDocument, writeRecords } from './store.mjs';
+import { readDocument, withDataWriteLock, writeRecords } from './store.mjs';
 import { decodeHtmlEntities } from './html-text.mjs';
 import { applyRating, findRating } from './rating.mjs';
 
@@ -230,8 +230,15 @@ async function readDoc(filePath) {
  *
  * 写顺序是先目标、后来源：万一第二步失败，磁盘上会短暂出现两条同 pid 的记录
  * （重复比丢失好收拾），而不是一条都不剩。
+ *
+ * 整段读改写走全局写锁：简介/译文批量写回、失效标记也在改同一个文件，
+ * 谁都不许把自己的内存快照整份盖到别人刚写好的结果上。
  */
-export async function writeLocalBookmark({ files, kind, pid, tags, isPrivate, source }) {
+export async function writeLocalBookmark(options) {
+  return withDataWriteLock(() => writeLocalBookmarkLocked(options));
+}
+
+async function writeLocalBookmarkLocked({ files, kind, pid, tags, isPrivate, source }) {
   const targetKey = sourceKeyOf(kind, isPrivate);
   const targetFile = files[targetKey];
   if (!targetFile) throw new Error(`没有配置 ${targetKey} 的输出文件`);

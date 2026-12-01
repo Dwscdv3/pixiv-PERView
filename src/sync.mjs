@@ -37,7 +37,7 @@
  *      排序会彻底错乱。必须先跑一次全量完成迁移。
  */
 import { normalizeIllust, normalizeNovel } from './pixiv.mjs';
-import { diffRecords, readRecords, writeRecords } from './store.mjs';
+import { diffRecords, readRecords, withDataWriteLock, writeRecords } from './store.mjs';
 import { isPlaceholderText } from './placeholder.mjs';
 
 /**
@@ -342,7 +342,11 @@ export async function syncKind(client, options) {
   };
 
   if (!dryRun) {
-    await writeRecords(filePath, merged, meta);
+    // 落盘走全局写锁，免得和简介/译文写回同时写同一个文件。
+    // 注意这里拿的是**同步开始时**读到的快照：整段同步要翻页、可能要几分钟，
+    // 期间新抓的简介/译文仍可能被这份快照盖掉 —— 要彻底解决得在锁内重读再按 pid 合并，
+    // 那是另一次改动的范围。锁 + 唯一临时文件至少保证文件不会被写坏。
+    await withDataWriteLock(() => writeRecords(filePath, merged, meta));
   }
 
   return {
