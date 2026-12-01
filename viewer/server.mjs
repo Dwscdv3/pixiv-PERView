@@ -49,13 +49,19 @@ import {
   loadRatings,
   loadRecords as loadRecordsFromDb,
   inTransaction,
+  loadFollows,
+  loadPrivateFollows,
   maxArtistRating,
+  pidsOfArtist,
+  readMetaValue,
+  replaceFollows,
   updateArtist,
+  writeMetaValue,
   loadSourceMeta,
   openDb,
 } from '../src/db.mjs';
 import { downloadRecords, downloadSinglePage, detectGone, WorkUnavailableError } from '../src/download.mjs';
-import { PixivClient } from '../src/pixiv.mjs';
+import { PixivClient, normalizeIllust, normalizeNovel } from '../src/pixiv.mjs';
 import {
   BOOKMARK_TAG_LIMIT,
   BookmarkTagsFullError,
@@ -76,7 +82,8 @@ import { RequestPacer, DEFAULT_PACER } from '../src/pacer.mjs';
 import { withDefaults } from '../src/config.mjs';
 import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
 import { nextCheckAt } from '../src/artist-schedule.mjs';
-import { syncKind } from '../src/sync.mjs';
+import { fetchArtistWorks, resolveMode, shouldSkipArtist } from '../src/artist-fetch.mjs';
+import { localDateString, syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
 import { createMediaStore, ORIG_EXTENSIONS } from './media.mjs';
 import { encodeUgoira, resolveFfmpeg } from './ugoira.mjs';
@@ -139,7 +146,10 @@ const state = {
   byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
   byType: new Map(), // type -> 记录数（illust / manga / ugoira / novel）
-  artists: new Map(), // 作者 uid -> { artist_id, name, avatar, cursor, last_sync, next_check_at, complete }
+  follows: new Map(), // 当前账号关注的作者 uid -> true
+  privateFollows: new Set(), // 其中「悄悄关注」的那部分（用户数据，不是作者元数据）
+  followsSyncedAt: '', // 关注列表最后同步时间（ISO），调度与界面都看它
+  artists: new Map(), // 作者 uid -> { artist_id, name, avatar, cursor, last_sync, next_check_at }（last_sync 兼作「抓过没有」）
   artistWorks: new Map(), // 作者 uid -> 库里已知作品数（含没收藏的）
   imageIndex: new Map(), // `${pid}` -> { pages: Set<number>, ugoira: bool }
   thumbJobs: new Map(), // 缩略图生成去重
@@ -681,7 +691,6 @@ async function loadArtistsIntoState() {
       cursor: row.cursor ?? '',
       last_sync: row.last_sync ?? '',
       next_check_at: row.next_check_at ?? '',
-      complete: Number(row.complete) || 0,
     });
   }
 
@@ -691,6 +700,135 @@ async function loadArtistsIntoState() {
     .all();
   for (const row of rows) state.artistWorks.set(String(row.author_id), row.c);
   console.log(`  作者索引：${state.artists.size} 位`);
+}
+
+/* ── 关注列表 ──────────────────────────────────────────────
+ * 「我关注了谁」是账号维度的事实，和收藏一样每天会变，所以单独存一张表。
+ * 抓它有两个用处：左栏「只看关注」筛选，以及将来按关注自动调度抓取。
+ *
+ * 更新策略：启动 45 秒后检查一次，之后每小时检查一次；距上次超过 24 小时才真的去拉。
+ * 有同步 / 作者抓取在跑时让路 —— 这两件事都在压 pixiv，别叠加。
+ */
+const FOLLOWS_REFRESH_MS = 24 * 3600 * 1000;
+const followsJob = { running: false, startedAt: 0, finishedAt: 0, total: 0, error: '' };
+
+function followsMetaKey() {
+  return `follows:${state.uid}`;
+}
+
+async function loadFollowsIntoState() {
+  state.follows = new Map();
+  state.privateFollows = new Set();
+  state.followsSyncedAt = '';
+  if (!state.uid) return;
+  for (const id of loadFollows(state.db, state.uid)) state.follows.set(id, true);
+  // 「悄悄关注」是关注关系的一个属性（账号 × 作者），不属于作者本身 ——
+  // 同一个作者，A 账号公开关注、B 账号悄悄关注，两者互不影响。
+  for (const id of loadPrivateFollows(state.db, state.uid)) state.privateFollows.add(id);
+  state.followsSyncedAt = readMetaValue(state.db, followsMetaKey());
+}
+
+/**
+ * 从 pixiv 拉一份完整的关注列表，整份替换。
+ *
+ * 关注是「服务端说了算」的：取关的人必须从本地消失，否则「只看关注」会一直把
+ * 早就取关的人算进来。新关注的人顺便补进作者索引 —— 否则他们连一行都没有。
+ */
+async function syncFollowingList({ log = () => {} } = {}) {
+  if (followsJob.running) return null;
+  if (!state.uid) throw new Error('还没有识别出当前账号');
+
+  followsJob.running = true;
+  followsJob.startedAt = Date.now();
+  followsJob.error = '';
+
+  try {
+    // 公开关注与私密关注是**两个独立列表**，各自翻到底再合并（见 fetchFollowingPage 的注释）。
+    // 逐页翻、页间由 limiter 控制节奏（默认 2 秒 + 抖动），不并发、不抢跑。
+    const collect = async (rest) => {
+      const out = [];
+      let total = 0;
+      let offset = 0;
+      for (;;) {
+        const page = await state.client.fetchFollowingPage(offset, { limit: 100, rest });
+        total = Math.max(total, page.total);
+        for (const user of page.users) {
+          const id = String(user.userId ?? '');
+          if (id) out.push({ id, name: String(user.userName ?? ''), restricted: rest === 'hide' });
+        }
+        offset += page.users.length;
+        await state.guard.bump({ requests: 1 });
+        if (page.users.length === 0 || offset >= total) break;
+      }
+      return out;
+    };
+
+    const publicList = await collect('show');
+    const privateList = await collect('hide');
+
+    // 同一个人两边都出现时以私密那条为准（信息更具体）
+    const merged = new Map();
+    for (const item of publicList) merged.set(item.id, item);
+    for (const item of privateList) merged.set(item.id, item);
+
+    const before = new Set(state.follows.keys());
+    const added = [...merged.keys()].filter((id) => !before.has(id)).length;
+    const removed = [...before].filter((id) => !merged.has(id)).length;
+
+    const at = new Date().toISOString();
+    inTransaction(state.db, () => {
+      replaceFollows(state.db, state.uid, [...merged.values()]);
+      for (const item of merged.values()) ensureArtist(state.db, item.id, item.name || null);
+      writeMetaValue(state.db, followsMetaKey(), at);
+    });
+
+    state.follows = new Map([...merged.keys()].map((id) => [id, true]));
+    state.privateFollows = new Set(privateList.map((item) => item.id));
+    state.followsSyncedAt = at;
+    followsJob.total = merged.size;
+    await loadArtistsIntoState();
+
+    const split = `公开 ${publicList.length} / 私密 ${privateList.length}`;
+    log(`关注 ${merged.size} 位（${split}，新增 ${added}、取关 ${removed}）`);
+    return {
+      total: merged.size,
+      publicCount: publicList.length,
+      privateCount: privateList.length,
+      added,
+      removed,
+      at,
+    };
+  } catch (err) {
+    followsJob.error = err.message;
+    throw err;
+  } finally {
+    followsJob.running = false;
+    followsJob.finishedAt = Date.now();
+  }
+}
+
+/** 定时刷新：只在「闲下来」且「确实过期」时真去拉。 */
+function startFollowsScheduler() {
+  const check = async () => {
+    if (!state.uid || !state.client) return;
+    if (syncJob.running || artistJob.running || followsJob.running) return;
+
+    const last = Date.parse(state.followsSyncedAt);
+    if (Number.isFinite(last) && Date.now() - last < FOLLOWS_REFRESH_MS) return;
+
+    try {
+      await state.guard.assertAllowed();
+      await syncFollowingList({ log: (text) => console.log(`  [关注] ${text}`) });
+    } catch (err) {
+      console.warn(`  [关注] 更新失败：${err.message}`);
+    }
+  };
+
+  // 启动后先让别的事忙完（读库、扫图），再安静地补一次
+  const first = setTimeout(() => void check(), 45_000);
+  const hourly = setInterval(() => void check(), 3600_000);
+  first.unref?.();
+  hourly.unref?.();
 }
 
 async function refreshIndex() {
@@ -2401,6 +2539,165 @@ function markRecordUnavailable(record) {
   console.log(`[失效] ${record.pid} 已标为 unavailable（${record.source}）`);
 }
 
+/* ── 作者作品抓取（前端） ────────────────────────────────
+ * 和同步相反：抓的是「某个作者名下的全部作品」，不是我收藏了什么。
+ * 作品只写作品层，不碰收藏层 —— 抓回来的东西不该凭空出现在收藏列表里。
+ *
+ * 原子性按作者算：一个作者的作品要么整份写进库，要么一条都不写。
+ * 中断 / 出错时这一位已抓到的内容全部丢弃，last_sync 不更新，下次照样从头来。
+ * 这就是用户定的「断点续抓，粒度到作者」—— 库里永远不会出现只抓到一半的作者。
+ */
+const artistJob = {
+  running: false,
+  stopRequested: false,
+  mode: 'incremental',
+  skipHours: 0,
+  startedAt: 0,
+  finishedAt: 0,
+  current: '',
+  index: 0, // 第几个作者（从 1 开始）
+  total: 0, // 本轮一共要处理多少个
+  artistWorksDone: 0,
+  artistWorksTotal: 0,
+  artistsDone: 0,
+  artistsSkipped: 0,
+  artistsFailed: 0,
+  worksWritten: 0,
+  worksNew: 0,
+  failed: [],
+  log: [],
+  error: '',
+};
+
+function artistSnapshot() {
+  return { ...artistJob, failed: [...artistJob.failed], log: artistJob.log.slice(-12) };
+}
+
+function artistLog(text) {
+  artistJob.log.push(text);
+  if (artistJob.log.length > 300) artistJob.log.shift();
+}
+
+/** 作者作品详情的归一化。kind 由 ID 列表那边带过来，比从字段反推可靠。 */
+function normalizeArtistWork(raw, kind, firstSeen) {
+  return kind === 'novel' ? normalizeNovel(raw, null, firstSeen) : normalizeIllust(raw, null, firstSeen);
+}
+
+/** 按筛选范围汇总作者，作品多的排前面。 */
+function artistsInScope(scope) {
+  const hits = new Map();
+  for (const record of state.records) {
+    if (!inScope(record, scope)) continue;
+    const id = String(record.author_id ?? '').trim();
+    if (!id || id === '0') continue;
+    hits.set(id, (hits.get(id) ?? 0) + 1);
+  }
+  return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+}
+
+async function runArtistFetchJob(artistIds, { mode, skipHours }) {
+  const writer = state.dbWriter;
+  const today = localDateString();
+
+  try {
+    // 开跑前再看一眼禁令：排队期间命令行可能刚写下「过度访问警告」
+    await state.guard.assertAllowed();
+
+    for (let i = 0; i < artistIds.length; i += 1) {
+      if (artistJob.stopRequested) break;
+
+      const artistId = String(artistIds[i]);
+      const known = state.artists.get(artistId) ?? { artist_id: artistId, name: '', last_sync: '' };
+      const label = known.name || `#${artistId}`;
+
+      artistJob.index = i + 1;
+      artistJob.current = label;
+      artistJob.artistWorksDone = 0;
+      artistJob.artistWorksTotal = 0;
+
+      if (shouldSkipArtist(known.last_sync, skipHours)) {
+        artistJob.artistsSkipped += 1;
+        artistLog(`${label}：${skipHours} 小时内抓过，跳过`);
+        continue;
+      }
+
+      const effective = resolveMode(mode, known.last_sync);
+      const knownPids = new Set(pidsOfArtist(state.db, artistId));
+      artistLog(
+        `${label}：${effective === 'full' ? '全量' : '增量'}` +
+          (knownPids.size > 0 ? `（库里已有 ${knownPids.size} 件）` : ''),
+      );
+
+      try {
+        const result = await fetchArtistWorks(state.client, {
+          artistId,
+          mode: effective,
+          knownPids,
+          firstSeen: today,
+          normalize: normalizeArtistWork,
+          onProgress: async (event) => {
+            artistJob.artistWorksDone = event.done;
+            artistJob.artistWorksTotal = event.total;
+            // 每批一次请求，照命令行的做法记账
+            await state.guard.bump({ requests: 1 });
+          },
+          shouldStop: () => artistJob.stopRequested,
+        });
+
+        // 到这一步才算「抓完了」：作品层和 last_sync 同一个事务写进去。
+        // 万一崩在中间，回滚后不会留下「作品进了库、last_sync 却没更新」的半条状态。
+        const at = new Date().toISOString();
+        const fresh = result.records.filter((record) => !knownPids.has(String(record.pid))).length;
+        inTransaction(state.db, () => {
+          writer.artworksOnly(result.records);
+          updateArtist(state.db, artistId, {
+            last_sync: at,
+            next_check_at: nextCheckAt(maxArtistRating(state.db, artistId)),
+          });
+        });
+
+        artistJob.artistsDone += 1;
+        artistJob.worksWritten += result.records.length;
+        artistJob.worksNew += fresh;
+        artistJob.artistWorksDone = result.total;
+        artistJob.artistWorksTotal = result.total;
+
+        // 内存里的作者索引与作品计数跟着改，不必为一位作者重读全表
+        if (state.artists.has(artistId)) state.artists.get(artistId).last_sync = at;
+        state.artistWorks.set(artistId, artistWorkCount(state.db, artistId));
+
+        artistLog(
+          `${label}：写入 ${result.records.length} 件（新 ${fresh}）` +
+            (result.skippedKnown > 0 ? `，跳过已知 ${result.skippedKnown} 件` : ''),
+        );
+      } catch (err) {
+        // 停止与守卫是「整轮结束」，别的错误只是「这一位失败」，继续下一位
+        if (err?.name === 'ArtistFetchStop' || err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') {
+          throw err;
+        }
+        artistJob.artistsFailed += 1;
+        const message = err?.message ?? String(err);
+        artistJob.failed.push({ artist_id: artistId, name: label, error: message });
+        artistLog(`${label}：失败，本次抓到的内容整份丢弃 —— ${message}`);
+      }
+    }
+  } catch (err) {
+    if (err?.name === 'ArtistFetchStop') {
+      artistLog('已按请求停止');
+    } else if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') {
+      artistJob.error = err.message;
+      artistLog(`守卫拦下：${err.message}`);
+    } else {
+      artistJob.error = err?.message ?? String(err);
+      artistLog(`出错：${artistJob.error}`);
+    }
+  } finally {
+    artistJob.running = false;
+    artistJob.finishedAt = Date.now();
+    artistJob.current = '';
+  }
+}
+
 /* ── 收藏同步（前端） ──────────────────────────────────────
  * 跑的是 src/channels.mjs 那套：buildChannels → syncKind → syncTagsForChannel。
  * 规则只有这一份，不另写一套。
@@ -4015,6 +4312,7 @@ async function handleApi(req, res, url) {
     const scope = scopeOf(params);
     const queryText = (params.get('q') ?? '').trim();
     const ast = queryText ? compileQuery(queryText) : null;
+    const followedOnly = params.get('followed') === '1';
 
     const map = new Map();
 
@@ -4023,6 +4321,7 @@ async function handleApi(req, res, url) {
       if (record.removed === 'yes') continue;
       if (ast && !matchQuery(ast, record)) continue;
       if (record.status === 'unavailable') continue;
+      if (followedOnly && !state.follows.has(String(record.author_id ?? ''))) continue;
 
       const key = String(record.author_id || record.author || '未知');
       let entry = map.get(key);
@@ -4033,6 +4332,22 @@ async function handleApi(req, res, url) {
       entry.count += 1;
       entry.sources.add(record.source);
       if (state.imageIndex.has(String(record.pid))) entry.done += 1;
+    }
+
+    // 只看关注时，把「关注了但一件都没收藏」的作者也补进来。
+    // 不补的话这些人在左栏根本没有一行，也就没法点进去抓作品 ——
+    // 而他们恰恰是最该抓的那批（一件收藏都没有，库里什么都没有）。
+    if (followedOnly) {
+      for (const artistId of state.follows.keys()) {
+        if (map.has(artistId)) continue;
+        map.set(artistId, {
+          author_id: artistId,
+          name: state.artists.get(artistId)?.name || `#${artistId}`,
+          count: 0,
+          done: 0,
+          sources: new Set(),
+        });
+      }
     }
 
     // 作者评分（按账号）与「库里有几件作品」（跨账号）都挂到行上：
@@ -4046,6 +4361,11 @@ async function handleApi(req, res, url) {
         sources: [...item.sources],
         works: state.artistWorks.get(item.author_id) ?? item.count,
         score: scores.get(item.author_id)?.score ?? 0,
+        // 最后抓取时间：为空 = 从没完整抓过（界面显示「未抓取」，抓取时按全量）
+        last_sync: state.artists.get(item.author_id)?.last_sync ?? '',
+        followed: state.follows.has(item.author_id),
+        // 悄悄关注：只对当前账号成立，不写进作者索引
+        followPrivate: state.privateFollows.has(item.author_id),
       }));
 
     return sendJson(res, 200, { total: authors.length, authors });
@@ -4117,7 +4437,8 @@ async function handleApi(req, res, url) {
             avatar: artist.avatar,
             last_sync: artist.last_sync,
             next_check_at: artist.next_check_at,
-            complete: artist.complete,
+            // last_sync 为空 = 还没完整抓过（首次抓取），界面据此显示「未抓取」
+            fetched: Boolean(artist.last_sync),
           }
         : null,
       total,
@@ -4476,6 +4797,11 @@ async function handleApi(req, res, url) {
       })),
       // 按作品类型分布（illust / manga / ugoira / novel）：左栏筛选按钮上的计数
       types: [...state.byType].map(([value, count]) => ({ value, count })),
+      // 作者索引的规模，给「抓取作者作品」弹窗显示「全部作者 N 位」
+      artists: {
+        total: state.artists.size,
+        followed: state.follows?.size ?? 0,
+      },
       downloaded: state.imageIndex.size,
       records: state.records.length,
       account: {
@@ -5425,6 +5751,7 @@ async function handleApi(req, res, url) {
   if (url === '/api/sync/start' && req.method === 'POST') {
     const body = await readBody(req);
     if (syncJob.running) return sendJson(res, 409, { error: '同步已经在跑了' });
+    if (artistJob.running) return sendJson(res, 409, { error: '作者抓取正在跑，等它结束再同步收藏' });
 
     const channels = buildChannels(state.config, {
       novelOnly: Boolean(body.novelOnly),
@@ -5475,6 +5802,118 @@ async function handleApi(req, res, url) {
     syncJob.stopRequested = true;
     syncLog('收到停止请求，等这一页走完');
     return sendJson(res, 200, { sync: syncSnapshot() });
+  }
+
+  /* ── 作者作品抓取 ──────────────────────────────────────────
+   * POST /api/artist-fetch/start  { mode, skipHours, artist_id? | all? | sources,types }
+   * POST /api/artist-fetch/stop
+   * GET  /api/artist-fetch/status
+   *
+   * mode 只有 full 与 incremental 两种：incremental 遇到从没抓过的作者会自动按全量走
+   * （见 src/artist-fetch.mjs 的 resolveMode），所以界面上不需要第三个「自动」按钮。
+   */
+  if (url === '/api/artist-fetch/start' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      return sendJson(res, 400, { error: '请求体不是合法 JSON' });
+    }
+
+    if (artistJob.running) return sendJson(res, 409, { error: '作者抓取已经在跑了' });
+    if (syncJob.running) return sendJson(res, 409, { error: '收藏同步正在跑，等它结束再抓作者' });
+
+    const mode = body?.mode === 'full' ? 'full' : 'incremental';
+    const skipHours = Math.max(0, Number(body?.skipHours) || 0);
+
+    let artistIds = [];
+    if (body?.artist_id) {
+      artistIds = [String(body.artist_id)];
+    } else if (body?.all) {
+      artistIds = [...state.artists.keys()].filter((id) => id !== '0');
+    } else {
+      const scope = scopeOf(
+        new URLSearchParams({ sources: String(body?.sources ?? ''), types: String(body?.types ?? '') }),
+      );
+      artistIds = artistsInScope(scope);
+    }
+
+    if (artistIds.length === 0) return sendJson(res, 400, { error: '当前筛选下没有作者' });
+
+    try {
+      await state.guard.assertAllowed();
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+
+    Object.assign(artistJob, {
+      running: true,
+      stopRequested: false,
+      mode,
+      skipHours,
+      startedAt: Date.now(),
+      finishedAt: 0,
+      current: '',
+      index: 0,
+      total: artistIds.length,
+      artistWorksDone: 0,
+      artistWorksTotal: 0,
+      artistsDone: 0,
+      artistsSkipped: 0,
+      artistsFailed: 0,
+      worksWritten: 0,
+      worksNew: 0,
+      failed: [],
+      log: [],
+      error: '',
+    });
+    artistLog(`共 ${artistIds.length} 位作者，${mode === 'full' ? '全量' : '增量'}` + (skipHours > 0 ? `，${skipHours} 小时内抓过的跳过` : ''));
+
+    // 不等它跑完：可能几百位作者、跑上一小时。前端轮询 status 看进度。
+    void runArtistFetchJob(artistIds, { mode, skipHours });
+    return sendJson(res, 202, { fetch: artistSnapshot() });
+  }
+
+  if (url === '/api/artist-fetch/stop' && req.method === 'POST') {
+    if (!artistJob.running) return sendJson(res, 200, { fetch: artistSnapshot() });
+    artistJob.stopRequested = true;
+    artistLog('收到停止请求，当前作者抓完这批就停（它已抓到的内容会整份丢弃）');
+    return sendJson(res, 200, { fetch: artistSnapshot() });
+  }
+
+  if (url.startsWith('/api/artist-fetch/status')) {
+    return sendJson(res, 200, { fetch: artistSnapshot() });
+  }
+
+  /* ── 关注列表 ──────────────────────────────────────────────
+   * GET  /api/follows        当前账号关注了谁（含最后同步时间）
+   * POST /api/follows/sync   立刻更新一次（平时由定时器每天补一次）
+   */
+  if (url === '/api/follows/sync' && req.method === 'POST') {
+    if (followsJob.running) return sendJson(res, 409, { error: '关注列表正在更新' });
+    if (syncJob.running || artistJob.running) {
+      return sendJson(res, 409, { error: '有别的抓取任务在跑，等它结束再更新关注' });
+    }
+    try {
+      await state.guard.assertAllowed();
+      const result = await syncFollowingList({ log: () => {} });
+      return sendJson(res, 200, { ok: true, ...result, syncedAt: state.followsSyncedAt });
+    } catch (err) {
+      return sendJson(res, err.status ?? 500, { error: err.message });
+    }
+  }
+
+  if (url.startsWith('/api/follows') && req.method === 'GET') {
+    return sendJson(res, 200, {
+      total: state.follows.size,
+      publicCount: state.follows.size - state.privateFollows.size,
+      privateCount: state.privateFollows.size,
+      syncedAt: state.followsSyncedAt,
+      running: followsJob.running,
+      error: followsJob.error,
+      ids: [...state.follows.keys()],
+      privateIds: [...state.privateFollows],
+    });
   }
 
   if (url.startsWith('/api/stats')) {
@@ -6272,6 +6711,8 @@ async function switchAccount(uid) {
   state.docs.clear();
 
   await loadRecords();
+  // 关注是账号维度的：换人之后必须换一份，否则「只看关注」会把上个账号的人算进来
+  await loadFollowsIntoState();
   state.tagGroups = createTagGroupStore(tagGroupsPath(), {
     log: (text) => console.log(`  [标签组] ${text}`),
   });
@@ -6357,6 +6798,7 @@ async function main() {
 
   await loadRecords();
   await loadArtistsIntoState();
+  await loadFollowsIntoState();
   await refreshIndex();
 
   state.tagGroups = createTagGroupStore(tagGroupsPath(), {
@@ -6381,6 +6823,9 @@ async function main() {
   if (state.client.cookie) {
     state.client.ajax('/ajax/user/extra', { lang: 'zh' }).catch(() => {});
   }
+
+  // 关注列表每天自动补一次（距上次超过 24 小时才真去拉，且会避开同步/抓取）
+  startFollowsScheduler();
 
   // 端口来自 config.launch.port（默认 7788）；占用时 listen() 自动 +1，
   // 所以 launcher 必须认 [launch] url= 那行握手，不能自己拼。

@@ -33,6 +33,11 @@ const DEFAULT_SETTINGS = {
   leftOpen: false,
   rightOpen: false,
   transMode: 'orig', // 详情面板简介显示哪一版：orig | trans | both（标题固定对照，不受影响）
+  // 侧栏筛选的默认值：空数组 = 没存过（等于全选）。只存这两个维度，
+  // 作者 / 标签 / 搜索是一次性的，跟着存只会在下次打开时把人锁在某个作者里。
+  filterSources: [],
+  filterTypes: [],
+  followedOnly: false, // 作者面板：只显示当前账号关注的作者
 };
 
 /** 老版本把默认过滤器存成 -is:unavailable；现在只藏「失效且没有图」的，跟着升级一次。 */
@@ -206,6 +211,7 @@ const ALL_SOURCES = FILTER_SOURCES.flatMap((item) => item.keys);
 const state = {
   sources: [],
   typeCounts: {},
+  followsTotal: 0, // 当前账号关注了多少位作者（/api/state 的 artists.followed）
   // 默认全选 = 全部收藏
   filters: {
     sources: new Set(FILTER_SOURCES.map((item) => item.v)),
@@ -291,7 +297,10 @@ for (const id of [
   'cfgModal', 'cfgTabs', 'cfgBody', 'cfgClose', 'cfgReload', 'cfgSave', 'cfgStatus',
   'syncStart', 'syncStop', 'syncMeta', 'syncBar', 'syncFill',
   'syncModal', 'syncClose', 'syncCancel', 'syncGo', 'syncDryRun', 'syncNovels', 'syncPrivate',
+  'artistFetchStart', 'artistFetchStop', 'artistFetchMeta', 'artistFetchBar', 'artistFetchFill',
+  'artistFetchModal', 'afClose', 'afCancel', 'afGo', 'afSkip', 'afCountFiltered', 'afCountAll',
   'reload', 'sideLeft', 'sideTabs', 'sideFilters', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
+  'authorFilter', 'followedOnly', 'followedCount', 'followsRefresh',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
   'onlyGroupsWrap', 'onlyGroups', 'sideMenu', 'ctxMenu',
   'tagSettingsToggle', 'tagSettings', 'ratingFilter', 'specialFilter', 'hidePopularWrap', 'hidePopularTags',
@@ -881,26 +890,86 @@ function filterCount(dim, item) {
   return item.types.reduce((sum, type) => sum + (state.typeCounts[type] ?? 0), 0);
 }
 
+/** 相对时间：刚刚 / N 分钟前 / N 小时前 / N 天前，超过一个月给日期。 */
+function formatWhen(iso) {
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at)) return '';
+  const minutes = Math.round((Date.now() - at) / 60000);
+  if (minutes < 1) return '刚刚';
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.round(hours / 24);
+  if (days < 31) return `${days} 天前`;
+  return new Date(at).toLocaleDateString('zh-CN');
+}
+
+/**
+ * 当前筛选是否正好等于「已存为默认」的那一组。
+ *
+ * 存的是空数组 = 没存过，这时候永远算「不是」，否则全选状态下按钮会一直显示已保存。
+ */
+function filterDefaultMatches() {
+  const savedSources = settings.filterSources ?? [];
+  const savedTypes = settings.filterTypes ?? [];
+  if (savedSources.length === 0 && savedTypes.length === 0) return false;
+  const same = (saved, set) => saved.length === set.size && saved.every((value) => set.has(value));
+  return same(savedSources, state.filters.sources) && same(savedTypes, state.filters.types);
+}
+
+/**
+ * 把当前两组选择存成默认（再点一次取消）。
+ *
+ * 存「全选」等于没筛选，所以这种情况直接清空默认值 —— 否则下次打开会以为
+ * 有个默认筛选在生效，其实什么都没有。
+ */
+function saveFilterDefault() {
+  if (filterDefaultMatches()) {
+    settings.filterSources = [];
+    settings.filterTypes = [];
+    saveSettings();
+    renderFilters();
+    toast('已取消默认筛选');
+    return;
+  }
+
+  const sources = [...state.filters.sources];
+  const types = [...state.filters.types];
+  const isAll = sources.length === FILTER_SOURCES.length && types.length === FILTER_TYPES.length;
+  settings.filterSources = isAll ? [] : sources;
+  settings.filterTypes = isAll ? [] : types;
+  saveSettings();
+  renderFilters();
+  toast(isAll ? '当前是全部，默认筛选已清空' : '已存为默认筛选，下次打开自动套用');
+}
+
 function renderFilters() {
   const groups = [
     { dim: 'sources', label: '来源', items: FILTER_SOURCES },
     { dim: 'types', label: '类型', items: FILTER_TYPES },
   ];
 
-  els.sideFilters.innerHTML = groups
-    .map((group) => {
-      const chips = group.items
-        .map((item) => {
-          const on = state.filters[group.dim].has(item.v);
-          return `<button type="button" class="sf-chip${on ? ' on' : ''}"
+  const saved = filterDefaultMatches();
+  els.sideFilters.innerHTML =
+    groups
+      .map((group) => {
+        const chips = group.items
+          .map((item) => {
+            const on = state.filters[group.dim].has(item.v);
+            return `<button type="button" class="sf-chip${on ? ' on' : ''}"
             data-dim="${group.dim}" data-v="${item.v}" aria-pressed="${on ? 'true' : 'false'}"
             title="${on ? '点一下取消' : '点一下加入'}（同一组内是或，两组之间是且）"
             >${escapeHtml(item.label)}<span class="n">${filterCount(group.dim, item)}</span></button>`;
-        })
-        .join('');
-      return `<div class="sf-group"><span class="sf-label">${group.label}</span><div class="sf-chips">${chips}</div></div>`;
-    })
-    .join('');
+          })
+          .join('');
+        return `<div class="sf-group"><span class="sf-label">${group.label}</span><div class="sf-chips">${chips}</div></div>`;
+      })
+      .join('') +
+    `<div class="sf-group sf-save-row">
+       <button type="button" class="sf-save${saved ? ' on' : ''}"
+         title="${saved ? '再点一次取消默认，下次恢复全选' : '把这两组选择记为默认，下次打开自动套用'}"
+         >${saved ? '✓ 已存默认' : '存为默认'}</button>
+     </div>`;
 }
 
 /**
@@ -917,7 +986,35 @@ function toggleFilter(dim, value) {
   void refreshScopeStats(true);
 }
 
+els.followedOnly.addEventListener('click', () => {
+  settings.followedOnly = !settings.followedOnly;
+  saveSettings();
+  loadSidePanel();
+});
+
+els.followsRefresh.addEventListener('click', async () => {
+  els.followsRefresh.disabled = true;
+  els.followsRefresh.classList.add('busy');
+  try {
+    const result = await api('/api/follows/sync', { method: 'POST' });
+    state.followsTotal = Number(result.total) || 0;
+    els.followedCount.textContent = String(state.followsTotal);
+    const split = `公开 ${result.publicCount ?? '?'} / 私密 ${result.privateCount ?? '?'}`;
+    toast(`关注列表已更新：${state.followsTotal} 位（${split}）`, 'ok', 3200);
+    loadSidePanel();
+  } catch (err) {
+    toast(err.message || '更新关注列表失败', 'err', 4000);
+  } finally {
+    els.followsRefresh.disabled = false;
+    els.followsRefresh.classList.remove('busy');
+  }
+});
+
 els.sideFilters.addEventListener('click', (event) => {
+  if (event.target.closest('.sf-save')) {
+    saveFilterDefault();
+    return;
+  }
   const chip = event.target.closest('.sf-chip');
   if (!chip) return;
   toggleFilter(chip.dataset.dim, chip.dataset.v);
@@ -939,6 +1036,11 @@ async function loadSidePanel() {
   const panel = state.sidePanel;
 
   renderSideTabs();
+  // 「只看关注」是作者面板专属的，标签面板上藏起来
+  els.authorFilter.hidden = panel !== 'authors';
+  els.followedOnly.classList.toggle('on', Boolean(settings.followedOnly));
+  els.followedOnly.setAttribute('aria-pressed', settings.followedOnly ? 'true' : 'false');
+  els.followedCount.textContent = String(state.followsTotal);
   els.tagIncludeWork.checked = settings.tagIncludeWork;
   els.onlyGroups.checked = settings.onlyGroups;
   els.hidePopularTags.checked = settings.hidePopularTags;
@@ -954,7 +1056,8 @@ async function loadSidePanel() {
 
   try {
     if (panel === 'authors') {
-      const data = await api(`/api/authors?${scopeParams().toString()}`);
+      const followed = settings.followedOnly ? '&followed=1' : '';
+      const data = await api(`/api/authors?${scopeParams().toString()}${followed}`);
       if (seq !== sidePanelSeq) return;
       state.authors = data.authors;
       renderAuthors();
@@ -1022,14 +1125,17 @@ function authorRowHtml(a) {
   const count = a.count !== a.works && a.works
     ? `${a.count}/${a.works}`
     : String(a.count);
+  const fetchedTitle = a.last_sync ? `最后抓取：${formatWhen(a.last_sync)}` : '还没抓过全部作品';
   return `
     <div class="side-item${a.author_id === state.authorId ? ' active' : ''}"
-         data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(a.name)}">
+         data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(a.name)} · ${fetchedTitle}">
       <img class="avatar" src="/api/avatar/${encodeURIComponent(a.author_id)}" loading="lazy" alt="">
       <span class="name">${escapeHtml(a.name)}</span>
+      ${a.followPrivate ? '<span class="follow-flag" title="悄悄关注：别人看不到你关注了这位作者">私</span>' : ''}
+      ${a.last_sync ? '' : '<span class="fetch-flag" title="还没抓取过这位作者的全部作品">未抓</span>'}
       ${badge}
       ${authorStarsHtml(a)}
-      <span class="cnt" title="${a.count} 个收藏${a.works ? ` / 库里 ${a.works} 件` : ''}">${count}</span>
+      <span class="cnt" title="${a.count} 个收藏${a.works ? ` / 库里 ${a.works} 件` : ''} · ${fetchedTitle}">${count}</span>
     </div>`;
 }
 
@@ -6949,6 +7055,8 @@ async function loadState() {
 
   state.typeCounts = {};
   for (const item of data.types ?? []) state.typeCounts[item.value] = item.count;
+  state.followsTotal = Number(data.artists?.followed) || 0;
+  if (els.followedCount) els.followedCount.textContent = String(state.followsTotal);
 
   // 旧书签里可能还是 ?source=illustPublic 这种单来源写法，认一下并翻成新口径
   const fromUrl = params.get('source');
@@ -6973,6 +7081,17 @@ async function loadState() {
       .map((v) => v.trim())
       .filter((v) => FILTER_TYPES.some((item) => item.v === v));
     if (picked.length > 0) state.filters.types = new Set(picked);
+  }
+
+  // 链接没指定某个维度时，用「存为默认」的那一组。链接优先 ——
+  // 分享出去的 ?sources=... 不该被自己存的默认值改掉。
+  if (!sourcesParam && !fromUrl) {
+    const saved = (settings.filterSources ?? []).filter((v) => FILTER_SOURCES.some((item) => item.v === v));
+    if (saved.length > 0) state.filters.sources = new Set(saved);
+  }
+  if (!typesParam && !fromUrl) {
+    const saved = (settings.filterTypes ?? []).filter((v) => FILTER_TYPES.some((item) => item.v === v));
+    if (saved.length > 0) state.filters.types = new Set(saved);
   }
 
   const qParam = params.get('q');
@@ -7115,6 +7234,147 @@ els.syncModal.addEventListener('click', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !els.syncModal.hidden) els.syncModal.hidden = true;
+});
+
+// ---------- 作者作品抓取 ----------
+/**
+ * 和同步并列的另一个批量任务：把作者名下的作品抓进库。
+ *
+ * 落盘在服务端按作者原子提交，界面这边只负责参数、进度和结束后的刷新。
+ * 进度单独轮询 /api/artist-fetch/status —— 它和同步是两条独立的线，
+ * 但两者不会同时跑（服务端会互相拒绝）。
+ */
+let artistPollTimer = null;
+let artistSettledAt = 0;
+
+function renderArtistFetch(snap) {
+  if (!snap) return;
+  const running = Boolean(snap.running);
+
+  els.artistFetchStart.disabled = running;
+  els.artistFetchStop.disabled = !running;
+  els.artistFetchMeta.hidden = !running && !snap.finishedAt;
+  els.artistFetchBar.hidden = !running;
+
+  if (running) {
+    // 作者层面的进度占大头，当前这位作者的作品进度补一点，进度条不至于一直停着
+    const artistsPart = snap.total > 0 ? ((snap.index - 1) / snap.total) * 100 : 0;
+    const currentShare =
+      snap.artistWorksTotal > 0 ? snap.artistWorksDone / snap.artistWorksTotal : 0;
+    const percent = Math.min(100, artistsPart + (snap.total > 0 ? currentShare / snap.total * 100 : 0));
+    els.artistFetchFill.style.width = `${percent.toFixed(1)}%`;
+    els.artistFetchMeta.textContent =
+      `抓取中 ${snap.index}/${snap.total} · ${snap.current || '准备中'} · ` +
+      `作品 ${snap.artistWorksDone}/${snap.artistWorksTotal || '?'} · ` +
+      `已写入 ${snap.worksWritten} 件`;
+    els.artistFetchMeta.title = (snap.log ?? []).join('\n');
+    return;
+  }
+
+  els.artistFetchFill.style.width = '0%';
+  if (snap.error) {
+    els.artistFetchMeta.textContent = `抓取失败：${snap.error}`;
+  } else if (snap.finishedAt) {
+    els.artistFetchMeta.textContent =
+      `抓取结束：完成 ${snap.artistsDone} 位、跳过 ${snap.artistsSkipped} 位、` +
+      `失败 ${snap.artistsFailed} 位 · 写入 ${snap.worksWritten} 件（新 ${snap.worksNew}）`;
+  }
+  els.artistFetchMeta.title = (snap.log ?? []).join('\n');
+}
+
+async function pollArtistFetch() {
+  let snap;
+  try {
+    const data = await api('/api/artist-fetch/status');
+    snap = data.fetch;
+  } catch {
+    return;
+  }
+  renderArtistFetch(snap);
+
+  if (!snap.running) {
+    if (artistPollTimer) {
+      clearInterval(artistPollTimer);
+      artistPollTimer = null;
+    }
+    // 刚结束：作者行的「库里几件」变了，重新拉一次左栏
+    if (snap.finishedAt && snap.finishedAt !== artistSettledAt) {
+      artistSettledAt = snap.finishedAt;
+      if (snap.artistsDone > 0) loadSidePanel();
+    }
+  }
+}
+
+function startArtistPolling() {
+  if (artistPollTimer) return;
+  artistPollTimer = setInterval(() => void pollArtistFetch(), 1200);
+  void pollArtistFetch();
+}
+
+async function openArtistFetchDialog() {
+  els.artistFetchModal.hidden = false;
+  els.afCountFiltered.textContent = String(state.authors.length || '–');
+  try {
+    const data = await api('/api/state');
+    els.afCountAll.textContent = String(data.artists?.total ?? data.authors?.total ?? '–');
+  } catch {
+    els.afCountAll.textContent = '–';
+  }
+}
+
+async function startArtistFetch() {
+  const mode = els.artistFetchModal.querySelector('input[name="afMode"]:checked')?.value ?? 'incremental';
+  const scope = els.artistFetchModal.querySelector('input[name="afScope"]:checked')?.value ?? 'filtered';
+  const skipHours = Math.max(0, Math.min(8760, Number(els.afSkip.value) || 0));
+
+  const body = { mode, skipHours };
+  if (scope === 'all') {
+    body.all = true;
+  } else {
+    body.sources = activeSources().join(',');
+    body.types = activeTypes().join(',');
+  }
+
+  els.afGo.disabled = true;
+  try {
+    await api('/api/artist-fetch/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    els.artistFetchModal.hidden = true;
+    toast(`开始抓取作者作品（${mode === 'full' ? '全量' : '增量'}）`);
+    startArtistPolling();
+  } catch (err) {
+    toast(err.message || '启动失败', 'err', 4000);
+  } finally {
+    els.afGo.disabled = false;
+  }
+}
+
+els.artistFetchStart.addEventListener('click', () => void openArtistFetchDialog());
+els.afClose.addEventListener('click', () => {
+  els.artistFetchModal.hidden = true;
+});
+els.afCancel.addEventListener('click', () => {
+  els.artistFetchModal.hidden = true;
+});
+els.afGo.addEventListener('click', () => void startArtistFetch());
+els.artistFetchModal.addEventListener('click', (event) => {
+  if (event.target === els.artistFetchModal) els.artistFetchModal.hidden = true;
+});
+
+els.artistFetchStop.addEventListener('click', async () => {
+  try {
+    await api('/api/artist-fetch/stop', { method: 'POST' });
+    toast('已请求停止，当前作者抓完这批就停');
+  } catch {
+    /* 停止失败不打断界面 */
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !els.artistFetchModal.hidden) els.artistFetchModal.hidden = true;
 });
 
 // ---------- 后端配置（config.json） ----------
@@ -7410,6 +7670,8 @@ function watchServerMove(port) {
     if (settings.leftOpen) await loadSidePanel();
     await loadPage(true);
     await pollQueue();
+    // 刷新页面时抓取可能还在跑：接上进度，别让人以为任务丢了
+    void pollArtistFetch();
   } catch (err) {
   }
 })();

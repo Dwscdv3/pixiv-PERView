@@ -119,7 +119,7 @@ export function keepPreviousMeta(incoming, previous) {
   return out;
 }
 
-function localDateString(date = new Date()) {
+export function localDateString(date = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }

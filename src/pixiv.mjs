@@ -38,6 +38,11 @@ const DEFAULT_UA =
 function buildQuery(params) {
   const usp = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
+    // 数组 → 重复同名键（pixiv 的作品批量接口要的就是 `ids[]=1&ids[]=2` 这种形状）
+    if (Array.isArray(value)) {
+      for (const item of value) usp.append(key, String(item));
+      continue;
+    }
     usp.set(key, value === undefined || value === null ? '' : String(value));
   }
   return usp.toString();
@@ -420,6 +425,85 @@ export class PixivClient {
       private: Array.isArray(body?.private) ? body.private : [],
       truncated: Boolean(body?.tooManyBookmarkTags),
     };
+  }
+
+  /**
+   * 当前账号的关注列表，一页。
+   *
+   * 返回 `{ total, users }`，users 每项至少有 `userId` / `userName` / `profileImageUrl`。
+   * 一次最多 100 个（接口上限），翻页由调用方按 offset 自己走。
+   *
+   * **rest 和收藏那边不是一回事**（2026-12-01 实测）：收藏的 rest 是互斥的两个列表，
+   * 这里的 show（公开关注）与 hide（私密关注）却是**各自独立、要分别翻完再合并**——
+   * 本账号 show 983、hide 1516，相加才是真实的关注总数。只拉 show 会漏掉一大半。
+   */
+  async fetchFollowingPage(offset = 0, { limit = 100, rest = 'show' } = {}) {
+    const uid = await this.resolveUserId();
+    const body = await this.ajax(`/ajax/user/${uid}/following`, {
+      offset,
+      limit,
+      rest,
+      lang: 'zh',
+    });
+    return {
+      total: Number(body?.total ?? 0),
+      users: Array.isArray(body?.users) ? body.users : [],
+    };
+  }
+
+  /**
+   * 某个作者名下的全部作品号，不含详情。
+   *
+   * 返回 `{ illust: [...], manga: [...], novel: [...] }`。动图（ugoira）在这份列表里
+   * 和插画混在一起，靠详情里的 illustType 才分得出来 —— 所以要拿类型必须取详情。
+   *
+   * 接口给的三个字段都是「键为作品号、值为 true」的对象，不是数组；顺序也不保证，
+   * 由调用方自己排。
+   */
+  async fetchUserWorkIds(userId) {
+    const body = await this.ajax(`/ajax/user/${encodeURIComponent(userId)}/profile/all`, { lang: 'zh' });
+    const keysOf = (value) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+      return Object.keys(value).filter((key) => /^\d+$/.test(key));
+    };
+    return {
+      illust: keysOf(body?.illusts),
+      manga: keysOf(body?.manga),
+      novel: keysOf(body?.novels),
+    };
+  }
+
+  /**
+   * 批量取某个作者的作品详情。
+   *
+   * kind = 'illust' | 'manga' → /profile/illusts?work_category=...
+   * kind = 'novel'            → /profile/novels
+   *
+   * 两个接口的 `works` 都是「键为作品号的对象」，和收藏列表那种数组不一样，
+   * 所以不能复用 extractItems。一次最多给 48 个 ID，多了会被截断 —— 分批是调用方的事。
+   */
+  async fetchUserWorkDetails(userId, kind, ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return [];
+    const isNovel = kind === 'novel';
+    const segment = isNovel ? 'novels' : 'illusts';
+
+    // 2026-12-01 实测：参数名是 `ids[]`（方括号是键名的一部分，会被编码成 %5B%5D），
+    // 不是 illust_ids / novel_ids —— 写错任何一个都是 400「不正确的请求」，
+    // 而错误信息里不会告诉你是哪个参数。上面那个 buildQuery 的数组分支就是为它加的。
+    const params = isNovel
+      ? { userId, 'ids[]': ids, lang: 'zh' }
+      : {
+          userId,
+          'ids[]': ids,
+          work_category: kind === 'manga' ? 'manga' : 'illust',
+          is_first_page: 0,
+          lang: 'zh',
+        };
+    const body = await this.ajax(`/ajax/user/${encodeURIComponent(userId)}/profile/${segment}`, params);
+    const works = body?.works;
+    if (!works) return [];
+    const list = Array.isArray(works) ? works : Object.values(works);
+    return list.filter((item) => item && typeof item === 'object' && !Array.isArray(item));
   }
 }
 

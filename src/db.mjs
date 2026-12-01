@@ -60,11 +60,41 @@ const { DatabaseSync } = sqlite;
 export const DB_FORMAT = 'dollery/db/1';
 
 /**
- * 表结构版本。改结构时 +1，`openDb` 发现库里的版本不一样就直接报错，
- * 而不是让 `CREATE TABLE IF NOT EXISTS` 悄悄跳过、然后读到一堆缺列的行。
- * 现在还没到「自动升级」的复杂度：删掉 data/dollery.db 重跑迁移就行。
+ * 表结构版本。改结构时 +1，升级步骤写进 MIGRATIONS。
+ *
+ * 版本比代码新（用户装回了旧版）时直接报错，而不是让 `CREATE TABLE IF NOT EXISTS`
+ * 悄悄跳过、然后读到一堆缺列的行。
  */
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 3;
+
+/**
+ * 结构升级：键是「升到第几版」，按顺序跑。
+ *
+ * 只做能安全重复执行的改动（先查再改），失败也不至于把库弄坏。
+ */
+const MIGRATIONS = {
+  // 3：关注分公开/私密两个列表，要记住哪一条是私密的（只有抓的时候知道）。
+  3(db) {
+    const columns = db.prepare('PRAGMA table_info(follows)').all().map((row) => row.name);
+    if (columns.includes('restricted')) return;
+    try {
+      db.exec('ALTER TABLE follows ADD COLUMN restricted INTEGER');
+    } catch {
+      /* 老 SQLite 不支持，列缺失时按「全是公开关注」处理，不影响主流程 */
+    }
+  },
+  // 2：artists.complete 合并进 last_sync。last_sync 为空 = 从未完整抓过。
+  2(db) {
+    const columns = db.prepare('PRAGMA table_info(artists)').all().map((row) => row.name);
+    if (!columns.includes('complete')) return;
+    try {
+      db.exec('ALTER TABLE artists DROP COLUMN complete');
+    } catch {
+      // SQLite < 3.35 不支持 DROP COLUMN。留着这一列没有害处 —— 代码已经不再读写它，
+      // 只是表上多一个全 NULL 的字段。
+    }
+  },
+};
 
 /**
  * 作品层字段。顺序只影响这里的可读性，不影响数据库（列序在建表时就定了）。
@@ -163,14 +193,26 @@ CREATE TABLE IF NOT EXISTS bookmarks (
 -- 收藏序号是有序的，同步/展示都要按它排；按 (账号, 来源) 建索引让这件事不必全表扫。
 CREATE INDEX IF NOT EXISTS bookmarks_order ON bookmarks(account, source, seq);
 
+-- last_sync 兼作「首次全量抓取已完成」的标记：为空 = 从来没完整抓过。
+-- 不另设 complete 列 —— 两个字段表达同一件事时，总有一个会先过期。
 CREATE TABLE IF NOT EXISTS artists (
   artist_id     TEXT PRIMARY KEY,
   name          TEXT,
   avatar        TEXT,
   cursor        TEXT,
   last_sync     TEXT,
-  next_check_at TEXT,
-  complete      INTEGER
+  next_check_at TEXT
+) WITHOUT ROWID;
+
+-- 当前账号关注了谁。和收藏一样是「账号 × 作者」的关系，但只关心有没有，
+-- 不记关注时间（pixiv 的 following 接口不给）。seq 保留列表原始顺序，将来要做
+-- 「按关注时间排」时不用再抓一遍。
+CREATE TABLE IF NOT EXISTS follows (
+  account    TEXT NOT NULL,
+  artist_id  TEXT NOT NULL,
+  seq        INTEGER,
+  restricted INTEGER,
+  PRIMARY KEY (account, artist_id)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS artist_ratings (
@@ -218,18 +260,29 @@ export function openDb(filePath, { create = false } = {}) {
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA foreign_keys = ON');
 
-  // 空库（user_version = 0）算新建，直接升到当前版本；否则版本必须一致。
-  const version = db.prepare('PRAGMA user_version').get().user_version;
-  if (version !== 0 && version !== SCHEMA_VERSION) {
+  // 空库（user_version = 0）算新建，直接升到当前版本；比代码新的库拒绝打开；
+  // 比代码旧的库逐版升级 —— 结构小改动不值得让人删库重建。
+  let version = db.prepare('PRAGMA user_version').get().user_version;
+  if (version > SCHEMA_VERSION) {
     db.close();
     throw new Error(
-      `数据库结构版本是 ${version}，当前代码需要 ${SCHEMA_VERSION}。` +
-        '删掉 data/dollery.db 重跑 tools/migrate-sqlite.mjs 即可（原 JSON 没动过）。',
+      `数据库结构版本是 ${version}，当前代码只认识到 ${SCHEMA_VERSION}。` +
+        '这个库是新版程序写的，用新版打开，或者删掉 data/dollery.db 重跑 tools/migrate-sqlite.mjs。',
     );
   }
 
   db.exec(SCHEMA);
-  if (version === 0) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  if (version === 0) {
+    version = SCHEMA_VERSION;
+  } else if (version < SCHEMA_VERSION) {
+    inTransaction(db, () => {
+      for (let next = version + 1; next <= SCHEMA_VERSION; next += 1) {
+        MIGRATIONS[next]?.(db);
+      }
+    });
+    version = SCHEMA_VERSION;
+  }
+  db.exec(`PRAGMA user_version = ${version}`);
   db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)').run('format', DB_FORMAT);
   return db;
 }
@@ -348,7 +401,7 @@ function upsertSql(table, columns, conflict, { keepExisting = false, overwrite =
 
 const ARTWORK_COLUMNS = ARTWORK_FIELDS;
 const BOOKMARK_COLUMNS = ['account', 'source', 'pid', ...BOOKMARK_FIELDS];
-const ARTIST_COLUMNS = ['artist_id', 'name', 'avatar', 'cursor', 'last_sync', 'next_check_at', 'complete'];
+const ARTIST_COLUMNS = ['artist_id', 'name', 'avatar', 'cursor', 'last_sync', 'next_check_at'];
 const RATING_COLUMNS = ['account', 'artist_id', 'score', 'at'];
 
 /**
@@ -404,6 +457,15 @@ export function createWriter(db) {
       artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
       markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
     },
+    /**
+     * 只写作品层，不碰收藏层。
+     *
+     * 抓作者作品用这个：那些作品属于「库里知道它存在」，但当前账号并没有收藏它 ——
+     * 写进 bookmarks 会让它凭空出现在收藏列表里。
+     */
+    artworksOnly(records) {
+      for (const record of records) artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
+    },
     /** 取消收藏 / 搬到别的来源：只摘用户层那一行，作品层的元数据留着。 */
     deleteBookmark(account, pid, source) {
       dropMarkStmt.run(String(account), String(pid), String(source));
@@ -433,7 +495,6 @@ export function createWriter(db) {
         cursor: artist.cursor ?? null,
         last_sync: artist.last_sync ?? artist.lastSync ?? null,
         next_check_at: artist.next_check_at ?? artist.nextCheckAt ?? null,
-        complete: artist.complete ?? null,
       };
       artistStmt.run(...pick(row, ARTIST_COLUMNS));
     },
@@ -547,6 +608,51 @@ export function accountsInDb(db) {
     .map((row) => row.account);
 }
 
+/** 当前账号关注的全部作者 uid。 */
+export function loadFollows(db, account) {
+  return db
+    .prepare('SELECT artist_id FROM follows WHERE account = ?')
+    .all(String(account))
+    .map((row) => String(row.artist_id));
+}
+
+/**
+ * 整份替换一个账号的关注列表。
+ *
+ * 关注是「以服务端为准」的：取消关注的人必须从本地消失，否则「只看关注」会一直
+ * 把早就取关的人算进来。所以先删后写，放在同一个事务里。
+ */
+export function replaceFollows(db, account, items) {
+  // 不开自己的事务：调用方往往还要同时写作者索引与同步时间，必须包在同一个事务里。
+  db.prepare('DELETE FROM follows WHERE account = ?').run(String(account));
+  const stmt = db.prepare(
+    'INSERT OR IGNORE INTO follows(account, artist_id, seq, restricted) VALUES(?, ?, ?, ?)',
+  );
+  items.forEach((item, index) => {
+    const id = typeof item === 'string' ? item : item.id;
+    const restricted = typeof item === 'string' ? 0 : (item.restricted ? 1 : 0);
+    stmt.run(String(account), String(id), index, restricted);
+  });
+}
+
+/** 关注关系里私密的那部分（界面不区分，导出/统计时才用得上）。 */
+export function loadPrivateFollows(db, account) {
+  return db
+    .prepare('SELECT artist_id FROM follows WHERE account = ? AND restricted = 1')
+    .all(String(account))
+    .map((row) => String(row.artist_id));
+}
+
+/** 逐条键值的杂项表（关注列表最后同步时间这类）。 */
+export function readMetaValue(db, key) {
+  return db.prepare('SELECT value FROM meta WHERE key = ?').get(String(key))?.value ?? '';
+}
+
+export function writeMetaValue(db, key, value) {
+  db.prepare('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(String(key), String(value));
+}
+
 export function loadRatings(db, account) {
   const rows = db.prepare('SELECT artist_id, score, at FROM artist_ratings WHERE account = ?').all(String(account));
   const map = new Map();
@@ -598,7 +704,7 @@ export function maxArtistRating(db, artistId) {
  * next_check_at 会把名字、游标一起清成 NULL。
  */
 export function updateArtist(db, artistId, fields = {}) {
-  const columns = ['name', 'avatar', 'cursor', 'last_sync', 'next_check_at', 'complete'].filter(
+  const columns = ['name', 'avatar', 'cursor', 'last_sync', 'next_check_at'].filter(
     (key) => fields[key] !== undefined,
   );
   if (columns.length === 0) return false;

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=66">
+<link rel="stylesheet" href="style.css?v=68">
 </head>
 <body>
 
@@ -95,6 +95,13 @@
       <button data-panel="authors" class="active">作者</button>
       <button data-panel="tags">标签</button>
     </div>
+    <!-- 作者面板专属：只看关注 + 更新关注列表 -->
+    <div class="author-filter" id="authorFilter">
+      <button type="button" class="sf-chip" id="followedOnly" aria-pressed="false"
+              title="只列出你在 pixiv 关注了的作者">只看关注<span class="n" id="followedCount">0</span></button>
+      <button type="button" class="af-refresh" id="followsRefresh"
+              title="从 pixiv 更新关注列表（平时每天自动更新一次）">↻</button>
+    </div>
     <!-- 来源 × 类型：原来是顶栏那 4 个分类，现在拆成两组可多选的按钮 -->
     <div class="side-filters" id="sideFilters" role="group" aria-label="收藏筛选（同一组内可多选）"></div>
     <div class="side-query-row">
@@ -165,9 +172,13 @@
       <div class="dl-actions">
         <button id="syncStart" class="primary" title="从 pixiv 同步收藏（增量或全量）">同步收藏</button>
         <button id="syncStop" type="button" disabled>停止</button>
+        <button id="artistFetchStart" title="抓取作者名下的全部作品（增量或全量）">抓取作者作品</button>
+        <button id="artistFetchStop" type="button" disabled>停止抓取</button>
       </div>
       <div class="sync-meta" id="syncMeta" hidden></div>
       <div class="sync-bar" id="syncBar" hidden><div class="sync-bar-fill" id="syncFill"></div></div>
+      <div class="sync-meta" id="artistFetchMeta" hidden></div>
+      <div class="sync-bar" id="artistFetchBar" hidden><div class="sync-bar-fill" id="artistFetchFill"></div></div>
     </section>
 
     <!-- 下载 -->
@@ -483,6 +494,49 @@
   </div>
 </div>
 
+<div id="artistFetchModal" class="bm-modal" hidden>
+  <div class="bm-dialog" role="dialog" aria-modal="true" aria-labelledby="afTitle">
+    <header class="bm-head">
+      <h2 id="afTitle">抓取作者作品</h2>
+      <span class="bm-sub">把作者名下的作品抓进库，不只是收藏的那些</span>
+      <button id="afClose" class="bm-x" type="button" title="关闭 (Esc)">✕</button>
+    </header>
+    <div class="bm-body">
+      <section class="bm-field">
+        <div class="bm-label"><span>模式</span></div>
+        <label class="cfg-flag"><input type="radio" name="afMode" value="incremental" checked> 增量（只抓库里还没有的作品）</label>
+        <label class="cfg-flag"><input type="radio" name="afMode" value="full"> 全量（重抓全部作品，会更新标题与简介）</label>
+        <p class="bm-note">没抓过的作者会自动按全量走，所以增量模式下也点得放心。</p>
+      </section>
+      <section class="bm-field">
+        <div class="bm-label"><span>范围</span></div>
+        <label class="cfg-flag"><input type="radio" name="afScope" value="filtered" checked>
+          当前筛选的作者（<span id="afCountFiltered">–</span> 位）</label>
+        <label class="cfg-flag"><input type="radio" name="afScope" value="all">
+          全部作者（<span id="afCountAll">–</span> 位）</label>
+      </section>
+      <section class="bm-field">
+        <div class="bm-label"><span>跳过窗口</span></div>
+        <label class="cfg-flag af-skip-row">
+          <input type="number" id="afSkip" min="0" max="8760" step="1" value="24"> 小时内抓过的作者跳过
+        </label>
+        <p class="bm-note">填 0 表示不跳过。这条主要用来断点续抓：中断后再点一次，把已经抓好的跳过。</p>
+      </section>
+      <section class="bm-field">
+        <div class="bm-label"><span>落盘方式</span></div>
+        <p class="bm-note af-warn">按作者原子提交：一个作者的作品要么整份写进库，要么一条都不写。
+          中途停止或出错时，那一位已抓到的内容会整份丢弃，下次重新抓。</p>
+      </section>
+    </div>
+    <footer class="bm-foot">
+      <div class="bm-actions">
+        <button id="afCancel" class="bm-btn" type="button">取消</button>
+        <button id="afGo" class="bm-btn bm-primary" type="button">开始抓取</button>
+      </div>
+    </footer>
+  </div>
+</div>
+
 <div id="cfgModal" class="bm-modal" hidden>
   <div class="bm-dialog cfg-dialog" role="dialog" aria-modal="true" aria-labelledby="cfgTitle">
     <header class="bm-head">
@@ -506,7 +560,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=97"></script>
+<script src="app.js?v=100"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

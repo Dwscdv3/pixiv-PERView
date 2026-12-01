@@ -45,11 +45,22 @@ import {
   createWriter,
   inTransaction,
   loadArtists,
+  loadFollows,
   loadRatings,
   loadRecords,
   openDb,
   pidsOfArtist,
+  readMetaValue,
+  replaceFollows,
+  writeMetaValue,
 } from './db.mjs';
+import {
+  ArtistFetchStop,
+  fetchArtistWorks,
+  pickPendingIds,
+  resolveMode,
+  shouldSkipArtist,
+} from './artist-fetch.mjs';
 import { normalizeTags, parseEditorPage, writeLocalBookmark } from './bookmark-edit.mjs';
 import { applyRating, findRating, parseRatingTag, stripRating } from './rating.mjs';
 import { keepPreviousMeta, syncKind, SyncAbort } from './sync.mjs';
@@ -1775,6 +1786,112 @@ await test('下次检查时间落在周期的 0.85~1.15 倍之间', () => {
   const a = nextCheckAt(7, { now, random: () => 0.2 });
   const b = nextCheckAt(7, { now, random: () => 0.8 });
   assert.notEqual(a, b);
+});
+
+console.log('\n作者抓取 —— 模式判定、跳过窗口、原子提交\n');
+
+await test('没抓过的作者，增量也按全量走', () => {
+  assert.equal(resolveMode('incremental', ''), 'full', '没有 last_sync 就没有「增量」可言');
+  assert.equal(resolveMode('incremental', '2026-12-01T00:00:00.000Z'), 'incremental');
+  assert.equal(resolveMode('full', '2026-12-01T00:00:00.000Z'), 'full', '显式全量不该被 last_sync 改掉');
+});
+
+await test('跳过窗口：只看时间，没抓过的永不跳过', () => {
+  const now = Date.parse('2026-12-01T12:00:00.000Z');
+  assert.equal(shouldSkipArtist('', 24, now), false, '从没抓过的人被跳过，就永远抓不到了');
+  assert.equal(shouldSkipArtist('2026-12-01T11:00:00.000Z', 24, now), true, '1 小时前抓过，在 24 小时窗口内');
+  assert.equal(shouldSkipArtist('2026-11-30T11:00:00.000Z', 24, now), false, '25 小时前，窗口外');
+  assert.equal(shouldSkipArtist('2026-12-01T11:00:00.000Z', 0, now), false, '0 表示不跳过');
+  assert.equal(shouldSkipArtist('不是时间', 24, now), false, '认不出来的时间当没抓过');
+});
+
+await test('增量只挑库里还没有的作品号', () => {
+  const pending = pickPendingIds(
+    { illust: ['1', '2'], manga: ['3'], novel: ['4'] },
+    new Set(['2', '4']),
+  );
+  assert.deepEqual(pending, { illust: ['1'], manga: ['3'], novel: [] });
+});
+
+await test('抓完才返回，中途停止一条都不给', async () => {
+  const calls = [];
+  const client = {
+    async fetchUserWorkIds() {
+      return { illust: ['1', '2', '3'], manga: [], novel: [] };
+    },
+    async fetchUserWorkDetails(artistId, kind, ids) {
+      calls.push([kind, ids]);
+      return ids.map((id) => ({ id, illustType: 0 }));
+    },
+  };
+  const normalize = (raw, kind) => ({ pid: String(raw.id), type: kind });
+
+  const result = await fetchArtistWorks(client, { artistId: '9', mode: 'full', normalize });
+  assert.equal(result.records.length, 3);
+  assert.equal(result.total, 3);
+  assert.deepEqual(calls[0], ['illust', ['1', '2', '3']], '一批就够时不该拆成多次');
+
+  // 停止：抓了第一批之后收到停止，抛出去而不是返回半份（48 个一批，100 个 ID = 三批）
+  const many = Array.from({ length: 100 }, (_, i) => String(i + 1));
+  const bigClient = {
+    async fetchUserWorkIds() {
+      return { illust: many, manga: [], novel: [] };
+    },
+    async fetchUserWorkDetails(artistId, kind, ids) {
+      return ids.map((id) => ({ id, illustType: 0 }));
+    },
+  };
+  let checks = 0;
+  await assert.rejects(
+    () =>
+      fetchArtistWorks(bigClient, {
+        artistId: '9',
+        mode: 'full',
+        normalize,
+        shouldStop: () => {
+          checks += 1;
+          return checks >= 2; // 第一批照抓，第二批开始前停
+        },
+      }),
+    (err) => err instanceof ArtistFetchStop,
+  );
+});
+
+await test('详情一条都没回来时算失败，不写成「已抓完」', async () => {
+  const client = {
+    async fetchUserWorkIds() {
+      return { illust: ['1', '2'], manga: [], novel: [] };
+    },
+    async fetchUserWorkDetails() {
+      return [];
+    },
+  };
+  await assert.rejects(
+    () => fetchArtistWorks(client, { artistId: '9', mode: 'full', normalize: () => null }),
+    /一条都没拿到/,
+  );
+});
+
+await test('关注列表：整份替换，取关的人会消失', () => {
+  const db = freshDb();
+  inTransaction(db, () => replaceFollows(db, 'A', ['1', '2', '3']));
+  assert.deepEqual(loadFollows(db, 'A').sort(), ['1', '2', '3']);
+
+  inTransaction(db, () => replaceFollows(db, 'A', ['2', '3', '4']));
+  assert.deepEqual(loadFollows(db, 'A').sort(), ['2', '3', '4'], '取关的 1 必须消失');
+
+  assert.deepEqual(loadFollows(db, 'B'), [], '关注是按账号分开的');
+  db.close();
+});
+
+await test('关注最后同步时间记在 meta 里', () => {
+  const db = freshDb();
+  assert.equal(readMetaValue(db, 'follows:A'), '');
+  writeMetaValue(db, 'follows:A', '2026-12-01T12:00:00.000Z');
+  assert.equal(readMetaValue(db, 'follows:A'), '2026-12-01T12:00:00.000Z');
+  writeMetaValue(db, 'follows:A', '2026-12-02T12:00:00.000Z');
+  assert.equal(readMetaValue(db, 'follows:A'), '2026-12-02T12:00:00.000Z', '同一个键要覆盖而不是插两条');
+  db.close();
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });
