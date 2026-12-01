@@ -212,9 +212,10 @@ const ALL_SOURCES = FILTER_SOURCES.flatMap((item) => item.keys);
 const state = {
   sources: [],
   followsTotal: 0, // 当前账号关注了多少位作者（/api/state 的 artists.followed）
-  // 默认全选 = 全部收藏
+  // 来源是二选一（可都不选 = 不限），类型可多选；都不选时这一维不限制。
+  // 类型默认全选，读起来就是「什么都没筛」。
   filters: {
-    sources: new Set(FILTER_SOURCES.map((item) => item.v)),
+    sources: new Set(),
     types: new Set(FILTER_TYPES.map((item) => item.v)),
   },
   records: [],
@@ -284,7 +285,10 @@ function scopeParams(target = new URLSearchParams()) {
 
 /** 当前是不是「收窄过」的状态 —— 右栏那个标题要靠它决定写「当前筛选」还是「全部收藏」。 */
 function isFiltered() {
-  const all = state.filters.sources.size === FILTER_SOURCES.length && state.filters.types.size === FILTER_TYPES.length;
+  // 来源：一个都没选 = 不限；类型：全选和全不选都等于不限
+  const sourcesAll = state.filters.sources.size === 0;
+  const typesAll = state.filters.types.size === 0 || state.filters.types.size === FILTER_TYPES.length;
+  const all = sourcesAll && typesAll;
   return !all || Boolean(state.tag) || Boolean(state.authorId) || Boolean(state.query) ||
     Boolean(settings.filterEnabled && String(settings.defaultFilter ?? '').trim());
 }
@@ -976,8 +980,18 @@ function renderFilters() {
  */
 function toggleFilter(dim, value) {
   const set = state.filters[dim];
-  if (set.has(value)) set.delete(value);
-  else set.add(value);
+  const wasOn = set.has(value);
+
+  if (dim === 'sources') {
+    // 这一组只有「公开 / 私密」两个，两个都选没有意义（就是全部）。
+    // 所以是单选语义：选中一个就取消另一个；再点一次已选中的 = 两个都不选 = 不限。
+    set.clear();
+    if (!wasOn) set.add(value);
+  } else if (wasOn) {
+    set.delete(value);
+  } else {
+    set.add(value);
+  }
   renderFilters();
   loadSidePanel();
   reloadAll();
@@ -1018,10 +1032,9 @@ els.scopeBar.addEventListener('click', (event) => {
   toggleFilter(btn.dataset.dim, btn.dataset.v);
 });
 
-els.authorSort.addEventListener('click', () => {
-  settings.authorSort = settings.authorSort === 'score' ? 'count' : 'score';
+els.authorSort.addEventListener('change', () => {
+  settings.authorSort = els.authorSort.value === 'score' ? 'score' : 'count';
   saveSettings();
-  renderAuthorSort();
   renderAuthors();
 });
 
@@ -1115,15 +1128,13 @@ function sidebarItemHtml(item) {
   return tagRowHtml(item.data, item.showBadge);
 }
 
-/** 作者行的 10 颗星：0 = 没打过分，点当前分值那颗等于清除（和作品评分同口径）。 */
+/**
+ * 作者行的星星：和作品评分同一个组件 —— 5 颗、每颗 2 分、支持半颗。
+ * 不再单画一排 10 颗小星，那套和作品评分的交互（点半边）本来就不一致。
+ */
 function authorStarsHtml(a) {
   const score = Number(a.score) || 0;
-  let stars = '';
-  for (let value = 1; value <= 10; value += 1) {
-    stars +=
-      `<button type="button" class="as-star${value <= score ? ' on' : ''}" data-star="${value}"` +
-      ` data-star-author="${escapeHtml(a.author_id)}" aria-label="打 ${value} 分"></button>`;
-  }
+  const stars = starsHtml(score, { small: true, clear: false, attrs: ` data-real="${score}"` });
   return `<span class="as-stars">${stars}</span>`;
 }
 
@@ -1132,6 +1143,8 @@ function authorRowHtml(a) {
   // 评分不再写成数字：名字本身的颜色就是分数（见 style.css 里 .name.sN）。
   // 一行里再塞一个金色小数字太吵，而颜色扫一眼就能分出高低。
   const fetched = Boolean(a.last_sync);
+  // 名字的颜色就是分数：直接用作品评分那套色阶，10 分再补一层辉光
+  const nameStyle = score > 0 ? ` style="color:${ratingHex(score)}${ratingGlow(score)}"` : '';
 
   // 一行放不下四个角标，能挪的都挪进提示里：
   // 悄悄关注不是高频信息，抓取时间更是只有想追进度时才看。
@@ -1146,7 +1159,7 @@ function authorRowHtml(a) {
          data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(tip.join(' · '))}">
       <img class="avatar" src="/api/avatar/${encodeURIComponent(a.author_id)}" loading="lazy" alt="">
       <span class="name-wrap">
-        <span class="name${score > 0 ? ` s${Math.min(10, Math.round(score))}` : ''}">${escapeHtml(a.name)}</span>
+        <span class="name"${nameStyle}>${escapeHtml(a.name)}</span>
         ${fetched ? '' : '<span class="fetch-dot" aria-hidden="true"></span>'}
       </span>
       <span class="grow"></span>
@@ -1309,13 +1322,10 @@ function renderAuthors() {
 }
 
 /** 顶栏那个排序按钮：当前是否按评分分组。 */
+/** 作者面板的排序下拉：把设置里的值同步到控件上（换账号、刷新后都要对得上）。 */
 function renderAuthorSort() {
-  const on = settings.authorSort === 'score';
   if (!els.authorSort) return;
-  els.authorSort.setAttribute('aria-pressed', on ? 'true' : 'false');
-  els.authorSort.title = on
-    ? '当前按评分分组排序，点一下回到按收藏数'
-    : '按评分分组排序：9~10 / 7~8 / 5~6 / 3~4 / 1~2 / 未评分';
+  els.authorSort.value = settings.authorSort === 'score' ? 'score' : 'count';
 }
 
 /* ── 标签面板的显示过滤 ──────────────────────────────────
@@ -1691,20 +1701,19 @@ async function rateArtist(artistId, value) {
   }
 }
 
-// 鼠标划过星星时左边全部点亮，给个「点下去会是几分」的预览
-els.sideList.addEventListener('mouseover', (event) => {
-  const star = event.target.closest('.as-star');
+// 鼠标划过作者行的星星：按半颗星预览（和作品评分同一套取分规则），
+// 移出这一行再恢复成真实分数 —— 预览值只写在 --fill 上，真实分在 data-real。
+els.sideList.addEventListener('mousemove', (event) => {
+  const star = event.target.closest('.as-stars .star');
   if (!star) return;
-  const value = Number(star.dataset.star);
-  for (const item of star.parentElement.children) {
-    item.classList.toggle('preview', Number(item.dataset.star) <= value);
-  }
+  paintStars(star.closest('.stars'), starValueAt(event, star));
 });
 
 els.sideList.addEventListener('mouseout', (event) => {
-  const star = event.target.closest('.as-star');
-  if (!star) return;
-  for (const item of star.parentElement.children) item.classList.remove('preview');
+  const item = event.target.closest('.side-item');
+  if (!item || item.contains(event.relatedTarget)) return;
+  const box = item.querySelector('.as-stars .stars');
+  if (box) paintStars(box, Number(box.dataset.real) || 0);
 });
 
 els.sideList.addEventListener('click', (event) => {
@@ -1722,10 +1731,11 @@ els.sideList.addEventListener('click', (event) => {
     return;
   }
 
-  const star = event.target.closest('.as-star');
+  const star = event.target.closest('.as-stars .star');
   if (star) {
     event.stopPropagation();
-    rateArtist(star.dataset.starAuthor, Number(star.dataset.star));
+    const row = star.closest('[data-author]');
+    if (row) rateArtist(row.dataset.author, starValueAt(event, star));
     return;
   }
 
@@ -2854,6 +2864,9 @@ function ratingValueOf(record) {
 }
 
 /**
+ * 评分色阶 —— **全站唯一的一份**：作品卡片 / 详情面板 / 评分标签 / 作者名都从这里取色，
+ * 别在 CSS 或别处再抄一套十六进制。
+ *
  * 十个档位各自一个色相：1 红 → 4 橙 → 5~7 黄（相邻档差别小，本来就都在「黄区」），
  * 8 绿、9 青、10 亮青 —— 高分段是最常用的，色相间隔拉大了好一眼区分。
  *
@@ -2898,12 +2911,45 @@ function ratingColor(value, kind = 'text') {
   return kind === 'bg' ? withAlpha(hex, 0.16) : hex;
 }
 
+/**
+ * 10 分的额外辉光。标签文字和作者名都要这一层，写在一处保证两边一样亮。
+ * 返回的是可以直接拼进 style 的片段（含前导分号），不是 10 分就是空串。
+ */
+function ratingGlow(value) {
+  return Number(value) === 10 ? `;text-shadow:0 0 7px ${withAlpha(ratingHex(10), 0.55)}` : '';
+}
+
 /** 评分标签的内联样式：卡片、详情面板、阅读器、编辑弹窗统一用它。 */
 function ratingTagInline(value) {
   if (!value) return '';
   // 10 分额外加一点光，和 9 分拉开距离
-  const glow = Number(value) === 10 ? `;text-shadow:0 0 7px ${withAlpha(ratingHex(10), 0.55)}` : '';
-  return `color:${ratingColor(value, 'text')};background:${ratingColor(value, 'bg')}${glow}`;
+  return `color:${ratingColor(value, 'text')};background:${ratingColor(value, 'bg')}${ratingGlow(value)}`;
+}
+
+/**
+ * 把一排星星画成 value 分（0~10）。预览、落定、悬停结束后的回退都走这一个函数，
+ * 作品评分和作者评分共用 —— 两边各自维护一份「第几颗填多少」迟早会画歪。
+ */
+function paintStars(container, value) {
+  container.dataset.rating = String(value);
+  container.classList.toggle('rated', value > 0);
+  // 10 分多一层辉光，预览到 10 分时也要能提前看到
+  container.classList.toggle('max', Number(value) === 10);
+  container.style.setProperty('--rc', value ? ratingColor(value) : 'transparent');
+  for (const star of container.querySelectorAll('.star')) {
+    const index = Number(star.dataset.star);
+    const fill = Math.max(0, Math.min(2, value - (index - 1) * 2)) * 50;
+    star.style.setProperty('--fill', `${fill}%`);
+  }
+  const clear = container.querySelector('.star-clear');
+  if (clear) clear.hidden = !value;
+}
+
+/** 点在星星的哪一半：左半给奇数分、右半给偶数分。 */
+function starValueAt(event, star) {
+  const rect = star.getBoundingClientRect();
+  const half = event.clientX - rect.left < rect.width / 2 ? 1 : 2;
+  return (Number(star.dataset.star) - 1) * 2 + half;
 }
 
 /**
@@ -2911,8 +2957,10 @@ function ratingTagInline(value) {
  * 7 分 = 三颗满星 + 第四颗半星。
  *
  * 用同一个字符叠两层（底色 + 裁剪后的彩色层）而不是 SVG，是为了两层像素级对齐。
+ *
+ * `attrs` 用来挂额外属性（作者行要记真实分数，供鼠标移出时回退）。
  */
-function starsHtml(rating, { pid = '', small = false, clear = true } = {}) {
+function starsHtml(rating, { pid = '', small = false, clear = true, attrs = '' } = {}) {
   const value = Number(rating) || 0;
   const stars = [1, 2, 3, 4, 5]
     .map((index) => {
@@ -2936,7 +2984,7 @@ function starsHtml(rating, { pid = '', small = false, clear = true } = {}) {
     `<div class="stars${small ? ' small' : ''}${value ? ' rated' : ''}${
       value === 10 ? ' max' : ''
     }" data-rating="${value}"` +
-    ` data-pid="${escapeHtml(pid)}" style="--rc:${value ? ratingColor(value) : 'transparent'}"` +
+    ` data-pid="${escapeHtml(pid)}"${attrs} style="--rc:${value ? ratingColor(value) : 'transparent'}"` +
     ` role="group" aria-label="${value ? `评分 ${value} 分，满分 10 分` : '未评分'}">` +
     `${stars}${clearButton}</div>`
   );
@@ -2950,27 +2998,8 @@ function starsHtml(rating, { pid = '', small = false, clear = true } = {}) {
 function bindStars(container, getValue, onPick) {
   if (!container) return;
 
-  const paint = (value) => {
-    container.dataset.rating = String(value);
-    container.classList.toggle('rated', value > 0);
-    // 10 分多一层辉光，预览到 10 分时也要能提前看到
-    container.classList.toggle('max', Number(value) === 10);
-    container.style.setProperty('--rc', value ? ratingColor(value) : 'transparent');
-    for (const star of container.querySelectorAll('.star')) {
-      const index = Number(star.dataset.star);
-      const fill = Math.max(0, Math.min(2, value - (index - 1) * 2)) * 50;
-      star.style.setProperty('--fill', `${fill}%`);
-    }
-    const clear = container.querySelector('.star-clear');
-    if (clear) clear.hidden = !value;
-  };
-
-  const valueAt = (event, star) => {
-    const rect = star.getBoundingClientRect();
-    // 点左半边 = 奇数分，右半边 = 偶数分
-    const half = event.clientX - rect.left < rect.width / 2 ? 1 : 2;
-    return (Number(star.dataset.star) - 1) * 2 + half;
-  };
+  const paint = (value) => paintStars(container, value);
+  const valueAt = starValueAt;
 
   container.addEventListener('mousemove', (event) => {
     const star = event.target.closest('.star');
@@ -7128,14 +7157,15 @@ async function loadState() {
     state.filters.types = new Set([fromUrl.startsWith('novel') ? 'novel' : 'illust']);
   }
 
-  // 新口径：?sources=public,private&types=illust,novel
+  // 新口径：?sources=public&types=illust,novel
+  // 来源这一组是二选一，旧链接里写 public,private 的按「不限」处理。
   const sourcesParam = params.get('sources');
   if (sourcesParam) {
     const picked = sourcesParam
       .split(',')
       .map((v) => v.trim())
       .filter((v) => FILTER_SOURCES.some((item) => item.v === v));
-    if (picked.length > 0) state.filters.sources = new Set(picked);
+    state.filters.sources = new Set(picked.length === 1 ? picked : []);
   }
   const typesParam = params.get('types');
   if (typesParam) {
@@ -7150,7 +7180,8 @@ async function loadState() {
   // 分享出去的 ?sources=... 不该被自己存的默认值改掉。
   if (!sourcesParam && !fromUrl) {
     const saved = (settings.filterSources ?? []).filter((v) => FILTER_SOURCES.some((item) => item.v === v));
-    if (saved.length > 0) state.filters.sources = new Set(saved);
+    // 存过的默认值也按单选处理：只认第一个，两个都在就是「不限」
+    state.filters.sources = new Set(saved.length === 1 ? saved : []);
   }
   if (!typesParam && !fromUrl) {
     const saved = (settings.filterTypes ?? []).filter((v) => FILTER_TYPES.some((item) => item.v === v));

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=70">
+<link rel="stylesheet" href="style.css?v=71">
 </head>
 <body>
 
@@ -102,8 +102,10 @@
     <div class="author-filter" id="authorFilter">
       <button type="button" class="sf-chip" id="followedOnly" aria-pressed="false"
               title="只列出你在 pixiv 关注了的作者">只看关注<span class="n" id="followedCount">0</span></button>
-      <button type="button" class="af-sort" id="authorSort" aria-pressed="false"
-              title="按评分分组排序：9~10 / 7~8 / 5~6 / 3~4 / 1~2 / 未评分">评分</button>
+      <select id="authorSort" class="af-select" title="作者排序方式">
+        <option value="count">按收藏数</option>
+        <option value="score">按评分</option>
+      </select>
       <button type="button" class="af-refresh" id="followsRefresh"
               title="从 pixiv 更新关注列表（平时每天自动更新一次）">↻</button>
     </div>
@@ -563,7 +565,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=102"></script>
+<script src="app.js?v=103"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

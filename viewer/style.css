@@ -201,7 +201,7 @@ body {
 .scope-bar {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   flex: 0 0 auto;
 }
 
@@ -219,7 +219,7 @@ body {
   border: 0;
   background: transparent;
   color: var(--muted);
-  padding: 3px 8px;
+  padding: 4px 9px;
   border-radius: 6px;
   cursor: pointer;
   font: inherit;
@@ -234,7 +234,7 @@ body {
 
 /* 「存为默认」缩成一枚星：功能还在，但不占顶栏的地方 */
 .sc-save {
-  margin-left: 8px;
+  margin-left: 10px;
   border: 0;
   background: transparent;
   color: var(--muted);
@@ -765,27 +765,25 @@ body {
 
 .author-filter .sf-chip { flex: 0 0 auto; }
 
-.af-sort {
-  flex: 0 0 auto;
+/* 作者面板的排序下拉：和顶栏 .filters select 同一身衣服，只是压小一号 */
+.af-select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 96px;
+  background: var(--panel-2);
   border: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted);
-  padding: 2px 7px;
+  color: var(--text);
   border-radius: 6px;
-  cursor: pointer;
+  padding: 2px 4px;
   font: inherit;
   font-size: 11px;
   line-height: 1.4;
-  transition: color .15s, border-color .15s, background .15s;
+  cursor: pointer;
+  outline: none;
 }
 
-.af-sort:hover { color: var(--text); border-color: var(--muted); }
-
-.af-sort[aria-pressed="true"] {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-}
+.af-select:hover { border-color: var(--muted); }
+.af-select:focus { border-color: var(--accent); }
 
 .af-refresh {
   margin-left: auto;
@@ -824,7 +822,7 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 10px 10px 3px;
+  padding: 12px 10px 4px;
   color: var(--muted);
   font-size: 11px;
   user-select: none;
@@ -1045,52 +1043,25 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* 作者评分染在名字上：1 分冷、10 分暖，扫一眼就能分出高低，不用再读数字。
-   具体的分值在 tooltip 里，鼠标移上去还有点亮的星星。 */
-.side-item .name.s1 { color: #a8b0c0; }
-.side-item .name.s2 { color: #8a9bf0; }
-.side-item .name.s3 { color: #5fb3f0; }
-.side-item .name.s4 { color: #5ccfc0; }
-.side-item .name.s5 { color: #7fd48a; }
-.side-item .name.s6 { color: #c8d94f; }
-.side-item .name.s7 { color: #f5c542; }
-.side-item .name.s8 { color: #ff9f45; }
-.side-item .name.s9 { color: #ff7a59; }
-.side-item .name.s10 { color: #ff5f6d; }
+/* 作者评分的颜色不写在这里：色表只有 JS 的 RATING_COLORS 一份，
+   由 ratingHex() 内联到 .name 的 color 上，10 分再叠一层 ratingGlow() 的辉光。
+   在 CSS 里再抄十档十六进制，改一处漏一处是迟早的事。 */
 
+/* 鼠标移到这一行：收藏数让位给 5 颗星（每颗 2 分，支持半颗）。
+   星星样式复用作品评分那套 .stars，只把尺寸压小一点，侧栏一行放得下。 */
 .side-item .as-stars {
   display: none;
   flex: 0 0 auto;
-  gap: 1px;
-  align-items: center;
 }
 
-.side-item:hover .as-stars { display: flex; }
-.side-item:hover .cnt { display: none; }
+.side-item:hover .as-stars { display: block; }
+/* 悬停时把收藏数和红点一起让出来：一行只够放名字 + 一样东西，
+   而打分此刻比「有没有抓过」更要紧（那个在 tooltip 里）。 */
+.side-item:hover .cnt,
+.side-item:hover .fetch-dot { display: none; }
 
-.as-star {
-  width: 10px;
-  height: 12px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-/* 用伪元素画星：空星是描边色，打过分 / 悬停预览是金色 */
-.as-star::before {
-  content: '★';
-  font-size: 10px;
-  line-height: 1;
-  color: var(--line);
-  transition: color .1s;
-}
-
-.as-star.on::before { color: #f5c542; }
-.as-star.preview::before { color: #f5c542; }
+.side-item .as-stars .stars { gap: 0; }
+.side-item .as-stars .star { width: 12px; height: 13px; font-size: 11px; line-height: 13px; }
 
 .side-head {
   font-size: 13px;
