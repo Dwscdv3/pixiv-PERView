@@ -894,6 +894,39 @@ await test('评分筛选：前端拼出来的 (7/10 OR 9/10) 能编译并命中'
   assert.equal(matchQuery(single, nine), false);
 });
 
+await test('特殊筛选：未评分 / 未打标签的口径', () => {
+  const rated = { pid: '1', tags: [], bookmark_tags: ['7/10', '风景'] };
+  const ratedOnly = { pid: '2', tags: [], bookmark_tags: ['9/10'] };
+  const tagged = { pid: '3', tags: [], bookmark_tags: ['风景'] };
+  const empty = { pid: '4', tags: [], bookmark_tags: [] };
+  const blank = { pid: '5', tags: [], bookmark_tags: ['  '] };
+  const workTagged = { pid: '6', tags: ['オリジナル'], bookmark_tags: [] };
+
+  assert.equal(matchQuery(compileQuery('is:unrated'), rated), false);
+  assert.equal(matchQuery(compileQuery('is:unrated'), ratedOnly), false, '有条目就算评过分');
+  assert.equal(matchQuery(compileQuery('is:unrated'), tagged), true);
+  assert.equal(matchQuery(compileQuery('is:unrated'), empty), true);
+
+  // 只挂着一个评分标签也算未打标签 —— 那一条是分数，不是内容
+  assert.equal(matchQuery(compileQuery('is:untagged'), ratedOnly), true);
+  assert.equal(matchQuery(compileQuery('is:untagged'), empty), true);
+  assert.equal(matchQuery(compileQuery('is:untagged'), blank), true, '空白标签不算标签');
+  assert.equal(matchQuery(compileQuery('is:untagged'), rated), false);
+  assert.equal(matchQuery(compileQuery('is:untagged'), tagged), false);
+  assert.equal(matchQuery(compileQuery('is:untagged'), workTagged), true, '只看收藏标签，作品标签不算');
+
+  // 两个开关同时开 = 什么收藏标签都没有
+  const both = compileQuery('(is:unrated AND is:untagged)');
+  assert.equal(matchQuery(both, empty), true);
+  assert.equal(matchQuery(both, ratedOnly), false, '有分数就不算未评分');
+  assert.equal(matchQuery(both, tagged), false, '有标签就不算未打标签');
+
+  // 手写排除写法同样成立（隐式 AND 里带 NOT 不能把后半截丢掉）
+  const notTagged = compileQuery('is:unrated -is:untagged');
+  assert.equal(matchQuery(notTagged, empty), false);
+  assert.equal(matchQuery(notTagged, tagged), true);
+});
+
 await test('占位元数据：一排横杠不算内容', () => {
   assert.equal(isPlaceholderText('-----'), true);
   assert.equal(isPlaceholderText(''), true);

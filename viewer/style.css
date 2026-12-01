@@ -724,7 +724,7 @@ body {
   display: flex;
   flex-wrap: nowrap;
   gap: 3px;
-  margin: 0 8px 8px;
+  margin: 0 8px 4px;
 }
 
 .rating-filter[hidden] { display: none; }
@@ -753,6 +753,53 @@ body {
   border-color: var(--rc, var(--accent));
   font-weight: 600;
 }
+
+/* 特殊筛选行：紧接在评分按钮下面，和它一起固定在筛选框下方。
+ * 两个按钮平分一行，数字跟着名字走，不另占一格 */
+.special-filter {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  margin: 0 8px 8px;
+}
+
+.special-filter[hidden] { display: none; }
+
+.special-chip {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 4px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.special-chip:hover { color: var(--text); border-color: var(--muted); }
+
+.special-chip .cnt {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+}
+
+/* 选中态和 ⚙ / 图标按钮一个路数：只换文字与边框的颜色，不加底色 */
+.special-chip.on {
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.special-chip.on .cnt { opacity: 0.85; }
 
 .tag-settings[hidden] { display: none; }
 

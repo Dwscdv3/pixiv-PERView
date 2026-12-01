@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=63">
+<link rel="stylesheet" href="style.css?v=64">
 </head>
 <body>
 
@@ -102,6 +102,7 @@
               title="显示 / 隐藏设置项" aria-expanded="false" aria-label="标签面板设置项">⚙</button>
     </div>
     <div class="rating-filter" id="ratingFilter" hidden role="group" aria-label="按评分筛选（可多选）"></div>
+    <div class="special-filter" id="specialFilter" hidden role="group" aria-label="特殊筛选（未评分 / 未打标签）"></div>
     <div class="tag-settings" id="tagSettings">
       <label class="side-toggle" id="tagIncludeWrap" hidden title="把作者给作品打的标签也算进来（同一作品上的同名标签只算一次）">
         <span class="switch"><input type="checkbox" id="tagIncludeWork"><span class="track"></span></span>
@@ -504,7 +505,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=92"></script>
+<script src="app.js?v=93"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

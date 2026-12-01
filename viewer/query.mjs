@@ -36,6 +36,8 @@
  * 解析失败不抛错：宁可返回一个宽松的 AST，也不要让用户的半截输入把整个列表打成空白。
  */
 
+import { parseRatingTag } from '../src/rating.mjs';
+
 const KEYWORDS = new Set(['AND', 'OR', 'NOT']);
 
 /**
@@ -341,6 +343,7 @@ function matchRatio(record, expr) {
  *   date:2023 / date:2023-05 / date:>2023-01-01 / date:2020..2022
  *   is:ai|r18|ugoira|manga|illust|novel|removed|unavailable|bookmarked
  *   is:dead|dead-image|dead-meta|dead-bare|lost（失效作品的四个细分档）
+ *   is:unrated|untagged（没评分 / 没打收藏标签，左栏那两个特殊筛选就是这两条）
  *
  * 返回 null 表示「不认识这个字段」，交给全文匹配兜底。
  */
@@ -359,6 +362,17 @@ function hasMeta(record, ctx) {
       (Array.isArray(record.tags) && record.tags.length > 0) ||
       (Array.isArray(record.bookmark_tags) && record.bookmark_tags.length > 0),
   );
+}
+
+/**
+ * 作品自己的收藏标签（去掉空白项）。
+ *
+ * 评分也存在这里（`n/10`），所以判断「有没有打标签」时得把评分那一条区别对待，
+ * 不能直接看数组长不长。
+ */
+function ownTags(record) {
+  const list = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
+  return list.filter((tag) => String(tag ?? '').trim() !== '');
 }
 
 function matchField(key, value, record, ctx) {
@@ -421,6 +435,14 @@ function matchField(key, value, record, ctx) {
           return record.status === 'unavailable' && !ctx?.hasMedia?.(record);
         case 'bookmarked':
           return record.removed !== 'yes';
+        // 未评分 = 收藏标签里连一条 n/10 都没有
+        case 'unrated':
+          return !ownTags(record).some((tag) => parseRatingTag(tag) !== null);
+        // 未打标签 = 除了评分之外一个标签都没有。
+        // 空标签算「未打」，只挂着一个 7/10 的也算 —— 从整理的角度看，
+        // 那一条是分数不是内容，和空标签没区别。
+        case 'untagged':
+          return !ownTags(record).some((tag) => parseRatingTag(tag) === null);
         default:
           return false;
       }

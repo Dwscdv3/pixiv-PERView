@@ -24,6 +24,9 @@ const DEFAULT_SETTINGS = {
   tagSettingsOpen: false, // 标签面板的设置项（含作品标签 / 只看标签组 / 隐藏流行度）是否展开
   hidePopularTags: false, // 隐藏 100users入り、1000users入り 这类流行度标签
   ratingFilter: [], // 评分筛选：选中的分值（1~10），多选按 OR 处理
+  // 特殊筛选：'unrated'（未评分）/ 'untagged'（未打标签），两个可以同时开，按 AND 处理。
+  // 未评分和上面那排评分按钮互斥，点一边会清掉另一边（见两处 click 处理）。
+  specialFilter: [],
   defaultFilter: '-is:lost', // 默认只藏「失效且没有图」的；失效但图还在的照常显示
   filterEnabled: true, // 默认过滤器的总开关：关掉后条件保留但不参与查询
   filterOpen: false, // 默认过滤器输入框是否展开（纯 UI 状态，不影响过滤是否生效）
@@ -195,6 +198,7 @@ const state = {
   tags: [],
   tagGroups: [], // 完整组定义（编辑用）
   groupSummaries: [], // /api/tags 带回的组汇总（带计数）
+  special: { unrated: 0, untagged: 0, ratings: {} }, // 未评分 / 未打标签 / 各分值的作品数（跟来源走）
   expandedGroups: new Set(), // 展开了哪些组卡片（默认全部折叠）
   pendingConvert: null, // 待确认的批量转换
   lastConvert: null, // 上一次轮询到的转换任务快照
@@ -212,7 +216,7 @@ for (const id of [
   'reload', 'sideLeft', 'sideTabs', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
   'onlyGroupsWrap', 'onlyGroups', 'sideMenu', 'ctxMenu',
-  'tagSettingsToggle', 'tagSettings', 'ratingFilter', 'hidePopularWrap', 'hidePopularTags',
+  'tagSettingsToggle', 'tagSettings', 'ratingFilter', 'specialFilter', 'hidePopularWrap', 'hidePopularTags',
   'convertBanner', 'convertText', 'convertFill', 'convertStop', 'pacerFill',
   'tgModal', 'tgTitle', 'tgSub', 'tgClose', 'tgCount', 'tgMembers', 'tgHint',
   'tgSearch', 'tgCandidates', 'tgDissolve', 'tgCancel', 'tgSave',
@@ -809,6 +813,7 @@ async function loadSidePanel() {
   els.onlyGroups.checked = settings.onlyGroups;
   els.hidePopularTags.checked = settings.hidePopularTags;
   renderRatingFilter();
+  renderSpecialFilter();
   applyTagPanelVisibility();
 
   // 换面板 / 换来源时回到顶部，旧的高度缓存保留（按 key 命中，不会串行）
@@ -830,6 +835,11 @@ async function loadSidePanel() {
       state.tags = data.tags;
       state.groupSummaries = data.groups ?? [];
       state.tagGroups = state.groupSummaries.map((group) => ({ id: group.id, tags: [...group.tags] }));
+      // 未评分 / 未打标签 / 各分值的作品数：跟来源走，和标签计数同一次请求带回来。
+      // loaded 用来区分「还没拿到」和「真的是 0」
+      state.special = { unrated: 0, untagged: 0, ratings: {}, ...(data.special ?? {}), loaded: true };
+      renderRatingFilter(); // tooltip 里的作品数要等这次请求回来才准
+      renderSpecialFilter();
       renderTags();
     }
   } catch (err) {
@@ -1019,17 +1029,71 @@ function renderRatingFilter() {
   const chosen = new Set(
     (Array.isArray(settings.ratingFilter) ? settings.ratingFilter : []).map(Number),
   );
+  const counts = state.special?.ratings ?? {};
+  const loaded = Boolean(state.special?.loaded);
 
   let html = '';
   for (let value = 1; value <= 10; value += 1) {
     const on = chosen.has(value);
+    // 计数要等 /api/tags 回来才有；没回来就别往 tooltip 里写一个假的 0
+    const countText = loaded ? ` · ${Number(counts[value]) || 0} 个作品` : '';
     html +=
       `<button type="button" class="rating-chip${on ? ' on' : ''}" data-rating="${value}"` +
       ` aria-pressed="${on ? 'true' : 'false'}" style="--rc:${ratingColor(value)}"` +
-      ` title="${value}/10${on ? '（再点取消）' : ''}">${value}</button>`;
+      ` title="${value}/10${countText}${on ? '（再点取消）' : ''}">${value}</button>`;
   }
 
   els.ratingFilter.innerHTML = html;
+}
+
+/** 特殊筛选：未评分 / 未打标签。两个开关互不影响，可以同时开（AND）。 */
+function renderSpecialFilter() {
+  const chosen = new Set(
+    Array.isArray(settings.specialFilter) ? settings.specialFilter : [],
+  );
+
+  const rows = [
+    { key: 'unrated', label: '未评分', count: state.special?.unrated ?? 0, hint: '收藏标签里没有 n/10 的作品' },
+    {
+      key: 'untagged',
+      label: '未打标签',
+      count: state.special?.untagged ?? 0,
+      hint: '除了评分之外没有任何收藏标签的作品（只挂着一个 n/10 也算）',
+    },
+  ];
+
+  els.specialFilter.innerHTML = rows
+    .map((row) => {
+      const on = chosen.has(row.key);
+      // 同上：计数没拿到时先不写，避免开关旁边挂一个 0
+      const cnt = state.special?.loaded ? `<span class="cnt">${row.count}</span>` : '';
+      return (
+        `<button type="button" class="special-chip${on ? ' on' : ''}" data-special="${row.key}"` +
+        ` aria-pressed="${on ? 'true' : 'false'}"` +
+        ` title="${row.hint}${on ? '（再点取消）' : ''}">${row.label}${cnt}</button>`
+      );
+    })
+    .join('');
+}
+
+/**
+ * 后台重算「未评分 / 未打标签 / 各分值」的作品数，只重画那两行按钮。
+ *
+ * 评分和收藏标签随时会变（点星星、编辑收藏），这三个数字必须跟着动；
+ * 但不能重拉整份标签列表 —— 那会把左栏的滚动位置弹回顶部。
+ */
+async function refreshSpecialCounts() {
+  try {
+    const include = settings.tagIncludeWork ? '&include=1' : '';
+    const data = await api(
+      `/api/tags?source=${encodeURIComponent(state.current ?? '')}${include}`,
+    );
+    state.special = { unrated: 0, untagged: 0, ratings: {}, ...(data.special ?? {}), loaded: true };
+    renderRatingFilter();
+    renderSpecialFilter();
+  } catch {
+    /* 数字没刷上不影响主流程，下次换来源自然会对上 */
+  }
 }
 
 /** 随面板切换 / 设置项开关显隐的那几个控件，统一在这里算一遍，免得散落各处。 */
@@ -1042,6 +1106,7 @@ function applyTagPanelVisibility() {
   els.tagSettingsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
 
   els.ratingFilter.hidden = !isTags;
+  els.specialFilter.hidden = !isTags;
   els.tagSettings.hidden = !isTags || !open;
 
   els.tagIncludeWrap.hidden = !isTags || !open;
@@ -1234,8 +1299,40 @@ els.ratingFilter.addEventListener('click', (event) => {
   else chosen.add(value);
 
   settings.ratingFilter = [...chosen].sort((a, b) => a - b);
+
+  // 打了分就不可能是「未评分」：两者互斥，点这边就把那边的开关关掉。
+  // 未打标签不受影响 —— 只挂着一个 7/10 的作品本来就该算未打标签。
+  if (settings.ratingFilter.length > 0 && (settings.specialFilter ?? []).includes('unrated')) {
+    settings.specialFilter = settings.specialFilter.filter((key) => key !== 'unrated');
+    renderSpecialFilter();
+  }
+
   saveSettings();
   renderRatingFilter();
+  reloadAll();
+});
+
+els.specialFilter.addEventListener('click', (event) => {
+  const chip = event.target.closest('.special-chip');
+  if (!chip) return;
+
+  const key = chip.dataset.special;
+  const chosen = new Set(Array.isArray(settings.specialFilter) ? settings.specialFilter : []);
+
+  if (chosen.has(key)) {
+    chosen.delete(key);
+  } else {
+    chosen.add(key);
+    // 打开「未评分」等于声明「这些作品没有分」，和评分按钮互斥，把那一排清空
+    if (key === 'unrated' && (settings.ratingFilter ?? []).length > 0) {
+      settings.ratingFilter = [];
+      renderRatingFilter();
+    }
+  }
+
+  settings.specialFilter = [...chosen];
+  saveSettings();
+  renderSpecialFilter();
   reloadAll();
 });
 
@@ -1804,6 +1901,20 @@ function ratingQueryText() {
 }
 
 /**
+ * 特殊筛选拼出来的条件：未评分 → `is:unrated`，未打标签 → `is:untagged`。
+ * 两个都开时用 AND 连起来（搜索框里手打也是这套写法）。
+ */
+function specialQueryText() {
+  const keys = (Array.isArray(settings.specialFilter) ? settings.specialFilter : []).filter(
+    (key) => key === 'unrated' || key === 'untagged',
+  );
+
+  if (keys.length === 0) return '';
+  const terms = keys.map((key) => `is:${key}`);
+  return terms.length === 1 ? terms[0] : `(${terms.join(' AND ')})`;
+}
+
+/**
  * 当前网格的筛选条件 —— 不含分页与排序。
  *
  * 网格列表和右栏那 4 个数字必须吃同一套参数：这里出一次，buildQuery 与
@@ -1821,6 +1932,10 @@ function filterParams() {
   const defaultFilter = settings.filterEnabled ? String(settings.defaultFilter ?? '').trim() : '';
   if (defaultFilter) params.set('f', defaultFilter);
   if (rating) params.set('r', rating);
+  // 特殊筛选（未评分 / 未打标签）也单独走一个参数：和 q / f / r 一样各自编译后 AND，
+  // 拼进 q 的话用户写的 `a OR b` 会被外层 AND 抢走优先级
+  const special = specialQueryText();
+  if (special) params.set('special', special);
   if (state.tag) params.set('tag', state.tag);
   if (state.authorId) params.set('author_id', state.authorId);
   return params;
@@ -5442,6 +5557,10 @@ function closeBookmarkEditor() {
 async function afterBookmarkSaved(record, moved) {
   // 标签增删会改变使用次数，卡片标签位的排序要跟着变
   await loadTagUsage();
+
+  // 评分 / 标签都改过了，未评分、未打标签和各分值的数字跟着变。
+  // 不 await：星星要立刻回到真实分值上，别让这几个数字挡在前面
+  void refreshSpecialCounts();
 
   // 来源数量变了（跨文件搬迁时尤其明显），顺手把标签页上的数字更新掉
   try {

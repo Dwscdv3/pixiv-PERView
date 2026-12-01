@@ -50,6 +50,7 @@ import {
 import { RateLimiter, httpsGetWithRetry } from '../src/http.mjs';
 import { lastMagickProgress, stripMagickMonitor } from '../src/magick.mjs';
 import { compileQuery, matches as matchQuery } from './query.mjs';
+import { parseRatingTag } from '../src/rating.mjs';
 import { createTagGroupStore } from './tag-groups.mjs';
 import { planTagConversion } from '../src/tag-convert.mjs';
 import { createGuard, DEFAULT_GUARD } from '../src/guard.mjs';
@@ -3744,6 +3745,8 @@ function selectRecords(params) {
   const filterText = (params.get('f') ?? '').trim();
   // 评分筛选（r）：前端数字按钮拼出来的 `7/10` 或 `(7/10 OR 9/10)`
   const ratingText = (params.get('r') ?? '').trim();
+  // 特殊筛选（special）：左栏那两个开关拼出来的 `is:unrated` / `(is:unrated AND is:untagged)`
+  const specialText = (params.get('special') ?? '').trim();
   const tag = (params.get('tag') ?? '').trim();
   const authorId = (params.get('author_id') ?? '').trim();
   const missingOnly = params.get('missing') === '1';
@@ -3757,7 +3760,7 @@ function selectRecords(params) {
   // is:dead-* 需要知道「本地有没有可看的文件」「还有没有真的元数据」，查询层不猜，由这里给
   const matchCtx = { hasMedia, hasMeta: hasUsableMeta };
 
-  for (const text of [queryText, filterText, ratingText]) {
+  for (const text of [queryText, filterText, ratingText, specialText]) {
     if (!text) continue;
     const ast = compileQuery(text, { groups });
     if (ast) list = list.filter((r) => matchQuery(ast, r, matchCtx));
@@ -4330,6 +4333,11 @@ async function handleApi(req, res, url) {
     const byNorm = new Map(); // 归一化标签 -> 次数（处理大小写不一致）
     const groupDocs = state.tagGroups ? state.tagGroups.list() : [];
     const groupSets = new Map(); // 组 id -> Set(pid)
+    // 评分按钮的 tooltip 和各分值筛选要用：分值 -> 作品数；以及未评分 / 未打标签两档的总数。
+    // 口径和标签计数一致 —— 只按来源分，不跟搜索、默认过滤器走。
+    const ratingCounts = new Map();
+    let unrated = 0;
+    let untagged = 0;
 
     const norm = (tag) => String(tag ?? '').trim().toLowerCase();
 
@@ -4354,6 +4362,18 @@ async function handleApi(req, res, url) {
       // 同一作品上的同名标签只算一次；大小写不同视为同一个（和卡片上的去重一致）
       const seen = new Set();
       const pid = String(record.pid ?? '');
+
+      // 每条作品只算一次分：脏数据里可能挂着多个 n/10，取第一条，
+      // 和卡片、详情面板显示的那颗星是同一个判断
+      const ownTags = (record.bookmark_tags ?? []).filter((tag) => String(tag ?? '').trim() !== '');
+      const ratingValue = ownTags.map((tag) => parseRatingTag(tag)).find((value) => value !== null);
+
+      if (ratingValue === undefined) unrated += 1;
+      else ratingCounts.set(ratingValue, (ratingCounts.get(ratingValue) ?? 0) + 1);
+
+      // 未打标签：除了评分之外没有别的收藏标签（空标签、只有评分都算）
+      const hasRealTag = ownTags.some((tag) => parseRatingTag(tag) === null);
+      if (!hasRealTag) untagged += 1;
 
       const hit = (tag, isOwn) => {
         bump(tag, isOwn);
@@ -4440,7 +4460,14 @@ async function handleApi(req, res, url) {
         return b.count - a.count || a.tag.localeCompare(b.tag, 'zh');
       });
 
-    return sendJson(res, 200, { tags: list, includeWork, groups });
+    // 特殊筛选（未评分 / 未打标签）和评分按钮的 tooltip 就靠这几个数
+    const special = {
+      unrated,
+      untagged,
+      ratings: Object.fromEntries(ratingCounts),
+    };
+
+    return sendJson(res, 200, { tags: list, includeWork, groups, special });
   }
 
   /* ── 标签组 ────────────────────────────────────────────────
