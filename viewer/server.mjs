@@ -35,8 +35,17 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
-import { readDocument, sweepTempFiles } from '../src/store.mjs';
+import { sweepTempFiles } from '../src/store.mjs';
 import { createLiveDocs } from '../src/live-docs.mjs';
+import {
+  accountsInDb,
+  applyDelta,
+  createWriter,
+  dbPath,
+  loadRecords as loadRecordsFromDb,
+  loadSourceMeta,
+  openDb,
+} from '../src/db.mjs';
 import { downloadRecords, downloadSinglePage, detectGone, WorkUnavailableError } from '../src/download.mjs';
 import { PixivClient } from '../src/pixiv.mjs';
 import {
@@ -110,12 +119,14 @@ function tagGroupsPath() {
 // ---- 状态 ----
 
 const state = {
-  // 当前账号：'' 表示还没识别出来（此时退回旧版平铺的 data/ 布局）
+  // 当前账号：'' 表示还没识别出来
   uid: '',
   dataDir: path.join(ROOT, 'data'),
   accounts: { format: '', current: '', accounts: [], legacyMigrated: false },
   records: [], // 全部记录，带 source 标记（与 docs 里的对象是同一批，不拷贝）
-  docs: null, // 数据文件的内存副本，落盘由它安排，见 src/live-docs.mjs
+  docs: null, // 内存副本，落盘由它安排，见 src/live-docs.mjs
+  db: null, // data/dollery.db，见 src/db.mjs
+  dbWriter: null, // 预编译好的写入语句
   byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
   imageIndex: new Map(), // `${pid}` -> { pages: Set<number>, ugoira: bool }
@@ -585,36 +596,54 @@ function rebuildRecordIndex() {
 }
 
 /**
- * 把四份收藏读进内存，交给文档层保管。
+ * 从库里把当前账号的四个来源读进内存，交给文档层保管。
  *
  * 这里**不拷贝记录**：`state.records` 和 `docs` 里的是同一批对象。
  * 以前每条都 `{ ...record }` 复制一份，于是内存里有两份值 —— 改了一份，
- * 另一份还是旧的，写盘时只好再从磁盘读一遍重新对齐。那才是「保存了却看不到」
- * 和「写回把别人的改动盖掉」的根源。
+ * 另一份还是旧的。那才是「保存了却看不到」和「写回把别人的改动盖掉」的根源。
  *
- * 每条记录上挂的 `source` 是内存专用的：序列化按 FIELD_ORDER 白名单走，
- * 这个字段不会写进文件。
+ * 每条记录上挂的 `source` 是内存专用的，库里对应 bookmarks.source 这一列。
  */
 async function loadRecords() {
-  for (const source of SOURCES) {
-    const filePath = path.join(state.dataDir, source.file);
-    let document;
-    try {
-      document = await readDocument(filePath);
-    } catch (err) {
-      console.warn(`读取 ${source.file} 失败: ${err.message}`);
-      continue;
+  const account = state.uid;
+  if (!account) {
+    // 没有账号就不知道该读谁的数据。库里明明有数据的话按记录数最多的账号兜底，
+    // 免得 cookie 出问题时界面一片空白。
+    const fallback = accountsInDb(state.db)[0];
+    if (fallback) {
+      console.warn(`  账号未识别，先读 uid ${fallback} 的数据`);
+      state.uid = fallback;
     }
+  }
 
-    for (const record of document.records) record.source = source.key;
+  const bySource = loadRecordsFromDb(state.db, state.uid, SOURCES.map((source) => source.key));
+  const meta = loadSourceMeta(state.db, state.uid);
+
+  for (const source of SOURCES) {
+    const records = bySource.get(source.key) ?? [];
+    for (const record of records) record.source = source.key;
     state.docs.register(source.key, {
-      filePath,
-      records: document.records,
-      meta: document.meta,
+      records,
+      meta: meta.get(source.key) ?? {},
+      persist: { account: state.uid, source: source.key },
     });
   }
 
   rebuildRecordIndex();
+}
+
+/**
+ * 落盘：把内存快照写进库。
+ *
+ * `pids` 为 null 表示整份重写（同步合并、标签同步这种「说不清改了哪几条」的场合），
+ * 否则只写这几条 —— 点一次评分就是一条 `UPDATE`，微秒级，这是换数据库最直接的收益。
+ *
+ * 具体怎么写见 src/db.mjs 的 applyDelta（事务在里面）。
+ */
+function saveDoc(key, { records, pids, deleted, meta, persist }) {
+  const account = persist?.account ?? state.uid;
+  const source = persist?.source ?? key;
+  applyDelta(state.db, { account, source, records, pids, deleted, meta, writer: state.dbWriter });
 }
 
 async function refreshIndex() {
@@ -2320,8 +2349,8 @@ function markRecordUnavailable(record) {
   state.unavailable.add(String(record.pid));
   queue.failed.delete(String(record.pid));
 
-  // 改的就是数据文件在内存里的那一条，标脏之后由内存层写下去
-  if (record.source) state.docs.touch(record.source);
+  // 改的就是内存里的那一条，交给内存层写那一行
+  if (record.source) state.docs.touch(record.source, { record });
   console.log(`[失效] ${record.pid} 已标为 unavailable（${record.source}）`);
 }
 
@@ -2401,7 +2430,7 @@ async function runSyncJob(channels, { full, dryRun }) {
         // 合并结果整份替换这份文件的记录：新增/移除都在这时候生效。
         // dryRun 不会走到这里（syncKind 内部判断）。
         commit: (records, meta) => {
-          state.docs.replace(sourceKey, records, meta, { urgent: false });
+          state.docs.replace(sourceKey, records, meta);
           rebuildRecordIndex();
         },
         limit: Number(state.config.pageSize?.[entry.kind] ?? 100),
@@ -2442,7 +2471,7 @@ async function runSyncJob(channels, { full, dryRun }) {
           // 标签是原地改的，这里只需要把文件头的时间戳更新掉再标脏
           commit: (meta) => {
             if (meta) Object.assign(state.docs.metaOf(sourceKey) ?? {}, meta);
-            state.docs.touch(sourceKey, { urgent: false });
+            state.docs.touch(sourceKey);
           },
           full,
           rebuildTags: false,
@@ -3497,8 +3526,8 @@ async function ensureNovel(pid) {
  * 简介是作品数据而不是缓存 —— 它没法从别的字段算出来，丢了就只能重新向 pixiv 要，
  * 所以抓到的值直接写进记录，跟着数据文件一起存。
  *
- * 落盘不用在这里操心：改完调一次 docs.touch()，什么时候写由内存层决定
- * （简介属于「抓来的」，跟着批量任务的节奏走；手动译文才走 1 秒防抖）。
+ * 落盘不用在这里操心：改完调一次 docs.touch(来源, { record })，内存层会立刻
+ * 写那一行（换 SQLite 之后不再攒批 —— 一条 UPDATE 不值得等）。
  */
 
 /** 抓过但确实没有简介的作品（作者没写）。只在内存里记，重启后重新确认一轮。 */
@@ -3564,8 +3593,8 @@ async function ensureDescription(pid, { fast = true } = {}) {
 
     if (text) {
       record.description = text;
-      // 简介是抓来的，不是用户输入：跟批量任务的节奏落盘就行
-      state.docs.touch(record.source, { urgent: false });
+      // 简介是抓来的，不是用户输入：只写这一条，不重写整份
+      state.docs.touch(record.source, { record });
     } else {
       // 空简介也是结论：记下来，别在每轮「全部下载」里反复请求同一个作品
       descEmpty.add(key);
@@ -4928,7 +4957,7 @@ async function handleApi(req, res, url) {
     if (action === 'delete') {
       for (const field of TRANSLATION_FIELDS) delete record[field];
       // 译文是用户主动翻的，1 秒后就写下去
-      state.docs.touch(record.source);
+      state.docs.touch(record.source, { record });
       return sendJson(res, 200, { ok: true });
     }
     if (action) return sendJson(res, 404, { error: '未知操作' });
@@ -4965,8 +4994,8 @@ async function handleApi(req, res, url) {
       record.trans_hash = translationHash(title, description);
       record.trans_at = Date.now();
       record.trans_model = result.model;
-      // 翻译花了额度，值得立刻落盘
-      state.docs.touch(record.source);
+      // 翻译花了额度，改完就写
+      state.docs.touch(record.source, { record });
 
       return sendJson(res, 200, {
         ok: true,
@@ -5730,10 +5759,12 @@ async function gracefulShutdown(reason) {
     console.log(`[launch] 还有 ${queue.actives.size} 个任务没跑完，等超时了，直接退`);
   }
 
-  // 4. 内存里还没落盘的改动先写掉，否则最后这一分钟里的编辑会跟着进程一起没了
+  // 4. 内存里还没落盘的改动先写掉，再关库。正常情况下此刻是干净的（改完就写），
+  //    这一步是给「刚才那次写失败、还在等重试」留的兜底。
   try {
     await state.docs.flushAll();
     state.docs.stop();
+    state.db?.close();
   } catch {
     /* 写不进去也不能挡着退出 */
   }
@@ -6125,12 +6156,26 @@ async function main() {
   const sweptTemps = await sweepTempFiles(state.dataDir).catch(() => []);
   if (sweptTemps.length > 0) console.log(`  清掉遗留临时文件：${sweptTemps.length} 个`);
 
-  // 数据文件的内存副本。界面和后台任务只改内存，落盘由它安排：
-  // 手动操作 1 秒后写，批量任务每分钟一次，退出与切账号时全部写掉。
+  // 数据库：收藏 / 作品 / 作者三层的唯一落盘处。
+  // 库不存在时**不在启动里偷偷从 JSON 建库** —— 迁移是显式动作，跑
+  // `npm run migrate:sqlite`。这里只把话说清楚，别让人对着一屏空列表发懵。
+  try {
+    state.db = openDb(dbPath(ROOT), { create: false });
+  } catch (err) {
+    console.error(`\n找不到数据库：${path.relative(ROOT, dbPath(ROOT))}`);
+    console.error('  先把 data/ 里的收藏 JSON 导进来：npm run migrate:sqlite');
+    console.error(`  （${err.message}）\n`);
+    process.exit(1);
+  }
+  state.dbWriter = createWriter(state.db);
+
+  // 内存副本。改完就写，不做防抖 —— 单条改动是一条 UPDATE，没有等的理由。
+  // 写失败时脏标记留着，靠重试定时器再试，数据始终在内存里。
   state.docs = createLiveDocs({
+    save: saveDoc,
     log: (text) => console.warn(`  [落盘] ${text}`),
-    onError: ({ filePath, message }) => {
-      console.warn(`  [落盘] ${path.relative(ROOT, filePath)} 写不进去：${message}`);
+    onError: ({ where, message }) => {
+      console.warn(`  [落盘] ${where} 写不进去：${message}`);
     },
   });
 

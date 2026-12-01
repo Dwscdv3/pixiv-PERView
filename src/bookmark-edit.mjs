@@ -244,8 +244,8 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
 
   const apply = (record) => {
     applyFields(record, { tags, isPrivate });
-    // 内存里每条都带来源，前端和入队逻辑靠它区分公开/私密。落盘时 FIELD_ORDER
-    // 是白名单，这个字段不会被写进文件。
+    // 内存里每条都带来源，前端和入队逻辑靠它区分公开/私密。
+    // 库里对应 bookmarks.source 这一列，不是作品层的字段。
     record.source = targetKey;
     return record;
   };
@@ -256,7 +256,8 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
     if (!record) throw new Error('本地没有这条收藏记录，无法写入');
 
     apply(record);
-    docs.touch(targetKey);
+    // 只写这一条：改标签/改可见性就是一行 UPDATE
+    docs.touch(targetKey, { record });
     return { moved: false, id: record.id, source: targetKey, tags: [...tags], record };
   }
 
@@ -283,8 +284,9 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
 
   originRecords.splice(originIndex, 1);
 
-  docs.touch(targetKey);
-  docs.touch(originKey);
+  // 目标那份新增一条，原来那份删一条。两次写各自只碰一行，不会重写整份。
+  docs.touch(targetKey, { record: updated });
+  docs.remove(originKey, pid);
 
   return { moved: true, id: updated.id, source: targetKey, tags: [...tags], record: updated };
 }

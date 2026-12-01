@@ -265,13 +265,21 @@
   作品层合并用 `COALESCE`（缺字段不覆盖已有的简介），只有 `status` 允许被清掉。
 - 仍是 `data/` 里的 JSON：`tag-groups.json`、`viewer-settings.json`、`.secrets/accounts.json`
   —— 配置类、体量小、需要人手改。
-- 迁移脚本 `tools/migrate-sqlite.mjs`（`--rebuild` / `--verify` / `--no-backup`），
+- 迁移脚本 `tools/migrate-sqlite.mjs`（`--rebuild` / `--force` / `--verify` / `--no-backup`），
   **原 JSON 一个字节都不改**，留在原地当历史快照；跑之前整份快照到 `data.bak-<时间戳>/`。
 - 已完成并校验：15540 条记录逐字段比对 **0 处差异**，2725 位作者（`author_id: '0'` 是 pixiv
-  抹掉作者后的占位，不做成假作者）；selftest 99 项。
-- **还没做的**：运行时还在读 JSON。下一步把 `viewer/server.mjs` 的 `loadRecords()` 与落盘
-  切到 db，`live-docs.mjs` 的防抖/脏标记保留、序列化那半换成写行。切之前别长期使用旧程序 ——
-  用过的改动只在 JSON 里，重跑一次迁移脚本即可同步。
+  抹掉作者后的占位，不做成假作者）；selftest 103 项。运行时写入路径也实测过
+  （走 `/api/translate/:pid/delete` 触发一次真实落盘，写完再 `--verify` 仍是 0 处差异）。
+- **运行时已切**（同日稍晚）：`loadRecords()` 从库里读，落盘走 `applyDelta`（一个事务）。
+  **改完就写，不再攒批** —— 换库之后单条改动是一条 `UPDATE`（微秒级），
+  「1 秒防抖 / 1 分钟定时器」那套的理由（整份重写 11MB）已经不存在，攒着只会平白
+  多出 1 秒的崩溃窗口。`live-docs.mjs` 现在只做两件事：按文档串行保证写序、
+  写失败留脏标记并定时重试。写什么由调用方说清楚：`touch(key, { record })` 写一行，
+  `touch(key)` / `replace()` 整份重写。
+- **JSON 从此只是历史快照**：迁移脚本加了闸门，库里有数据时默认拒绝再导入
+  （`--force` 才覆盖）。要回滚就把 `data/dollery.db` 删掉重新导一次。
+- 遗留小尾巴：`config.output` 与 `buildChannels()` 里的 `file` 现在只当「这个通道存在」的
+  开关用，路径已经没有意义了；下次动同步那块时顺手清掉，别留着误导。
 
 **已定口径（2026-12-01 讨论，用户拍板）**
 - **筛选**：所有按钮都可多选，**同一维度内取并集（OR）、不同维度之间取交集（AND）**。
@@ -339,7 +347,7 @@
    **`src/db.mjs`**（表结构 / 记录映射 / 事务 / 载入），已完成。
 2. ~~独立迁移脚本、抽出作品字段进 `data/artworks.json`~~ —— 改为
    **`tools/migrate-sqlite.mjs`**，已跑通并逐字段校验（0 处差异）。
-3. 启动时聚合三层数据，做去重与字段优先级；
+3. ~~启动时聚合三层数据~~ —— 已随运行时切换完成（`loadRecords` + `applyDelta`）。
 4. 侧边栏筛选按钮 + 作者列表动态统计，顶栏去分类；`source` 参数改成筛选条件；
 5. 作者页：抓取（复用 syncKind 频道）、进度、左栏作者打分、后台调度；
 6. 下载「全部」改按当前筛选范围，补自测与用户实测。

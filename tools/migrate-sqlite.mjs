@@ -20,10 +20,14 @@
  *
  * 用法（**手动跑，不接在启动流程里**）：
  *
- *   node tools/migrate-sqlite.mjs            导入 / 补齐（可重复执行）
- *   node tools/migrate-sqlite.mjs --rebuild  清空库后从头导入
- *   node tools/migrate-sqlite.mjs --verify   只校验，不写库
- *   node tools/migrate-sqlite.mjs --no-backup  跳过整份快照
+ *   node tools/migrate-sqlite.mjs            首次导入（库里有数据时会拒绝）
+ *   node tools/migrate-sqlite.mjs --force     明知会覆盖也照做
+ *   node tools/migrate-sqlite.mjs --rebuild   清空库后从头导入
+ *   node tools/migrate-sqlite.mjs --verify    只校验，不写库
+ *   node tools/migrate-sqlite.mjs --no-backup 跳过整份快照
+ *
+ * **只在「还没有库」的时候跑**。运行时已经切到数据库之后，库才是真相、
+ * 这几份 JSON 只是迁移当时的历史快照 —— 再导一次等于把快照盖回去。
  *
  * 三条硬规矩：
  *   1. **原 JSON 一个字节都不改**。库里存一份，JSON 留在原地当历史快照；
@@ -157,17 +161,32 @@ function buildArtistNames(records) {
   return result;
 }
 
-async function migrate({ rebuild, backup, log = console.log }) {
+async function migrate({ rebuild, backup, force, log = console.log }) {
   const accounts = await collectAccounts(log);
   if (accounts.length === 0) {
     log('[中止] 找不到任何收藏文件（既没有账号库，data/ 根下也没有 bookmarks-*.json）。');
     return 1;
   }
 
-  if (backup) await snapshotDataDir(log);
-
   const target = dbPath(ROOT);
   const db = openDb(target, { create: true });
+
+  // 运行时切到数据库之后，**库是真相、JSON 是历史快照**。这时候再导一次
+  // 会把快照当成真相盖回去（19:46 之后在界面上的改动全没了），所以默认拦住。
+  if (!rebuild && !force) {
+    const live = counts(db).bookmarks;
+    if (live > 0) {
+      db.close();
+      log('');
+      log(`[中止] 库里已经有 ${live} 条收藏。`);
+      log('  JSON 是迁移当时的历史快照，再导一次会把它盖回库里（之后的改动就没了）。');
+      log('  真要重新导入：加 --force；想清空重建：加 --rebuild。');
+      return 2;
+    }
+  }
+
+  // 快照放在闸门之后：被拦下来的那次不该留下一个没用的 25MB 目录
+  if (backup) await snapshotDataDir(log);
 
   if (rebuild) {
     inTransaction(db, () => {
@@ -332,6 +351,7 @@ async function verify({ log = console.log } = {}) {
 const argv = new Set(process.argv.slice(2));
 const options = {
   rebuild: argv.has('--rebuild'),
+  force: argv.has('--force'),
   verify: argv.has('--verify'),
   // --no-backup 只给「刚备份过、只是重跑一次」的场景用
   backup: !argv.has('--no-backup') && !argv.has('--verify'),

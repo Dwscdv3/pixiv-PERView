@@ -16,117 +16,114 @@
  */
 
 /**
- * 内存文档层 —— data/ 里的收藏文件在内存里各有一份，界面和后台任务只改内存，
- * 落盘交给这里的定时器。
+ * 内存文档层 —— 四个收藏来源在内存里各有一份，界面和后台任务只改内存，
+ * 落盘由这里安排。
  *
- * 为什么不是「改一次写一次」：
- *   · 每次落盘都要把十几 MB 重新序列化，点一次评分就写一遍太贵；
- *   · 「读文件 → 改 → 写回」这一段不是原子的——两路并发时后写的会把先写的整份盖掉。
- *     2026-12-01 那次数据文件末尾多出一截就是它。内存成为唯一真相之后，
- *     落盘只是一次幂等快照：谁在什么时候改的都无所谓，写出去的永远是此刻内存的样子。
+ * **改完就写，不攒**（2026-12-01 换 SQLite 后改的口径，用户当场定的）。
+ * 以前是 JSON：整份重写 11MB，只能靠 1 秒防抖 / 1 分钟定时器把改动攒起来。
+ * 现在单条改动就是 `UPDATE` 一行，微秒级 —— 没有任何理由让它先在内存里等着，
+ * 攒着只会把崩溃窗口从 0 变成 1 秒。所以：
  *
- * 落盘分两档，区别只在于崩溃窗口有多大：
- *   · 手动操作（评分、标签、可见性）—— 1 秒后写，顺手把连点合并成一次；
- *   · 批量任务（同步、抓取、简介缓存）—— 攒到每分钟左右跟着定时器走。
- * 手动改的那几条丢了会心疼，批量抓来的重新跑一遍就行，所以前者不用等那么久。
+ *   · `touch(key, { record })` —— 只写这一条，立刻写；
+ *   · `touch(key)`（不带 record）——「说不清改了哪几条」，整份重写，也立刻写；
+ *   · `replace()` —— 同步合并出的新数组，整份重写，立刻写。
  *
- * 并发上只需要守住一件事：**取快照和清脏标记必须在同一个同步段里完成**。
- * serialize 是同步的，一旦字符串生成完毕，后续 await 写盘期间内存随便改都不影响
- * 那份快照；下一次改动会重新标脏，下一轮再写一遍。反过来说，如果先取快照、
- * await 之后才清标记，这期间进来的改动就会被误清掉——那才是真正丢数据的地方。
+ * 唯一还需要排队的是**顺序**：同一份数据的两次写不能交叉（后发的写不能被先发的
+ * 盖掉）。这里用「每份文档一条 promise 链」来串行，不靠节流。
+ *
+ * 定时器只剩一个用途：**重试**。写失败时脏标记留在原地，下一轮再试 ——
+ * 数据始终在内存里，不会因为一次写失败就丢。
+ *
+ * 写什么由调用方说清楚：整份重写是 1 万多行的事务（几十到几百毫秒），
+ * 单条写是几微秒，点一次星星只改了一条记录，别顺手把整份重写一遍。
  */
-import { serialize, sortRecords, writeText } from './store.mjs';
 
-const DEFAULT_FLUSH_INTERVAL_MS = 60_000;
-const DEFAULT_URGENT_DELAY_MS = 1_000;
-
-/** doc.meta 是文件里 _meta 的原样结构，序列化只认这三项，其余留在文件里不动。 */
-function metaFields(meta) {
-  return {
-    kindLabel: meta?.kind,
-    lastSync: meta?.lastSync,
-    sourceTotal: meta?.sourceTotal,
-  };
-}
+const DEFAULT_RETRY_INTERVAL_MS = 10_000;
 
 /**
- * @param {object} [options]
- * @param {(text: string) => void} [options.log] 落盘日志
- * @param {(event: { key: string, filePath: string, message: string }) => void} [options.onError] 写盘失败回调
- * @param {number} [options.flushIntervalMs] 批量任务的落盘周期
- * @param {number} [options.urgentDelayMs] 手动操作的防抖延迟
+ * @param {object} options
+ * @param {(key: string, payload: { records: object[], pids: Set<string> | null, deleted: Set<string>, meta: object, persist: any }) => void | Promise<void>} options.save
+ *   真正落盘。`pids` 为 null 表示「整份都要写」；否则只写这些 pid（连带 `deleted` 里的删除）。
+ *   同步抛错也算失败，脏标记会被放回去。
+ * @param {(text: string) => void} [options.log]
+ * @param {(event: { key: string, where: string, message: string }) => void} [options.onError]
+ * @param {number} [options.retryIntervalMs] 写失败后多久再试
  */
 export function createLiveDocs({
+  save,
   log = () => {},
   onError = () => {},
-  flushIntervalMs,
-  urgentDelayMs,
+  retryIntervalMs,
 } = {}) {
-  /** key → { key, filePath, records, meta }。records 是内存里的唯一真相。 */
-  const docs = new Map();
-  /** 有改动还没写下去的文件 */
-  const dirty = new Set();
-  /** 属于「手动操作」的那部分脏文件，会在防抖之后再写一次 */
-  const urgent = new Set();
-  /** key → 正在进行的写盘 promise，避免同一个文件两路同时写 */
-  const writing = new Map();
+  if (typeof save !== 'function') throw new Error('createLiveDocs 需要 save 回调');
 
-  let urgentTimer = null;
-  let tickTimer = null;
+  /** key → { key, records, meta, persist }。records 是内存里的唯一真相。 */
+  const docs = new Map();
+  /** key → { full: boolean, pids: Set<string>, deleted: Set<string> } */
+  const dirty = new Map();
+  /** key → 这条文档的写入队列，保证同一份数据的写按顺序执行 */
+  const chains = new Map();
+
+  let retryTimer = null;
   let lastFlushAt = 0;
   let lastError = null;
   let stopped = false;
+  let writeCount = 0;
 
-  const flushEvery = Number(flushIntervalMs) > 0 ? Number(flushIntervalMs) : DEFAULT_FLUSH_INTERVAL_MS;
-  const urgentAfter = Number(urgentDelayMs) >= 0 ? Number(urgentDelayMs) : DEFAULT_URGENT_DELAY_MS;
+  const retryEvery = Number(retryIntervalMs) > 0 ? Number(retryIntervalMs) : DEFAULT_RETRY_INTERVAL_MS;
 
-  function scheduleTick() {
-    if (stopped || tickTimer) return;
-    tickTimer = setInterval(() => {
-      void flushAll();
-    }, flushEvery);
-    tickTimer.unref?.();
+  function ensureRetryTimer() {
+    if (stopped || retryTimer) return;
+    retryTimer = setInterval(() => {
+      if (dirty.size > 0) void flushAll();
+    }, retryEvery);
+    retryTimer.unref?.();
   }
 
-  function scheduleUrgent() {
-    if (stopped || urgentTimer) return;
-    urgentTimer = setTimeout(() => {
-      urgentTimer = null;
-      const batch = [...urgent];
-      urgent.clear();
-      void (async () => {
-        for (const key of batch) {
-          try {
-            await flush(key);
-          } catch {
-            /* flush 自己会把错误记进 lastError */
-          }
-        }
-      })();
-    }, urgentAfter);
-    urgentTimer.unref?.();
+  function dirtyEntry(key) {
+    let entry = dirty.get(key);
+    if (!entry) {
+      entry = { full: false, pids: new Set(), deleted: new Set() };
+      dirty.set(key, entry);
+    }
+    return entry;
+  }
+
+  function markDirty(key, options) {
+    const { record, pid, deleted, full } = options;
+    const entry = dirtyEntry(key);
+
+    if (full || (!record && pid === undefined)) {
+      // 没说改哪条，就当整份都要写 —— 保守但绝对不会漏
+      entry.full = true;
+    } else {
+      const value = record ? record.pid : pid;
+      if (value !== undefined && value !== null) entry.pids.add(String(value));
+    }
+    if (deleted !== undefined && deleted !== null) entry.deleted.add(String(deleted));
   }
 
   /**
    * 注册（或替换）一份内存文档。账号切换重载时整批换掉。
-   * records 必须是**这一份**文件的记录数组，之后所有改动都在这上面原地进行。
+   * records 必须是**这一份**的记录数组，之后所有改动都在这上面原地进行。
+   *
+   * `persist` 是给 save 回调的不透明描述（哪个账号、哪个来源），这一层不解释它。
    */
-  function register(key, { filePath, records, meta }) {
+  function register(key, { records, meta, persist } = {}) {
     docs.set(key, {
       key,
-      filePath,
       records: Array.isArray(records) ? records : [],
       meta: meta ?? {},
+      persist: persist ?? key,
     });
-    scheduleTick();
+    ensureRetryTimer();
     return docs.get(key);
   }
 
-  /** 账号切换：先把脏数据写掉（由调用方负责），再清空重新注册。 */
+  /** 账号切换：调用方负责先 flushAll，这里只清空。 */
   function clear() {
     docs.clear();
     dirty.clear();
-    urgent.clear();
   }
 
   function has(key) {
@@ -147,81 +144,114 @@ export function createLiveDocs({
     return [...docs.values()];
   }
 
+  function whereOf(doc) {
+    return String(doc?.persist?.source ?? doc?.persist ?? doc?.key ?? '');
+  }
+
   /**
-   * 标脏。urgent=true 是「用户刚动过手」，1 秒后写；
-   * false 是批量任务攒的，等下一次定时器。
+   * 写一次。取快照与清脏标记在同一个同步段里完成，中间不能有 await。
    *
-   * 默认 urgent —— 宁可多写几次，也不该让手动改的东西等到一分钟之后。
+   * 一旦脏标记清掉、快照拿在手里，后续 await 期间内存随便改都不影响那份快照；
+   * 下一次改动会重新标脏，再排一次写。反过来（先取快照、await 之后才清标记）
+   * 这期间进来的改动就会被误清掉 —— 那才是真正丢数据的地方。
    */
-  function touch(key, { urgent: isUrgent = true } = {}) {
-    if (!docs.has(key)) return;
-    dirty.add(key);
-    if (isUrgent) {
-      urgent.add(key);
-      scheduleUrgent();
+  async function flushOnce(key) {
+    const doc = docs.get(key);
+    if (!doc) return false;
+
+    const entry = dirty.get(key);
+    if (!entry) return false;
+
+    const snapshot = {
+      records: doc.records,
+      pids: entry.full ? null : new Set(entry.pids),
+      deleted: new Set(entry.deleted),
+      meta: doc.meta,
+      persist: doc.persist,
+    };
+    dirty.delete(key);
+
+    try {
+      await save(key, snapshot);
+      lastFlushAt = Date.now();
+      writeCount += 1;
+      // 成功了就把上一次的失败记录清掉，界面上的提示会跟着消失
+      if (lastError && lastError.key === key) lastError = null;
+      return true;
+    } catch (err) {
+      // 写失败：脏标记放回去，等重试。数据还在内存里，不会因为这一次失败就丢。
+      const again = dirty.get(key) ?? { full: false, pids: new Set(), deleted: new Set() };
+      if (snapshot.pids === null) again.full = true;
+      else for (const pid of snapshot.pids) again.pids.add(pid);
+      for (const pid of snapshot.deleted) again.deleted.add(pid);
+      dirty.set(key, again);
+      lastError = { key, where: whereOf(doc), message: err.message, at: Date.now() };
+      log(`落盘失败 ${whereOf(doc)}：${err.message}`);
+      onError({ key, where: whereOf(doc), message: err.message });
+      return false;
     }
   }
 
   /**
-   * 整份替换某个文件的记录（同步合并出来的新数组走这里）。
+   * 把一份文档写下去，**按文档串行**。
+   *
+   * 同一份数据的两次写不能交叉：后发的那次带着更新的快照，先发的不该把它盖回去。
+   * 排队靠 promise 链，不靠节流 —— 节流会让「刚点完评分就崩」这种场景丢东西。
+   */
+  function flush(key) {
+    const doc = docs.get(key);
+    if (!doc) return Promise.resolve(false);
+    if (!dirty.has(key)) return Promise.resolve(false);
+
+    const previous = chains.get(key) ?? Promise.resolve();
+    const run = previous.then(
+      () => flushOnce(key),
+      () => flushOnce(key),
+    );
+    chains.set(key, run.then(
+      () => {},
+      () => {},
+    ));
+    return run;
+  }
+
+  /**
+   * 标脏并立刻写。
+   *
+   * 传 `record` 表示「只改了这一条」，只写那一行；
+   * 不传表示「改了一片，说不清哪几条」，整份重写。
+   */
+  function touch(key, options = {}) {
+    if (!docs.has(key)) return Promise.resolve(false);
+    markDirty(key, options);
+    return flush(key);
+  }
+
+  /** 删掉一条（记录从这份来源里移走时用，例如公开↔私密）。 */
+  function remove(key, pid) {
+    if (!docs.has(key)) return Promise.resolve(false);
+    dirtyEntry(key).deleted.add(String(pid));
+    return flush(key);
+  }
+
+  /**
+   * 整份替换某个来源的记录（同步合并出来的新数组走这里）。
    * 对象引用会换掉，所以调用方替换后不能再拿旧数组改。
    */
-  function replace(key, records, meta, options) {
+  function replace(key, records, meta, options = {}) {
     const doc = docs.get(key);
     if (!doc) throw new Error(`内存里没有 ${key} 这份文档`);
     doc.records = Array.isArray(records) ? records : [];
     if (meta) doc.meta = meta;
-    touch(key, options);
-    return doc;
-  }
-
-  /**
-   * 把一个文件写下去。返回是否真的写了。
-   *
-   * 同一文件上一次还没写完时先等它 —— 不等的话两次写会在磁盘上赛跑，
-   * 虽然唯一临时文件名保证了不会写坏，但可能写入较旧的那份快照。
-   */
-  async function flush(key) {
-    const doc = docs.get(key);
-    if (!doc) return false;
-
-    const inFlight = writing.get(key);
-    if (inFlight) await inFlight.catch(() => {});
-
-    if (!dirty.has(key)) return false;
-
-    // 同步段：取快照 + 清脏标记，中间不能有 await。
-    const text = serialize(sortRecords(doc.records), metaFields(doc.meta));
-    dirty.delete(key);
-    urgent.delete(key);
-
-    const run = writeText(doc.filePath, text)
-      .then(() => {
-        lastFlushAt = Date.now();
-        // 成功了就把上一次的失败记录清掉，界面上的提示会跟着消失
-        if (lastError && lastError.key === key) lastError = null;
-      })
-      .catch((err) => {
-        // 写失败：把脏标记放回去，下一轮再试。数据还在内存里，不会因为这一次失败就丢。
-        dirty.add(key);
-        lastError = { key, filePath: doc.filePath, message: err.message, at: Date.now() };
-        log(`落盘失败 ${doc.filePath}：${err.message}`);
-        onError({ key, filePath: doc.filePath, message: err.message });
-      })
-      .finally(() => {
-        writing.delete(key);
-      });
-
-    writing.set(key, run);
-    await run;
-    return true;
+    markDirty(key, { ...options, full: true });
+    return flush(key);
   }
 
   /** 把所有脏的写掉。写的过程中又有新改动的话，最多再补两轮。 */
   async function flushAll({ rounds = 3 } = {}) {
     let written = 0;
     for (let round = 0; round < rounds && dirty.size > 0; round += 1) {
-      for (const key of [...dirty]) {
+      for (const key of [...dirty.keys()]) {
         if (await flush(key)) written += 1;
       }
     }
@@ -232,21 +262,18 @@ export function createLiveDocs({
   function status() {
     return {
       documents: docs.size,
-      dirty: [...dirty],
+      dirty: [...dirty.keys()],
       dirtyCount: dirty.size,
-      writing: [...writing.keys()],
       lastFlushAt,
       lastError,
-      flushIntervalMs: flushEvery,
+      writeCount,
     };
   }
 
   function stop() {
     stopped = true;
-    if (tickTimer) clearInterval(tickTimer);
-    if (urgentTimer) clearTimeout(urgentTimer);
-    tickTimer = null;
-    urgentTimer = null;
+    if (retryTimer) clearInterval(retryTimer);
+    retryTimer = null;
   }
 
   return {
@@ -257,6 +284,7 @@ export function createLiveDocs({
     metaOf,
     entries,
     touch,
+    remove,
     replace,
     flush,
     flushAll,

@@ -40,6 +40,7 @@ import {
 } from './store.mjs';
 import { createLiveDocs } from './live-docs.mjs';
 import {
+  applyDelta,
   counts,
   createWriter,
   inTransaction,
@@ -191,7 +192,15 @@ function createTestDocs(initial = {}) {
       doc.records = records;
       if (meta) doc.meta = meta;
     },
-    touch() {},
+    // 测试替身不落盘，只记住「谁被标脏了」——要断言内容直接看数组
+    touched: [],
+    removed: [],
+    touch(key, options = {}) {
+      this.touched.push({ key, ...options });
+    },
+    remove(key, pid) {
+      this.removed.push({ key, pid: String(pid) });
+    },
   };
 }
 
@@ -1435,91 +1444,87 @@ console.log('\n内存文档层 —— 落盘时机\n');
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-await test('手动改动防抖后落盘，连点合并成一次', async () => {
-  const dir = path.join(tempRoot, 'live-urgent');
-  const filePath = path.join(dir, 'bookmarks.json');
-  const docs = createLiveDocs({ urgentDelayMs: 20, flushIntervalMs: 60_000 });
-  docs.register('illustPublic', {
-    filePath,
-    records: [{ id: 1, pid: '1', title: '甲' }],
-    meta: { kind: '插画（公开）' },
+await test('改完立刻写，只写改动的那一条', async () => {
+  const calls = [];
+  const docs = createLiveDocs({ save: (key, payload) => calls.push({ key, ...payload }) });
+  docs.register('illustPublic', { records: [{ id: 1, pid: '1', title: '甲' }] });
+
+  const record = docs.recordsOf('illustPublic')[0];
+  record.title = '乙';
+  await docs.touch('illustPublic', { record });
+
+  assert.equal(calls.length, 1, '数据库单行写是微秒级，没有攒批的理由');
+  assert.deepEqual([...calls[0].pids], ['1'], '只写改动的那一条，不是整份');
+  assert.equal(calls[0].records[0].title, '乙', '写下去的应当是此刻内存里的值');
+  assert.equal(docs.status().dirtyCount, 0, '写完就不该还脏着');
+  docs.stop();
+});
+
+await test('不说改哪条就是整份重写', async () => {
+  const calls = [];
+  const docs = createLiveDocs({ save: (key, payload) => calls.push(payload) });
+  docs.register('illustPublic', { records: [{ id: 1, pid: '1' }] });
+
+  await docs.touch('illustPublic');
+  assert.equal(calls[0].pids, null, 'pids 为 null 表示整份写');
+  docs.stop();
+});
+
+await test('删一条只记删除，不重写整份', async () => {
+  const calls = [];
+  const docs = createLiveDocs({ save: (key, payload) => calls.push(payload) });
+  docs.register('illustPublic', { records: [{ id: 1, pid: '1' }] });
+
+  await docs.remove('illustPublic', '1');
+  assert.deepEqual([...calls[0].deleted], ['1']);
+  assert.equal(calls[0].pids.size, 0, '搬走一条不该顺手重写一遍全部');
+  docs.stop();
+});
+
+await test('同一份数据的两次写不会交叉', async () => {
+  const seen = [];
+  let active = 0;
+  const docs = createLiveDocs({
+    save: async (key, payload) => {
+      active += 1;
+      assert.equal(active, 1, '同一份数据不能两路同时写，否则后发的会被先发的盖掉');
+      seen.push(payload.pids === null ? 'full' : [...payload.pids].sort().join(','));
+      await wait(5);
+      active -= 1;
+    },
   });
+  docs.register('illustPublic', { records: [{ pid: '1' }, { pid: '2' }] });
 
-  // 连续三次改动，只该写一次 —— 写盘是「取这一刻的快照」，不是排队三次
-  docs.recordsOf('illustPublic')[0].title = '乙';
-  docs.touch('illustPublic');
-  docs.recordsOf('illustPublic')[0].title = '丙';
-  docs.touch('illustPublic');
-  docs.recordsOf('illustPublic')[0].title = '丁';
-  docs.touch('illustPublic');
+  const a = docs.touch('illustPublic', { pid: '1' });
+  const b = docs.touch('illustPublic', { pid: '2' });
+  await Promise.all([a, b]);
 
-  assert.equal(docs.status().dirtyCount, 1, '标脏后应当有待写文件');
-  await wait(80);
-
-  const doc = await readDocument(filePath);
-  assert.equal(doc.records[0].title, '丁', '写下去的应当是最后一次的值');
-  assert.equal(docs.status().dirtyCount, 0, '写完之后不该还脏着');
-  assert.equal(doc.meta.kind, '插画（公开）', '文件头要跟着写回去');
+  assert.ok(seen.length >= 1, '总得写出去');
+  assert.equal(docs.status().dirtyCount, 0);
   docs.stop();
 });
 
-await test('批量改动不占手动通道，等定时器才写', async () => {
-  const dir = path.join(tempRoot, 'live-batch');
-  const filePath = path.join(dir, 'bookmarks.json');
-  const docs = createLiveDocs({ urgentDelayMs: 10, flushIntervalMs: 60_000 });
-  docs.register('illustPublic', { filePath, records: [{ id: 1, pid: '1', title: '甲' }], meta: {} });
-
-  docs.recordsOf('illustPublic')[0].title = '乙';
-  docs.touch('illustPublic', { urgent: false });
-
-  await wait(60);
-  await assert.rejects(fs.readFile(filePath, 'utf8'), '批量改动不该走 1 秒通道');
-
-  assert.equal(await docs.flushAll(), 1, 'flushAll 应当把它写下去');
-  const doc = await readDocument(filePath);
-  assert.equal(doc.records[0].title, '乙');
-  docs.stop();
-});
-
-await test('只写脏的那个文件，别的不碰', async () => {
-  const dir = path.join(tempRoot, 'live-scope');
-  const publicFile = path.join(dir, 'public.json');
-  const privateFile = path.join(dir, 'private.json');
-  const docs = createLiveDocs({ urgentDelayMs: 5, flushIntervalMs: 60_000 });
-  docs.register('illustPublic', { filePath: publicFile, records: [{ id: 1, pid: '1' }], meta: {} });
-  docs.register('illustPrivate', { filePath: privateFile, records: [{ id: 1, pid: '2' }], meta: {} });
-
-  docs.touch('illustPublic');
-  await wait(40);
-
-  assert.deepEqual(docs.status().dirty, [], '写完就没有脏文件了');
-  await assert.rejects(fs.readFile(privateFile, 'utf8'), '没改过的文件不该被动过');
-  assert.deepEqual((await readDocument(publicFile)).records.map((r) => r.pid), ['1']);
-  docs.stop();
-});
-
-await test('写盘失败时保留脏标记，并把原因记下来', async () => {
-  const dir = path.join(tempRoot, 'live-fail');
-  // 建一个同名目录：往目录路径写文件必然失败，用来模拟磁盘写入出错
-  const blocked = path.join(dir, 'blocked.json');
-  await fs.mkdir(blocked, { recursive: true });
-
+await test('写失败时保留脏标记，并靠定时器重试', async () => {
+  let attempts = 0;
   const errors = [];
   const docs = createLiveDocs({
-    urgentDelayMs: 0,
-    flushIntervalMs: 60_000,
+    save: () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('库被别的进程锁着');
+    },
+    retryIntervalMs: 15,
     onError: (event) => errors.push(event),
   });
-  docs.register('illustPublic', { filePath: blocked, records: [{ id: 1, pid: '1' }], meta: {} });
+  docs.register('illustPublic', { records: [{ pid: '1' }] });
 
-  docs.touch('illustPublic');
-  await docs.flush('illustPublic');
-
-  const status = docs.status();
-  assert.equal(status.dirtyCount, 1, '写失败了不能把脏标记清掉，否则这份改动永远丢了');
-  assert.ok(status.lastError, '要能查到错误，界面靠它提示');
-  assert.match(status.lastError.filePath, /blocked\.json/);
+  await docs.touch('illustPublic', { record: { pid: '1' } });
+  assert.equal(docs.status().dirtyCount, 1, '写失败了不能把脏标记清掉，否则这份改动永远丢了');
+  assert.match(docs.status().lastError.message, /锁着/);
   assert.equal(errors.length, 1, 'onError 应当被调用一次');
+
+  await wait(80);
+  assert.ok(attempts >= 2, '定时器应当再试一次');
+  assert.equal(docs.status().dirtyCount, 0, '重试成功后就不脏了');
   docs.stop();
 });
 
@@ -1655,6 +1660,86 @@ await test('作者名下的作品 pid 直接从作品层反查', () => {
     writer.record({ pid: '3', author_id: '10' }, { account: 'A', source: 'illustPublic' });
   });
   assert.deepEqual(pidsOfArtist(db, '9'), ['1', '2']);
+  db.close();
+});
+
+await test('增量落盘：只写点名的那几条，别的行不动', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', title: '甲' }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '2', title: '乙' }, { account: 'A', source: 'illustPublic' });
+  });
+
+  const records = [
+    { pid: '1', title: '甲改' },
+    { pid: '2', title: '乙' },
+  ];
+  applyDelta(db, {
+    account: 'A',
+    source: 'illustPublic',
+    records,
+    pids: new Set(['1']),
+    deleted: new Set(),
+    writer,
+  });
+
+  assert.equal(db.prepare('SELECT title FROM artworks WHERE pid = ?').get('1').title, '甲改');
+  assert.equal(db.prepare('SELECT title FROM artworks WHERE pid = ?').get('2').title, '乙', '没点名的行不该被碰');
+  db.close();
+});
+
+await test('整份重写：数组里消失的记录跟着从库里消失', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', title: '甲' }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '2', title: '乙' }, { account: 'A', source: 'illustPublic' });
+  });
+
+  // 同步之后只剩一条
+  applyDelta(db, {
+    account: 'A',
+    source: 'illustPublic',
+    records: [{ pid: '2', title: '乙' }],
+    pids: null,
+    deleted: new Set(),
+    writer,
+  });
+
+  const remaining = db.prepare('SELECT pid FROM bookmarks WHERE account = ?').all('A').map((row) => row.pid);
+  assert.deepEqual(remaining, ['2'], '整份重写要把不再存在的记录删掉');
+  assert.equal(counts(db).artworks, 2, '作品层是共用的，删收藏不该把作品信息一起带走');
+  db.close();
+});
+
+await test('公开↔私密搬移：目标写入 + 原来源删除，最后只剩目标那一行', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => writer.record({ pid: '1', title: '甲' }, { account: 'A', source: 'illustPublic' }));
+  db.prepare('SELECT 1').get();
+
+  // writeLocalBookmark 跨来源时的两步：目标写一条、原来源删一条（顺序就是这两步）
+  applyDelta(db, {
+    account: 'A',
+    source: 'illustPrivate',
+    records: [{ pid: '1', title: '甲', source: 'illustPrivate' }],
+    pids: new Set(['1']),
+    deleted: new Set(),
+    writer,
+  });
+  applyDelta(db, {
+    account: 'A',
+    source: 'illustPublic',
+    records: [],
+    pids: new Set(),
+    deleted: new Set(['1']),
+    writer,
+  });
+
+  const row = db.prepare('SELECT source FROM bookmarks WHERE account = ? AND pid = ?').get('A', '1');
+  assert.ok(row, '搬过去的那条不能被删掉 —— 删除要按来源限定');
+  assert.equal(row.source, 'illustPrivate');
   db.close();
 });
 

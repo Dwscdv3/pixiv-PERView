@@ -166,6 +166,17 @@ CREATE TABLE IF NOT EXISTS artist_ratings (
   at        TEXT,
   PRIMARY KEY (account, artist_id)
 ) WITHOUT ROWID;
+
+-- 每个来源的同步账本（老 JSON 的 _meta：最后同步时间、服务端总数）。
+-- 以前写在文件头里，现在没文件头了，改成一张表。
+CREATE TABLE IF NOT EXISTS source_meta (
+  account      TEXT NOT NULL,
+  source       TEXT NOT NULL,
+  kind         TEXT,
+  last_sync    TEXT,
+  source_total INTEGER,
+  PRIMARY KEY (account, source)
+) WITHOUT ROWID;
 `;
 
 /** 数据库文件位置。跨账号共用，所以不在 data/<uid>/ 下面。 */
@@ -355,6 +366,11 @@ export function createWriter(db) {
   const markStmt = db.prepare(upsertSql('bookmarks', BOOKMARK_COLUMNS, ['account', 'pid']));
   const artistStmt = db.prepare(upsertSql('artists', ARTIST_COLUMNS, ['artist_id']));
   const ratingStmt = db.prepare(upsertSql('artist_ratings', RATING_COLUMNS, ['account', 'artist_id']));
+  // 删除必须带上来源：公开↔私密搬移时，「目标写入」和「原来源删除」两条语句
+  // 都会落到同一个 (账号, pid) 上，不带来源的话后执行的删除会把刚写进去的行抹掉。
+  const dropMarkStmt = db.prepare('DELETE FROM bookmarks WHERE account = ? AND pid = ? AND source = ?');
+  const dropSourceStmt = db.prepare('DELETE FROM bookmarks WHERE account = ? AND source = ?');
+  const metaStmt = db.prepare(upsertSql('source_meta', ['account', 'source', 'kind', 'last_sync', 'source_total'], ['account', 'source']));
 
   const pick = (row, columns) => {
     const values = columns.map((column) => (row[column] === undefined ? null : row[column]));
@@ -373,6 +389,27 @@ export function createWriter(db) {
       artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
       markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
     },
+    /** 取消收藏 / 搬到别的来源：只摘用户层那一行，作品层的元数据留着。 */
+    deleteBookmark(account, pid, source) {
+      dropMarkStmt.run(String(account), String(pid), String(source));
+    },
+    /**
+     * 整份重写一个来源（同步合并出新数组时走这里）。
+     *
+     * 先按 (账号, 来源) 删干净再写回去：这样数组里消失的记录自然跟着消失，
+     * 不用再算差集。作品层不动 —— 它是共用的，删收藏不该把作品信息一起带走。
+     */
+    rewriteSource(account, source, records) {
+      dropSourceStmt.run(String(account), String(source));
+      for (const record of records) {
+        artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
+        markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
+      }
+    },
+    sourceMeta(account, source, meta = {}) {
+      metaStmt.run(String(account), String(source), meta.kindLabel ?? meta.kind ?? null,
+        meta.lastSync ?? null, meta.sourceTotal ?? null);
+    },
     artist(artist) {
       const row = {
         artist_id: String(artist.artist_id ?? artist.artistId ?? ''),
@@ -389,6 +426,32 @@ export function createWriter(db) {
       ratingStmt.run(String(account), String(artistId), score ?? null, at ?? null);
     },
   };
+}
+
+/* ── 增量落盘 ─────────────────────────────────────────────────
+ * 内存层标脏之后调这里。两种口径：
+ *   · `pids` 为 null —— 整份重写这个来源（同步合并、标签同步这种说不清改了哪几条的场合）；
+ *   · `pids` 是集合 —— 只写这几条，点一次评分就是一条 UPDATE。
+ * 两种都在一个事务里：写一半崩掉不会留下「收藏改了、作品没改」的半条记录。
+ */
+export function applyDelta(db, { account, source, records, pids, deleted, meta = null, writer = null }) {
+  const w = writer ?? createWriter(db);
+  const owner = String(account);
+
+  return inTransaction(db, () => {
+    if (pids === null) {
+      w.rewriteSource(owner, source, records);
+    } else {
+      for (const pid of pids) {
+        // 从这份数组里找，不用外部索引 —— 刚搬过来的记录索引可能还没重建
+        const record = records.find((item) => String(item.pid) === String(pid));
+        if (!record) continue;
+        w.record(record, { account: owner, source: record.source ?? source });
+      }
+      for (const pid of deleted ?? []) w.deleteBookmark(owner, pid, source);
+    }
+    if (meta) w.sourceMeta(owner, source, meta);
+  });
 }
 
 /* ── 读 ─────────────────────────────────────────────────────── */
@@ -439,6 +502,30 @@ export function loadRecords(db, account, sources = []) {
 
 export function loadArtists(db) {
   return db.prepare('SELECT * FROM artists ORDER BY artist_id').all();
+}
+
+/** 每个来源的同步账本，键是来源名。 */
+export function loadSourceMeta(db, account) {
+  const rows = db
+    .prepare('SELECT source, kind, last_sync, source_total FROM source_meta WHERE account = ?')
+    .all(String(account));
+  const map = new Map();
+  for (const row of rows) {
+    map.set(row.source, {
+      kind: row.kind ?? undefined,
+      lastSync: row.last_sync ?? undefined,
+      sourceTotal: row.source_total ?? undefined,
+    });
+  }
+  return map;
+}
+
+/** 库里出现过的账号。账号库丢了 / 没识别出来时用它兜底，别让界面一片空白。 */
+export function accountsInDb(db) {
+  return db
+    .prepare('SELECT account, COUNT(*) AS c FROM bookmarks GROUP BY account ORDER BY c DESC')
+    .all()
+    .map((row) => row.account);
 }
 
 export function loadRatings(db, account) {

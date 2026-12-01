@@ -513,8 +513,8 @@ function reportSaveState(save) {
   if (error.at === lastSaveErrorAt) return;
   lastSaveErrorAt = error.at;
 
-  const name = String(error.filePath ?? '').split(/[\\/]/).pop() || '数据文件';
-  toast(`没能写进 ${name}：${error.message}　改动还在内存里，会继续重试`, 'err', 6000);
+  const where = String(error.where ?? '').trim();
+  toast(`没能写进 ${where || '数据库'}：${error.message}　改动还在内存里，会继续重试`, 'err', 6000);
 }
 
 /** 复制纯文本。局域网 http 下没有 clipboard API，退回 execCommand 老路子。 */
