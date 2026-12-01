@@ -914,7 +914,11 @@ function formatStamp(iso) {
 function filterDefaultMatches() {
   const savedSources = settings.filterSources ?? [];
   const savedTypes = settings.filterTypes ?? [];
-  if (savedSources.length === 0 && savedTypes.length === 0) return false;
+  // 「没筛」有两种写法：来源一个都没选，或类型全选。两者都等于不限，
+  // 这时候不该显示成「已存默认」，否则星标一直亮着、点下去却是清空。
+  const sourcesAll = savedSources.length === 0;
+  const typesAll = savedTypes.length === 0 || savedTypes.length === FILTER_TYPES.length;
+  if (sourcesAll && typesAll) return false;
   const same = (saved, set) => saved.length === set.size && saved.every((value) => set.has(value));
   return same(savedSources, state.filters.sources) && same(savedTypes, state.filters.types);
 }
@@ -937,7 +941,8 @@ function saveFilterDefault() {
 
   const sources = [...state.filters.sources];
   const types = [...state.filters.types];
-  const isAll = sources.length === FILTER_SOURCES.length && types.length === FILTER_TYPES.length;
+  // 来源不限 = 一个都没选（二选一里两个都不选）；类型全选也等于不限
+  const isAll = sources.length === 0 && (types.length === 0 || types.length === FILTER_TYPES.length);
   settings.filterSources = isAll ? [] : sources;
   settings.filterTypes = isAll ? [] : types;
   saveSettings();
