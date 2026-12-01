@@ -97,32 +97,35 @@ export function buildChannels(config, filters = {}) {
  * @param {object} options
  * @param {object} options.entry 通道（buildChannels 里的一项）
  * @param {object} options.config 完整配置
- * @param {string} options.filePath 该通道的数据文件
+ * @param {object[]} options.records 这个通道在内存里的记录数组
  * @param {boolean} [options.full] 全量同步
  * @param {boolean} [options.rebuildTags] 强制重建标签缓存
  * @param {number} [options.sourceTotal] 该通道收藏总数（写进 meta）
  * @param {object} [options.result] syncKind 的返回值，增量模式要用其中的 added
  * @param {object} options.guard 守卫，用来按请求数记账
  * @param {(text: string) => void} [options.log] 进度输出
+ * @param {(meta: object) => void} [options.commit] 标签有变化时标脏，meta 要写进文件头
  */
 export async function syncTagsForChannel(
   client,
   {
     entry,
     config,
-    filePath,
+    records,
     full = false,
     rebuildTags = false,
     sourceTotal,
     result,
     guard,
     log = () => {},
+    commit = () => {},
     // 可选：每条标签检查前的回调，调用方可以在这里抛异常来中断（查看器用它响应「停止」）
     onTagProgress,
   },
 ) {
   const meta = {
-    kindLabel: entry.label,
+    // 字段名与 _meta.kind 一致，内存层拿到就能直接写进文件头
+    kind: entry.label,
     lastSync: new Date().toISOString().replace('T', ' ').slice(0, 19),
     sourceTotal: sourceTotal || undefined,
   };
@@ -138,10 +141,10 @@ export async function syncTagsForChannel(
     }
 
     const stats = await refreshBookmarkTags(client, {
-      filePath,
+      records,
       kind: entry.kind,
       pids,
-      meta,
+      commit: () => commit(meta),
       onProgress: async (event) => {
         // 先给调用方一次机会：查看器在这里检查「用户点了停止」，抛异常就能中断。
         // 没有这一步的话，标签阶段点停止是没反应的 —— 每条都要等两秒，几十条就是一分多钟。
@@ -198,7 +201,7 @@ export async function syncTagsForChannel(
     log(`    收藏标签：扫描 ${stats.scannedTags} 个标签 / ${stats.requests} 次请求，映射 ${stats.mapped} 个作品`);
   }
 
-  const changed = await applyBookmarkTags(filePath, map, meta);
+  const changed = await applyBookmarkTags(records, map, { commit: () => commit(meta) });
 
   if (changed > 0) {
     log(`    收藏标签：${changed} 条记录已更新`);

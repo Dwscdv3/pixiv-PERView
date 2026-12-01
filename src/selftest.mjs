@@ -35,9 +35,9 @@ import {
   serialize,
   sortRecords,
   sweepTempFiles,
-  withDataWriteLock,
   writeRecords,
 } from './store.mjs';
+import { createLiveDocs } from './live-docs.mjs';
 import { normalizeTags, parseEditorPage, writeLocalBookmark } from './bookmark-edit.mjs';
 import { applyRating, findRating, parseRatingTag, stripRating } from './rating.mjs';
 import { keepPreviousMeta, syncKind, SyncAbort } from './sync.mjs';
@@ -148,12 +148,51 @@ const baseOptions = {
   kind: 'illust',
   visibility: 'public',
   label: '插画',
-  filePath: tempFile,
   limit: 20,
   full: false,
   dryRun: false,
   maxPages: 0,
 };
+
+/**
+ * 内存文档的测试替身，接口与 src/live-docs.mjs 一致。
+ *
+ * 运行时同步和编辑都只改内存，落盘是另一件事 —— 所以这里也不必写文件：
+ * 断言直接看内存里的数组，正是界面上看到的那一份。
+ */
+function createTestDocs(initial = {}) {
+  const store = new Map();
+  for (const [key, value] of Object.entries(initial)) {
+    store.set(key, { key, records: value.records ?? [], meta: value.meta ?? {} });
+  }
+
+  return {
+    has: (key) => store.has(key),
+    recordsOf: (key) => store.get(key)?.records ?? null,
+    metaOf: (key) => store.get(key)?.meta ?? null,
+    entries: () => [...store.values()],
+    register(key, { records = [], meta = {} } = {}) {
+      store.set(key, { key, records, meta });
+    },
+    replace(key, records, meta) {
+      const doc = store.get(key);
+      if (!doc) throw new Error(`内存里没有 ${key} 这份文档`);
+      doc.records = records;
+      if (meta) doc.meta = meta;
+    },
+    touch() {},
+  };
+}
+
+/** 跑一次 syncKind：records 取当前内存数组，commit 之后换上新数组。 */
+function runSync(client, docs, key, extra = {}) {
+  return syncKind(client, {
+    ...baseOptions,
+    records: docs.recordsOf(key),
+    commit: (records, meta) => docs.replace(key, records, meta),
+    ...extra,
+  });
+}
 
 console.log('store —— JSON 格式\n');
 
@@ -274,16 +313,13 @@ await test('空文件解析为空记录', () => {
 console.log('\nsync —— 序号、增量与安全阀\n');
 
 const serverIds = Array.from({ length: 100 }, (_, i) => 200 - i); // 200..101，index 0 最新
+const syncDocs = createTestDocs({ illustPublic: {} });
 
 await test('首次全量：id 从 1 开始，最旧的作品拿到 1 号', async () => {
-  const result = await syncKind(makeFakeServer(serverIds), {
-    ...baseOptions,
-    filePath: tempFile,
-    full: true,
-  });
+  const result = await runSync(makeFakeServer(serverIds), syncDocs, 'illustPublic', { full: true });
   assert.equal(result.added.length, 100);
 
-  const records = await readRecords(tempFile);
+  const records = syncDocs.recordsOf('illustPublic');
   assert.equal(records.length, 100);
 
   const oldest = records.find((r) => r.pid === '101');
@@ -294,7 +330,7 @@ await test('首次全量：id 从 1 开始，最旧的作品拿到 1 号', async
 
 await test('二次增量：连续两页全已知就停止，不发多余请求', async () => {
   const fresh = makeFakeServer(serverIds);
-  const result = await syncKind(fresh, { ...baseOptions, filePath: tempFile });
+  const result = await runSync(fresh, syncDocs, 'illustPublic', {});
   assert.equal(result.added.length, 0);
   assert.equal(fresh.calls, 2, `应该只请求 2 页，实际 ${fresh.calls} 页`);
   assert.match(result.stoppedReason, /追平/);
@@ -302,39 +338,33 @@ await test('二次增量：连续两页全已知就停止，不发多余请求',
 
 await test('新增收藏的 id 接续在后面，已有记录序号不变', async () => {
   const withNew = makeFakeServer([300, 299, 298, ...serverIds]);
-  const result = await syncKind(withNew, { ...baseOptions, filePath: tempFile });
+  const result = await runSync(withNew, syncDocs, 'illustPublic', {});
   assert.equal(result.added.length, 3);
 
-  const records = await readRecords(tempFile);
+  const records = syncDocs.recordsOf('illustPublic');
   assert.equal(records.find((r) => r.pid === '101').id, 1, '最老的仍是 1 号');
   assert.equal(records.find((r) => r.pid === '298').id, 101);
   assert.equal(records.find((r) => r.pid === '300').id, 103, '最新加的是最大序号');
 });
 
 await test('已有记录的 first_seen 不会被后续全量同步覆盖', async () => {
-  const records = await readRecords(tempFile);
-  records.find((r) => r.pid === '200').first_seen = '2020-01-01';
-  await writeRecords(tempFile, records, { lastSync: 'test' });
+  syncDocs.recordsOf('illustPublic').find((r) => r.pid === '200').first_seen = '2020-01-01';
 
-  await syncKind(makeFakeServer([300, 299, 298, ...serverIds]), {
-    ...baseOptions,
-    filePath: tempFile,
-    full: true,
-  });
+  await runSync(makeFakeServer([300, 299, 298, ...serverIds]), syncDocs, 'illustPublic', { full: true });
 
-  const after = await readRecords(tempFile);
+  const after = syncDocs.recordsOf('illustPublic');
   assert.equal(after.find((r) => r.pid === '200').first_seen, '2020-01-01');
   assert.equal(after.length, 103);
 });
 
 await test('全量发现取消收藏时只打 removed 标记，不删除记录', async () => {
   const shrunk = makeFakeServer([300, 299, 298, ...serverIds.slice(0, 95)]);
-  const result = await syncKind(shrunk, { ...baseOptions, filePath: tempFile, full: true });
+  const result = await runSync(shrunk, syncDocs, 'illustPublic', { full: true });
 
   assert.equal(result.removed.length, 5, '应报告 5 条新标记');
   assert.equal(result.localAfter, 103, '记录数不该减少');
 
-  const after = await readRecords(tempFile);
+  const after = syncDocs.recordsOf('illustPublic');
   const marked = after.filter((r) => r.removed === 'yes');
   assert.equal(marked.length, 5);
   assert.ok(
@@ -344,50 +374,44 @@ await test('全量发现取消收藏时只打 removed 标记，不删除记录',
 });
 
 await test('重新收藏会清除 removed 标记，记录数不变', async () => {
-  await syncKind(makeFakeServer([300, 299, 298, ...serverIds]), {
-    ...baseOptions,
-    filePath: tempFile,
-    full: true,
-  });
-  const after = await readRecords(tempFile);
+  await runSync(makeFakeServer([300, 299, 298, ...serverIds]), syncDocs, 'illustPublic', { full: true });
+  const after = syncDocs.recordsOf('illustPublic');
   assert.equal(after.filter((r) => r.removed === 'yes').length, 0);
   assert.equal(after.length, 103);
 });
 
-await test('全量遇到结果异常缩水时中止，且不破坏原文件', async () => {
-  const before = await readRecords(tempFile);
+await test('全量遇到结果异常缩水时中止，且内存一点都不改', async () => {
+  const before = [...syncDocs.recordsOf('illustPublic')];
   const collapsed = makeFakeServer(serverIds.slice(0, 5));
 
   let aborted = false;
   try {
-    await syncKind(collapsed, { ...baseOptions, filePath: tempFile, full: true });
+    await runSync(collapsed, syncDocs, 'illustPublic', { full: true });
   } catch (err) {
     aborted = err instanceof SyncAbort;
   }
 
   assert.ok(aborted, '应该抛出 SyncAbort');
-  assert.deepEqual(await readRecords(tempFile), before, '原文件必须一字不改');
+  assert.deepEqual(syncDocs.recordsOf('illustPublic'), before, '中止时内存不能被动过');
 });
 
-await test('dry-run 不写入文件', async () => {
-  const before = await readRecords(tempFile);
-  await syncKind(makeFakeServer([300, 299, 298, ...serverIds]), {
-    ...baseOptions,
-    filePath: tempFile,
+await test('dry-run 不写入内存', async () => {
+  const before = [...syncDocs.recordsOf('illustPublic')];
+  await runSync(makeFakeServer([300, 299, 298, ...serverIds]), syncDocs, 'illustPublic', {
     full: true,
     dryRun: true,
   });
-  assert.deepEqual(await readRecords(tempFile), before);
+  assert.deepEqual(syncDocs.recordsOf('illustPublic'), before);
 });
 
 await test('本地被 --max-pages 截断后，增量能自愈补全而不是误判追平', async () => {
-  const partialFile = path.join(tempRoot, 'partial.json');
+  const partialDocs = createTestDocs({ illustPublic: {} });
 
-  await syncKind(makeFakeServer(serverIds), { ...baseOptions, filePath: partialFile, maxPages: 1 });
-  assert.equal((await readRecords(partialFile)).length, 20);
+  await runSync(makeFakeServer(serverIds), partialDocs, 'illustPublic', { maxPages: 1 });
+  assert.equal(partialDocs.recordsOf('illustPublic').length, 20);
 
   const srv = makeFakeServer(serverIds);
-  const result = await syncKind(srv, { ...baseOptions, filePath: partialFile });
+  const result = await runSync(srv, partialDocs, 'illustPublic', {});
   assert.equal(result.localAfter, 100, '应该补齐到 100 条');
   assert.equal(srv.calls, 5, `应该翻 5 页，实际 ${srv.calls} 页`);
 });
@@ -415,35 +439,32 @@ await test('增量误判追平（本地缺尾部）时提示总账对不上', as
   // 于是下次增量在第二页就停了，尾部 40 条再也补不上 ——
   // 这正是「收藏改了可见性、位置留在列表中间」那类洞的形状。
   const bigIds = Array.from({ length: 1000 }, (_, i) => 5000 - i);
-  const gapFile = path.join(tempRoot, 'gap.json');
+  const gapDocs = createTestDocs({ illustPublic: {} });
 
-  const first = await syncKind(makeFakeServer(bigIds), { ...baseOptions, filePath: gapFile, maxPages: 48 });
+  const first = await runSync(makeFakeServer(bigIds), gapDocs, 'illustPublic', { maxPages: 48 });
   assert.equal(first.localAfter, 960, '截断后应只落 960 条');
 
-  const result = await syncKind(makeFakeServer(bigIds), { ...baseOptions, filePath: gapFile });
+  const result = await runSync(makeFakeServer(bigIds), gapDocs, 'illustPublic', {});
   assert.equal(result.localAfter, 960, '这次确实没补上');
   assert.ok(result.warning, '应该提示总账对不上');
   assert.match(result.warning, /差 40 条/);
 });
 
 await test('旧数据缺 id 时拒绝增量同步，全量可完成迁移', async () => {
-  const legacyFile = path.join(tempRoot, 'legacy.json');
-  await fs.writeFile(
-    legacyFile,
-    JSON.stringify({ records: [{ pid: '111', title: '旧数据' }] }),
-    'utf8',
-  );
+  const legacyDocs = createTestDocs({
+    illustPublic: { records: [{ pid: '111', title: '旧数据' }] },
+  });
 
   let aborted = false;
   try {
-    await syncKind(makeFakeServer(serverIds), { ...baseOptions, filePath: legacyFile });
+    await runSync(makeFakeServer(serverIds), legacyDocs, 'illustPublic', {});
   } catch (err) {
     aborted = err instanceof SyncAbort;
   }
-  assert.ok(aborted, '应该拒绝并要求先跑 --full');
+  assert.ok(aborted, '应该拒绝并要求先跑全量');
 
-  await syncKind(makeFakeServer(serverIds), { ...baseOptions, filePath: legacyFile, full: true });
-  const migrated = await readRecords(legacyFile);
+  await runSync(makeFakeServer(serverIds), legacyDocs, 'illustPublic', { full: true });
+  const migrated = legacyDocs.recordsOf('illustPublic');
   assert.equal(migrated.filter((r) => Number(r.id) > 0).length, migrated.length);
 });
 
@@ -668,29 +689,26 @@ await test('收藏标签整理：去重、过滤默认分类、超限报错', ()
 });
 
 await test('编辑落盘：同文件改标签不动 id，跨文件按目标 max+1 编号', async () => {
-  const files = {
-    illustPublic: path.join(tempRoot, 'edit-illust.json'),
-    illustPrivate: path.join(tempRoot, 'edit-illust-private.json'),
-    novelPublic: path.join(tempRoot, 'edit-novel.json'),
-    novelPrivate: path.join(tempRoot, 'edit-novel-private.json'),
-  };
-  const meta = { kindLabel: '插画/漫画（公开）', lastSync: '2026-11-01 00:00:00', sourceTotal: 42 };
-
-  await writeRecords(
-    files.illustPublic,
-    [
-      { id: 3, pid: '111', type: 'illust', title: 'A', bookmark_tags: ['旧'], private_bookmark: 'no' },
-      { id: 7, pid: '222', type: 'illust', title: 'B', private_bookmark: 'no' },
-    ],
-    meta,
-  );
-  await writeRecords(files.illustPrivate, [
-    { id: 9, pid: '111', type: 'illust', title: 'A', removed: 'yes', private_bookmark: 'yes', first_seen: '2025-12-01' },
-  ]);
+  const docs = createTestDocs({
+    illustPublic: {
+      records: [
+        { id: 3, pid: '111', type: 'illust', title: 'A', bookmark_tags: ['旧'], private_bookmark: 'no' },
+        { id: 7, pid: '222', type: 'illust', title: 'B', private_bookmark: 'no' },
+      ],
+      meta: { kind: '插画/漫画（公开）', lastSync: '2026-11-01 00:00:00', sourceTotal: 42 },
+    },
+    illustPrivate: {
+      records: [
+        { id: 9, pid: '111', type: 'illust', title: 'A', removed: 'yes', private_bookmark: 'yes', first_seen: '2025-12-01' },
+      ],
+    },
+    novelPublic: {},
+    novelPrivate: {},
+  });
 
   // 同文件：只改标签，id 与 _meta 都不该动
   await writeLocalBookmark({
-    files,
+    docs,
     kind: 'illust',
     pid: '111',
     tags: ['新', '标签'],
@@ -698,13 +716,14 @@ await test('编辑落盘：同文件改标签不动 id，跨文件按目标 max+
     source: 'illustPublic',
   });
 
-  let pub = await readRecords(files.illustPublic);
+  let pub = docs.recordsOf('illustPublic');
   assert.equal(pub.find((r) => r.pid === '111').id, 3);
   assert.deepEqual(pub.find((r) => r.pid === '111').bookmark_tags, ['新', '标签']);
+  assert.equal(docs.metaOf('illustPublic').sourceTotal, 42, '改字段不该动文件头');
 
   // 跨文件：私密侧还留着这条作品的「已取消」旧记录，应当复活它并沿用 id / first_seen
   const moved = await writeLocalBookmark({
-    files,
+    docs,
     kind: 'illust',
     pid: '111',
     tags: ['新'],
@@ -712,8 +731,8 @@ await test('编辑落盘：同文件改标签不动 id，跨文件按目标 max+
     source: 'illustPublic',
   });
 
-  pub = await readRecords(files.illustPublic);
-  const priv = await readRecords(files.illustPrivate);
+  pub = docs.recordsOf('illustPublic');
+  const priv = docs.recordsOf('illustPrivate');
   const revived = priv.filter((r) => r.pid === '111');
 
   assert.equal(moved.moved, true);
@@ -723,17 +742,18 @@ await test('编辑落盘：同文件改标签不动 id，跨文件按目标 max+
   assert.equal(revived[0].id, 9, '应当沿用旧记录的 id');
   assert.equal(revived[0].removed, undefined, '重新收藏后要清掉 removed');
   assert.equal(revived[0].first_seen, '2025-12-01');
+  assert.equal(revived[0].source, 'illustPrivate', '搬移后来源标记要跟着改');
 
   // 再搬回公开：目标里没有记录，编号接在末尾
   const back = await writeLocalBookmark({
-    files,
+    docs,
     kind: 'illust',
     pid: '111',
     tags: [],
     isPrivate: false,
     source: 'illustPrivate',
   });
-  pub = await readRecords(files.illustPublic);
+  pub = docs.recordsOf('illustPublic');
   const record = pub.find((r) => r.pid === '111');
 
   assert.equal(back.moved, true);
@@ -1351,40 +1371,7 @@ await test('账号：旧版平铺数据迁移到 data/<uid>/，共用文件不�
   assert.equal(again.remaining, 0);
 });
 
-console.log('\n数据文件写入 —— 并发\n');
-
-await test('并发「读改写」：两处改动都在，文件结构完好', async () => {
-  const file = path.join(tempRoot, 'concurrent.json');
-  await writeRecords(
-    file,
-    [
-      { id: 1, pid: '1', type: 'illust', title: 'A' },
-      { id: 2, pid: '2', type: 'illust', title: 'B' },
-    ],
-    { lastSync: 'before' },
-  );
-
-  // 模拟真实场景：两路各自「重读文件 → 改一个字段 → 写回」
-  const update = (pid, field, value) =>
-    withDataWriteLock(async () => {
-      const doc = await readDocument(file);
-      const record = doc.records.find((item) => String(item.pid) === pid);
-      record[field] = value;
-      await writeRecords(file, doc.records, doc.meta);
-    });
-
-  await Promise.all([
-    update('1', 'description', '甲写的简介'),
-    update('2', 'description', '乙写的简介'),
-    update('1', 'title_trans', '第一件作品的译文'),
-  ]);
-
-  const doc = await readDocument(file);
-  assert.equal(doc.records.length, 2, '不该多出重复记录');
-  assert.equal(doc.records.find((r) => r.pid === '1').description, '甲写的简介');
-  assert.equal(doc.records.find((r) => r.pid === '1').title_trans, '第一件作品的译文');
-  assert.equal(doc.records.find((r) => r.pid === '2').description, '乙写的简介');
-});
+console.log('\n数据文件写入 —— 原子写\n');
 
 await test('并发写同一路径不会把 JSON 写坏，且不留临时文件', async () => {
   const file = path.join(tempRoot, 'raw-concurrent.json');
@@ -1404,7 +1391,11 @@ await test('并发写同一路径不会把 JSON 写坏，且不留临时文件',
   const doc = parse(text); // 结构坏了这里会抛「多余的字符」
   assert.ok(doc.records.length === 400 || doc.records.length === 399, '应当是完整的两份之一');
 
-  const leftovers = (await fs.readdir(tempRoot)).filter((name) => name.endsWith('.tmp'));
+  // 只看这个文件自己的临时文件：同一个临时目录里别的用例也在写，扫全目录会误报
+  const prefix = path.basename(file);
+  const leftovers = (await fs.readdir(tempRoot)).filter(
+    (name) => name.startsWith(prefix) && name.endsWith('.tmp'),
+  );
   assert.deepEqual(leftovers, [], `不该留下临时文件：${leftovers.join(', ')}`);
 });
 
@@ -1427,6 +1418,98 @@ await test('遗留临时文件只清旧的，不碰新写的', async () => {
 
   assert.equal(removed.length, 2, '一小时以前的两份应当被清掉');
   assert.deepEqual(left, [path.basename(newFile)], '刚写的这份必须留着，可能是别的进程正在写');
+});
+
+console.log('\n内存文档层 —— 落盘时机\n');
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+await test('手动改动防抖后落盘，连点合并成一次', async () => {
+  const dir = path.join(tempRoot, 'live-urgent');
+  const filePath = path.join(dir, 'bookmarks.json');
+  const docs = createLiveDocs({ urgentDelayMs: 20, flushIntervalMs: 60_000 });
+  docs.register('illustPublic', {
+    filePath,
+    records: [{ id: 1, pid: '1', title: '甲' }],
+    meta: { kind: '插画（公开）' },
+  });
+
+  // 连续三次改动，只该写一次 —— 写盘是「取这一刻的快照」，不是排队三次
+  docs.recordsOf('illustPublic')[0].title = '乙';
+  docs.touch('illustPublic');
+  docs.recordsOf('illustPublic')[0].title = '丙';
+  docs.touch('illustPublic');
+  docs.recordsOf('illustPublic')[0].title = '丁';
+  docs.touch('illustPublic');
+
+  assert.equal(docs.status().dirtyCount, 1, '标脏后应当有待写文件');
+  await wait(80);
+
+  const doc = await readDocument(filePath);
+  assert.equal(doc.records[0].title, '丁', '写下去的应当是最后一次的值');
+  assert.equal(docs.status().dirtyCount, 0, '写完之后不该还脏着');
+  assert.equal(doc.meta.kind, '插画（公开）', '文件头要跟着写回去');
+  docs.stop();
+});
+
+await test('批量改动不占手动通道，等定时器才写', async () => {
+  const dir = path.join(tempRoot, 'live-batch');
+  const filePath = path.join(dir, 'bookmarks.json');
+  const docs = createLiveDocs({ urgentDelayMs: 10, flushIntervalMs: 60_000 });
+  docs.register('illustPublic', { filePath, records: [{ id: 1, pid: '1', title: '甲' }], meta: {} });
+
+  docs.recordsOf('illustPublic')[0].title = '乙';
+  docs.touch('illustPublic', { urgent: false });
+
+  await wait(60);
+  await assert.rejects(fs.readFile(filePath, 'utf8'), '批量改动不该走 1 秒通道');
+
+  assert.equal(await docs.flushAll(), 1, 'flushAll 应当把它写下去');
+  const doc = await readDocument(filePath);
+  assert.equal(doc.records[0].title, '乙');
+  docs.stop();
+});
+
+await test('只写脏的那个文件，别的不碰', async () => {
+  const dir = path.join(tempRoot, 'live-scope');
+  const publicFile = path.join(dir, 'public.json');
+  const privateFile = path.join(dir, 'private.json');
+  const docs = createLiveDocs({ urgentDelayMs: 5, flushIntervalMs: 60_000 });
+  docs.register('illustPublic', { filePath: publicFile, records: [{ id: 1, pid: '1' }], meta: {} });
+  docs.register('illustPrivate', { filePath: privateFile, records: [{ id: 1, pid: '2' }], meta: {} });
+
+  docs.touch('illustPublic');
+  await wait(40);
+
+  assert.deepEqual(docs.status().dirty, [], '写完就没有脏文件了');
+  await assert.rejects(fs.readFile(privateFile, 'utf8'), '没改过的文件不该被动过');
+  assert.deepEqual((await readDocument(publicFile)).records.map((r) => r.pid), ['1']);
+  docs.stop();
+});
+
+await test('写盘失败时保留脏标记，并把原因记下来', async () => {
+  const dir = path.join(tempRoot, 'live-fail');
+  // 建一个同名目录：往目录路径写文件必然失败，用来模拟磁盘写入出错
+  const blocked = path.join(dir, 'blocked.json');
+  await fs.mkdir(blocked, { recursive: true });
+
+  const errors = [];
+  const docs = createLiveDocs({
+    urgentDelayMs: 0,
+    flushIntervalMs: 60_000,
+    onError: (event) => errors.push(event),
+  });
+  docs.register('illustPublic', { filePath: blocked, records: [{ id: 1, pid: '1' }], meta: {} });
+
+  docs.touch('illustPublic');
+  await docs.flush('illustPublic');
+
+  const status = docs.status();
+  assert.equal(status.dirtyCount, 1, '写失败了不能把脏标记清掉，否则这份改动永远丢了');
+  assert.ok(status.lastError, '要能查到错误，界面靠它提示');
+  assert.match(status.lastError.filePath, /blocked\.json/);
+  assert.equal(errors.length, 1, 'onError 应当被调用一次');
+  docs.stop();
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

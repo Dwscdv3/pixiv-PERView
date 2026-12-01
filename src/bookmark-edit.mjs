@@ -33,7 +33,6 @@
  * 不会重置收藏时间。所以跨文件搬迁时只能把记录排到目标文件末尾（id = max+1），
  * 本地顺序会与网站上的真实顺序有偏差 —— 服务端不返回收藏时间戳，没有更好的办法。
  */
-import { readDocument, withDataWriteLock, writeRecords } from './store.mjs';
 import { decodeHtmlEntities } from './html-text.mjs';
 import { applyRating, findRating } from './rating.mjs';
 
@@ -200,12 +199,6 @@ export function sourceKeyOf(kind, isPrivate) {
   return isPrivate ? 'illustPrivate' : 'illustPublic';
 }
 
-/** 只保留 _meta 里会被重新序列化的三项，其余原样不动。 */
-function metaOf(document) {
-  const meta = document.meta ?? {};
-  return { kindLabel: meta.kind, lastSync: meta.lastSync, sourceTotal: meta.sourceTotal };
-}
-
 function nextId(records) {
   return records.reduce((max, record) => Math.max(max, Number(record.id) || 0), 0) + 1;
 }
@@ -221,35 +214,28 @@ function applyFields(record, { tags, isPrivate }) {
   return record;
 }
 
-async function readDoc(filePath) {
-  return readDocument(filePath);
-}
-
 /**
- * 落盘。返回 { moved, id, source, tags }。
+ * 改本地记录。返回 { moved, id, source, tags, record }。
  *
- * 写顺序是先目标、后来源：万一第二步失败，磁盘上会短暂出现两条同 pid 的记录
- * （重复比丢失好收拾），而不是一条都不剩。
+ * 只动内存：`docs` 是查看器的内存文档层（src/live-docs.mjs），
+ * 改完标脏就行，什么时候落盘由它决定。以前这里是「读文件 → 改 → 整份写回」，
+ * 两路并发时后写的那份会把先写的整份盖掉 —— 对象只有一份之后这个问题就不存在了。
  *
- * 整段读改写走全局写锁：简介/译文批量写回、失效标记也在改同一个文件，
- * 谁都不许把自己的内存快照整份盖到别人刚写好的结果上。
+ * 跨文件搬移时先插目标、后删来源：中间万一抛了，最坏是多一条重复记录，
+ * 不会把这个作品从两边都弄丢。
  */
-export async function writeLocalBookmark(options) {
-  return withDataWriteLock(() => writeLocalBookmarkLocked(options));
-}
-
-async function writeLocalBookmarkLocked({ files, kind, pid, tags, isPrivate, source }) {
+export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, source }) {
   const targetKey = sourceKeyOf(kind, isPrivate);
-  const targetFile = files[targetKey];
-  if (!targetFile) throw new Error(`没有配置 ${targetKey} 的输出文件`);
+  const targetRecords = docs.recordsOf(targetKey);
+  if (!targetRecords) throw new Error(`没有配置 ${targetKey} 的输出文件`);
 
   // 兼容调用方没传 source 的情况：在同类两个文件里找
-  let originKey = source && files[source] ? source : null;
+  let originKey = source && docs.has(source) ? source : null;
   if (!originKey) {
     const candidates = kind === 'novel' ? ['novelPublic', 'novelPrivate'] : ['illustPublic', 'illustPrivate'];
     for (const key of candidates) {
-      const doc = await readDoc(files[key]);
-      if (doc.records.some((record) => String(record.pid) === String(pid))) {
+      const records = docs.recordsOf(key) ?? [];
+      if (records.some((record) => String(record.pid) === String(pid))) {
         originKey = key;
         break;
       }
@@ -258,47 +244,47 @@ async function writeLocalBookmarkLocked({ files, kind, pid, tags, isPrivate, sou
 
   const apply = (record) => {
     applyFields(record, { tags, isPrivate });
+    // 内存里每条都带来源，前端和入队逻辑靠它区分公开/私密。落盘时 FIELD_ORDER
+    // 是白名单，这个字段不会被写进文件。
+    record.source = targetKey;
     return record;
   };
 
   // ── 同一份文件：原地改 ──────────────────────────────
   if (!originKey || originKey === targetKey) {
-    const doc = await readDoc(targetFile);
-    const record = doc.records.find((item) => String(item.pid) === String(pid));
+    const record = targetRecords.find((item) => String(item.pid) === String(pid));
     if (!record) throw new Error('本地没有这条收藏记录，无法写入');
 
     apply(record);
-    await writeRecords(targetFile, doc.records, metaOf(doc));
+    docs.touch(targetKey);
     return { moved: false, id: record.id, source: targetKey, tags: [...tags], record };
   }
 
-  // ── 跨文件：从来源删掉，插进目标 ────────────────────
-  const originFile = files[originKey];
-  const originDoc = await readDoc(originFile);
-  const targetDoc = await readDoc(targetFile);
+  // ── 跨文件：从来源摘掉，放进目标 ────────────────────
+  const originRecords = docs.recordsOf(originKey);
+  const originIndex = originRecords.findIndex((item) => String(item.pid) === String(pid));
+  if (originIndex < 0) throw new Error('本地没有这条收藏记录，无法写入');
 
-  const originRecord = originDoc.records.find((item) => String(item.pid) === String(pid));
-  if (!originRecord) throw new Error('本地没有这条收藏记录，无法写入');
+  // 复制一份再改：来源数组里那条马上要被摘掉，没必要在它身上动刀
+  const updated = apply({ ...originRecords[originIndex] });
+  const existingIndex = targetRecords.findIndex((item) => String(item.pid) === String(pid));
 
-  const existing = targetDoc.records.find((item) => String(item.pid) === String(pid));
-  const updated = apply({ ...originRecord });
-
-  if (existing) {
+  if (existingIndex >= 0) {
     // 目标文件里已有同 pid：沿用它的 id / first_seen，避免同文件出现重复 id
-    updated.id = existing.id;
-    if (existing.first_seen) updated.first_seen = existing.first_seen;
-    // 它可能还带着「已取消」标记，这里被 applyFields 清掉了
+    updated.id = targetRecords[existingIndex].id;
+    if (targetRecords[existingIndex].first_seen) {
+      updated.first_seen = targetRecords[existingIndex].first_seen;
+    }
+    targetRecords[existingIndex] = updated;
   } else {
-    updated.id = nextId(targetDoc.records);
+    updated.id = nextId(targetRecords);
+    targetRecords.push(updated);
   }
 
-  const targetRecords = targetDoc.records.filter((item) => String(item.pid) !== String(pid));
-  targetRecords.push(updated);
-  const originRecords = originDoc.records.filter((item) => String(item.pid) !== String(pid));
+  originRecords.splice(originIndex, 1);
 
-  // 目标先写：失败时最多留下一条重复记录，不会把作品弄丢
-  await writeRecords(targetFile, targetRecords, metaOf(targetDoc));
-  await writeRecords(originFile, originRecords, metaOf(originDoc));
+  docs.touch(targetKey);
+  docs.touch(originKey);
 
   return { moved: true, id: updated.id, source: targetKey, tags: [...tags], record: updated };
 }
@@ -324,7 +310,7 @@ export class BookmarkTagsFullError extends Error {
  */
 async function commitBookmark({
   client,
-  files,
+  docs,
   kind,
   pid,
   tags,
@@ -336,7 +322,7 @@ async function commitBookmark({
   await saveBookmarkToPixiv(client, { kind, pid, tags, isPrivate, token, fast });
 
   // writeLocalBookmark 的返回值里已经带上了 tags，直接透传即可
-  return writeLocalBookmark({ files, kind, pid, tags, isPrivate, source });
+  return writeLocalBookmark({ docs, kind, pid, tags, isPrivate, source });
 }
 
 /**
@@ -350,7 +336,7 @@ async function commitBookmark({
  */
 export async function editBookmark({
   client,
-  files,
+  docs,
   kind,
   pid,
   tags,
@@ -372,7 +358,7 @@ export async function editBookmark({
   }
 
   const run = (useToken) =>
-    commitBookmark({ client, files, kind, pid, tags, isPrivate, source, token: useToken, fast });
+    commitBookmark({ client, docs, kind, pid, tags, isPrivate, source, token: useToken, fast });
 
   try {
     return await run(token);
@@ -399,7 +385,7 @@ export async function editBookmark({
  */
 export async function setBookmarkRating({
   client,
-  files,
+  docs,
   kind,
   pid,
   rating,
@@ -425,7 +411,7 @@ export async function setBookmarkRating({
 
   const result = await commitBookmark({
     client,
-    files,
+    docs,
     kind,
     pid,
     tags,

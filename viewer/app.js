@@ -483,7 +483,7 @@ const COPY_ICON =
 
 let toastTimer = null;
 
-function toast(message, tone = 'ok') {
+function toast(message, tone = 'ok', duration = 1900) {
   const el = els.toast;
   if (!el) return;
   el.textContent = message;
@@ -492,7 +492,29 @@ function toast(message, tone = 'ok') {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.hidden = true;
-  }, 1900);
+  }, duration);
+}
+
+/**
+ * 数据落盘失败的提示。
+ *
+ * 改动先落在内存里，写盘是异步的 —— 所以失败时那次操作早就返回成功了，
+ * 拦不回来。能做的就是把原因说清楚，并且别重复刷屏：同一个错误只提示一次，
+ * 等下一次真的写失败（时间戳变了）再提。
+ */
+let lastSaveErrorAt = 0;
+
+function reportSaveState(save) {
+  const error = save?.lastError;
+  if (!error) {
+    lastSaveErrorAt = 0;
+    return;
+  }
+  if (error.at === lastSaveErrorAt) return;
+  lastSaveErrorAt = error.at;
+
+  const name = String(error.filePath ?? '').split(/[\\/]/).pop() || '数据文件';
+  toast(`没能写进 ${name}：${error.message}　改动还在内存里，会继续重试`, 'err', 6000);
 }
 
 /** 复制纯文本。局域网 http 下没有 clipboard API，退回 execCommand 老路子。 */
@@ -3294,6 +3316,7 @@ async function pollQueue() {
     void refreshMediaStats();
     renderSync(snapshot.sync, snapshot.queue?.pacer);
     applyUnavailable(snapshot.unavailable);
+    reportSaveState(snapshot.save);
 
     // 休息中也要继续轮询，否则横幅上的倒计时会停在原地不动
     const paused = Boolean(snapshot.queue.pacer?.paused);

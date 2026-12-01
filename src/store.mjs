@@ -248,42 +248,21 @@ export async function readRecords(filePath) {
 }
 
 /**
- * 数据文件写入的串行闸门。
- *
- * 「读文件 → 改 → 写回」不是原子操作。两路同时进来时，后写的那份会把先写的改动
- * 整份盖掉 —— 简介/译文批量写回冲掉刚加的评分就是这么发生的（2026-12-01 那次
- * 数据文件末尾多出重复片段，另外半边也是它）。这把锁把整段读改写串起来，
- * 后进来的那次会读到前一次的结果再动手。
- *
- * 用法：所有「读了再写」的地方都包一层 `await withDataWriteLock(async () => { ... })`。
- * 只写不读（比如同步已经拿着合并结果）也该过一遍，至少保证不会两路同时落盘。
- *
- * 边界：只在本进程内有效。命令行和查看器同时跑是两个进程，靠的是下面唯一化之后的
- * 临时文件名 —— 那种情况下不会把文件写坏，但仍可能出现「谁最后写谁赢」。
- */
-let dataWriteTail = Promise.resolve();
-
-export function withDataWriteLock(task) {
-  const run = dataWriteTail.then(task, task);
-  dataWriteTail = run.then(
-    () => {},
-    () => {},
-  );
-  return run;
-}
-
-/**
  * 原子写：先写临时文件再 rename。中途崩溃不会留下半截文件，
  * 这对一个用 git 追踪的备份文件很重要 —— 半个文件会让后续所有 diff 失效。
+ *
+ * 临时文件名必须唯一。以前固定用 `${absolute}.tmp`：两路并发时各自以 `w` 打开
+ * 同一个 inode 从头写，短的那份写完后，长的那份的尾巴留在后面，rename 一发布
+ * 文件末尾就多出一截 —— 看起来像「把最后一条记录重复粘了一遍」。
+ *
+ * 数据文件的写盘时机由 src/live-docs.mjs 安排（内存是唯一真相，这里只负责
+ * 「把一段文本安全地变成文件」）。业界那句「读文件、改、写回」的老问题在那边
+ * 已经不存在了，所以这里不再需要一把全局写锁。
  */
-export async function writeRecords(filePath, records, meta = {}) {
+export async function writeText(filePath, text) {
   const absolute = path.resolve(filePath);
   await fs.mkdir(path.dirname(absolute), { recursive: true });
 
-  const text = serialize(sortRecords(records), meta);
-  // 临时文件名必须唯一。以前固定用 `${absolute}.tmp`：两路并发时各自以 `w` 打开
-  // 同一个 inode 从头写，短的那份写完后，长的那份的尾巴留在后面，rename 一发布
-  // 文件末尾就多出一截 —— 看起来像「把最后一条记录重复粘了一遍」。
   const tempPath = `${absolute}.${process.pid}.${randomUUID()}.tmp`;
 
   try {
@@ -295,6 +274,10 @@ export async function writeRecords(filePath, records, meta = {}) {
   }
 
   return text;
+}
+
+export async function writeRecords(filePath, records, meta = {}) {
+  return writeText(filePath, serialize(sortRecords(records), meta));
 }
 
 /**

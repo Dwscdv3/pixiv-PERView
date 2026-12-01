@@ -37,7 +37,7 @@
  *      排序会彻底错乱。必须先跑一次全量完成迁移。
  */
 import { normalizeIllust, normalizeNovel } from './pixiv.mjs';
-import { diffRecords, readRecords, withDataWriteLock, writeRecords } from './store.mjs';
+import { diffRecords } from './store.mjs';
 import { isPlaceholderText } from './placeholder.mjs';
 
 /**
@@ -144,13 +144,19 @@ function formatDuration(ms) {
 }
 
 /**
- * 拉取一类收藏并合并到本地文件。
+ * 拉取一类收藏并合并到内存记录里。
+ *
+ * @param {object} client PixivClient
+ * @param {object} options
+ * @param {object[]} options.records 这个通道在内存里的记录数组（就地读取当前值）
+ * @param {(records: object[], meta: object) => void} [options.commit] 合并结果写回内存并标脏
  */
 export async function syncKind(client, options) {
   const {
     kind,
     visibility = 'public',
-    filePath,
+    records,
+    commit,
     limit,
     full = false,
     dryRun = false,
@@ -159,7 +165,9 @@ export async function syncKind(client, options) {
     label,
   } = options;
 
-  const existing = await readRecords(filePath);
+  // 内存里的那份就是当前值，不用再读文件。同步要跑几分钟，期间你手动改的记录
+  // 改的是同一批对象，不会被「开始时的快照」盖回去。
+  const existing = Array.isArray(records) ? records : [];
   const knownIds = new Set(existing.map((r) => String(r.pid)));
   const existingById = new Map(existing.map((r) => [String(r.pid), r]));
 
@@ -336,17 +344,16 @@ export async function syncKind(client, options) {
   const changed = diff.changed.filter((item) => item.fields.some((f) => f.key !== 'removed'));
 
   const meta = {
-    kindLabel: `${kind === 'novel' ? '小说' : '插画/漫画'}（${visibility === 'private' ? '私密' : '公开'}）`,
+    // 和 _meta.kind 同一个字段名：内存层直接拿这份覆盖文件头
+    kind: `${kind === 'novel' ? '小说' : '插画/漫画'}（${visibility === 'private' ? '私密' : '公开'}）`,
     lastSync: new Date().toISOString().replace('T', ' ').slice(0, 19),
     sourceTotal: total || undefined,
   };
 
   if (!dryRun) {
-    // 落盘走全局写锁，免得和简介/译文写回同时写同一个文件。
-    // 注意这里拿的是**同步开始时**读到的快照：整段同步要翻页、可能要几分钟，
-    // 期间新抓的简介/译文仍可能被这份快照盖掉 —— 要彻底解决得在锁内重读再按 pid 合并，
-    // 那是另一次改动的范围。锁 + 唯一临时文件至少保证文件不会被写坏。
-    await withDataWriteLock(() => writeRecords(filePath, merged, meta));
+    // 交给内存层：合并结果替换这个通道的记录，标脏之后由定时器落盘。
+    // 这里不需要锁 —— 没有「读文件 → 改 → 写回」这段，就不会有谁盖掉谁的问题。
+    if (commit) commit(merged, meta);
   }
 
   return {

@@ -35,7 +35,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
-import { readDocument, sweepTempFiles, withDataWriteLock, writeRecords } from '../src/store.mjs';
+import { readDocument, sweepTempFiles } from '../src/store.mjs';
+import { createLiveDocs } from '../src/live-docs.mjs';
 import { downloadRecords, downloadSinglePage, detectGone, WorkUnavailableError } from '../src/download.mjs';
 import { PixivClient } from '../src/pixiv.mjs';
 import {
@@ -101,18 +102,6 @@ const SOURCES = [
   { key: 'novelPrivate', file: 'bookmarks-novel-private.json', label: '小说·私密', kind: 'novel' },
 ];
 
-/**
- * 来源键 → 数据文件的绝对路径。写回本地时用，和读入用的是同一份映射。
- *
- * 必须是函数而不是常量：切账号时 state.dataDir 会变，常量会把旧账号的路径
- * 一直焊在闭包里，切过去之后写回的还是上一个账号的文件。
- */
-function dataFiles() {
-  return Object.fromEntries(
-    SOURCES.map((source) => [source.key, path.join(state.dataDir, source.file)]),
-  );
-}
-
 /** 当前账号的标签组文件。 */
 function tagGroupsPath() {
   return path.join(state.dataDir, 'tag-groups.json');
@@ -125,7 +114,8 @@ const state = {
   uid: '',
   dataDir: path.join(ROOT, 'data'),
   accounts: { format: '', current: '', accounts: [], legacyMigrated: false },
-  records: [], // 全部记录，带 source 标记
+  records: [], // 全部记录，带 source 标记（与 docs 里的对象是同一批，不拷贝）
+  docs: null, // 数据文件的内存副本，落盘由它安排，见 src/live-docs.mjs
   byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
   imageIndex: new Map(), // `${pid}` -> { pages: Set<number>, ugoira: bool }
@@ -574,10 +564,38 @@ async function scanImages() {
   return index;
 }
 
-async function loadRecords() {
+/**
+ * 从内存文档重建查询索引。
+ *
+ * 只有「增删记录」之后才需要调它 —— 改字段不用：`state.records` 里放的就是
+ * 文档里那批对象，改哪个字段两边都看得见。这正是内存模型的全部意义。
+ */
+function rebuildRecordIndex() {
   const all = [];
   const counts = new Map();
 
+  for (const doc of state.docs.entries()) {
+    counts.set(doc.key, doc.records.length);
+    all.push(...doc.records);
+  }
+
+  state.records = all;
+  state.bySource = counts;
+  state.byPid = new Map(all.map((record) => [String(record.pid), record]));
+}
+
+/**
+ * 把四份收藏读进内存，交给文档层保管。
+ *
+ * 这里**不拷贝记录**：`state.records` 和 `docs` 里的是同一批对象。
+ * 以前每条都 `{ ...record }` 复制一份，于是内存里有两份值 —— 改了一份，
+ * 另一份还是旧的，写盘时只好再从磁盘读一遍重新对齐。那才是「保存了却看不到」
+ * 和「写回把别人的改动盖掉」的根源。
+ *
+ * 每条记录上挂的 `source` 是内存专用的：序列化按 FIELD_ORDER 白名单走，
+ * 这个字段不会写进文件。
+ */
+async function loadRecords() {
   for (const source of SOURCES) {
     const filePath = path.join(state.dataDir, source.file);
     let document;
@@ -587,15 +605,16 @@ async function loadRecords() {
       console.warn(`读取 ${source.file} 失败: ${err.message}`);
       continue;
     }
-    counts.set(source.key, document.records.length);
-    for (const record of document.records) {
-      all.push({ ...record, source: source.key });
-    }
+
+    for (const record of document.records) record.source = source.key;
+    state.docs.register(source.key, {
+      filePath,
+      records: document.records,
+      meta: document.meta,
+    });
   }
 
-  state.records = all;
-  state.bySource = counts;
-  state.byPid = new Map(all.map((record) => [String(record.pid), record]));
+  rebuildRecordIndex();
 }
 
 async function refreshIndex() {
@@ -620,20 +639,13 @@ function findRecord(pid, source) {
   );
 }
 
-/** 编辑跨文件搬迁后来源计数会变，重算一遍（只动计数，不重读文件）。 */
-function reindexSources() {
-  const counts = new Map();
-  for (const record of state.records) {
-    counts.set(record.source, (counts.get(record.source) ?? 0) + 1);
-  }
-  state.bySource = counts;
-}
-
 /**
  * 收藏编辑的串行闸门。
  *
- * 「写 pixiv → 写本地」不是一个原子操作，两个请求并发跑会互相覆盖
- * 同一个 JSON 文件。这里一次只放一个过去，代价是编辑时要排队，可以接受。
+ * 「读线上编辑页 → 算新标签 → 写 pixiv」不是原子操作：两个请求并发跑时，
+ * 后写的那个会拿它读到的旧标签覆盖前一个刚写上去的。本地文件已经没有这个问题了
+ * （内存里只有一份），但 pixiv 那边有，所以两边都还得一个一个来。
+ * 代价是编辑时要排队，可以接受。
  */
 let bookmarkEditTail = Promise.resolve();
 
@@ -654,17 +666,17 @@ function kindOf(record) {
  * 把写入结果吸收进内存索引，取代原来那条记录。
  * 返回合并后的新对象（界面直接用，不必重新拉列表）。
  */
+/**
+ * 编辑写入成功之后的收尾。
+ *
+ * 记录对象本来就是内存里那一条（writeLocalBookmark 直接改的它），不用再拷贝回来。
+ * 只有公开↔私密这种跨文件搬移会让数组本身发生变化 —— 那时旧对象已经被摘掉，
+ * 查询索引得重建，否则 state.records 里还指着一条哪儿都不在的记录。
+ */
 function absorbEditResult(record, result) {
-  const merged = { ...record, ...result.record, source: result.source };
-  // 空标签在磁盘上是「删字段」，展开运算不会覆盖旧值，得显式清空
-  merged.bookmark_tags = result.record.bookmark_tags ?? [];
-  merged.private_bookmark = /Private$/.test(result.source) ? 'yes' : 'no';
-  delete merged.removed;
-
-  const index = state.records.indexOf(record);
-  if (index >= 0) state.records[index] = merged;
-  reindexSources();
-  return merged;
+  const target = result.record;
+  if (target !== record) rebuildRecordIndex();
+  return target;
 }
 
 /* ── 组内标签批量转换 ────────────────────────────────────────
@@ -738,7 +750,7 @@ function startConversion({ source, target, group, items }) {
         const result = await withBookmarkLock(() =>
           editBookmark({
             client: state.client,
-            files: dataFiles(),
+            docs: state.docs,
             kind: item.kind,
             pid: item.pid,
             tags: item.after,
@@ -2301,29 +2313,16 @@ function noteTouched(pid) {
  * 下载时 pixiv 只回一句「未知错误」，实际是作品被删了。确认之后标进数据文件，
  * 之后任何入队逻辑看到 status: unavailable 就会跳过，不再白试。
  */
-async function markRecordUnavailable(record) {
+function markRecordUnavailable(record) {
   if (record.status === 'unavailable') return;
 
   record.status = 'unavailable';
   state.unavailable.add(String(record.pid));
   queue.failed.delete(String(record.pid));
 
-  const file = dataFiles()[record.source];
-  if (!file) return;
-
-  try {
-    // 和简介写回、评分编辑共用一把写锁：三处都可能落在同一个文件上
-    await withDataWriteLock(async () => {
-      const doc = await readDocument(file);
-      const target = doc.records.find((item) => String(item.pid) === String(record.pid));
-      if (!target) return;
-      target.status = 'unavailable';
-      await writeRecords(file, doc.records, doc.meta);
-    });
-    console.log(`[失效] ${record.pid} 已标为 unavailable（${record.source}）`);
-  } catch (err) {
-    console.error(`[失效] ${record.pid} 写盘失败：${err.message}`);
-  }
+  // 改的就是数据文件在内存里的那一条，标脏之后由内存层写下去
+  if (record.source) state.docs.touch(record.source);
+  console.log(`[失效] ${record.pid} 已标为 unavailable（${record.source}）`);
 }
 
 /* ── 收藏同步（前端） ──────────────────────────────────────
@@ -2393,12 +2392,18 @@ async function runSyncJob(channels, { full, dryRun }) {
       syncJob.serverTotal = 0;
       syncLog(`开始 ${entry.label}`);
 
-      const filePath = path.resolve(ROOT, entry.file);
+      const sourceKey = sourceKeyOf(entry.kind, entry.visibility === 'private');
       const result = await syncKind(state.client, {
         kind: entry.kind,
         visibility: entry.visibility,
         label: entry.label,
-        filePath,
+        records: state.docs.recordsOf(sourceKey),
+        // 合并结果整份替换这份文件的记录：新增/移除都在这时候生效。
+        // dryRun 不会走到这里（syncKind 内部判断）。
+        commit: (records, meta) => {
+          state.docs.replace(sourceKey, records, meta, { urgent: false });
+          rebuildRecordIndex();
+        },
         limit: Number(state.config.pageSize?.[entry.kind] ?? 100),
         full,
         dryRun,
@@ -2433,7 +2438,12 @@ async function runSyncJob(channels, { full, dryRun }) {
         await syncTagsForChannel(state.client, {
           entry,
           config: state.config,
-          filePath,
+          records: state.docs.recordsOf(sourceKey),
+          // 标签是原地改的，这里只需要把文件头的时间戳更新掉再标脏
+          commit: (meta) => {
+            if (meta) Object.assign(state.docs.metaOf(sourceKey) ?? {}, meta);
+            state.docs.touch(sourceKey, { urgent: false });
+          },
           full,
           rebuildTags: false,
           sourceTotal: result.total,
@@ -2471,14 +2481,16 @@ async function runSyncJob(channels, { full, dryRun }) {
   } finally {
     // 无论正常结束还是中断，标签阶段的进度都要清掉，否则界面会一直显示「补抓标签 12/32」
     syncJob.tagProgress = null;
-    // 同步只改磁盘 JSON，内存里还是启动时那一份 —— 不重载就会出现「同步了却看不到」
+    // 不用重载：同步改的就是内存里那一份，界面立刻能看到。
+    // 只把图片索引刷一遍（新收藏的作品可能本来就在本地有图）。
     if (!dryRun) {
       try {
-        await loadRecords();
         await refreshIndex();
-        syncLog(`已重载 ${state.records.length} 条记录`);
+        // 批量任务结束就把这次的结果写下去，不等到下一个落盘周期
+        await state.docs.flushAll();
+        syncLog(`同步完成，共 ${state.records.length} 条记录`);
       } catch (err) {
-        syncLog(`重载失败：${err.message}`);
+        syncLog(`收尾失败：${err.message}`);
       }
     }
     syncJob.running = false;
@@ -3483,10 +3495,11 @@ async function ensureNovel(pid) {
  *
  * 逐个补全要 1.5 万次请求（约 8.5 小时），所以改成按需：你打开哪个作品才抓哪个。
  * 简介是作品数据而不是缓存 —— 它没法从别的字段算出来，丢了就只能重新向 pixiv 要，
- * 所以抓到的值直接写进 data/ 里的记录，不另存一份 .cache。
+ * 所以抓到的值直接写进记录，跟着数据文件一起存。
+ *
+ * 落盘不用在这里操心：改完调一次 docs.touch()，什么时候写由内存层决定
+ * （简介属于「抓来的」，跟着批量任务的节奏走；手动译文才走 1 秒防抖）。
  */
-const pendingDescPids = new Set();
-let descSaveTimer = null;
 
 /** 抓过但确实没有简介的作品（作者没写）。只在内存里记，重启后重新确认一轮。 */
 const descEmpty = new Set();
@@ -3496,83 +3509,6 @@ function hasDescription(pid, record) {
   if (record?.description) return true;
   if (record?.type === 'novel') return true;
   return descEmpty.has(String(pid));
-}
-
-/** 简介改了就攒着，1.5 秒后批量写回，免得每抓一条都重写几 MB 的数据文件。 */
-function queueDescriptionSave(pid) {
-  pendingDescPids.add(String(pid));
-  if (descSaveTimer) return;
-  descSaveTimer = setTimeout(() => {
-    descSaveTimer = null;
-    void flushDescriptionSaves();
-  }, 1500);
-}
-
-/**
- * 把攒下的简介与译文写回 data/。
- *
- * 只动这几个字段，其余字段以文件里的为准 —— 收藏标签的编辑走的是
- * 「读文件 → 改 → 写」，这里若拿内存整份覆盖，会把刚写进去的标签改动冲掉。
- */
-async function flushDescriptionSaves() {
-  const pids = [...pendingDescPids];
-  pendingDescPids.clear();
-  if (pids.length === 0) return;
-
-  // 简介和译文都挂在这条队列上：两者都是「抓一次就该落盘」的作品数据
-  const SYNC_FIELDS = ['description', 'title_trans', 'desc_trans', 'trans_hash', 'trans_at', 'trans_model'];
-
-  // 按来源分组，一个文件只读写一遍
-  const bySource = new Map();
-  for (const pid of pids) {
-    const record = state.byPid.get(pid);
-    if (!record?.source) continue;
-    if (!bySource.has(record.source)) bySource.set(record.source, new Set());
-    bySource.get(record.source).add(pid);
-  }
-
-  for (const [source, wanted] of bySource) {
-    const filePath = dataFiles()[source];
-    if (!filePath) continue;
-    try {
-      // 整段读改写要在写锁里：这里读的是文件、不是内存，和评分/标签编辑撞在一起时，
-      // 晚写的那份会把对方刚落的改动整份盖掉（2026-12-01 那次数据文件损坏的另一半原因）。
-      await withDataWriteLock(async () => {
-        const doc = await readDocument(filePath);
-        let changed = 0;
-        for (const record of doc.records) {
-          const key = String(record.pid);
-          if (!wanted.has(key)) continue;
-          const current = state.byPid.get(key);
-          // 记录在这段时间里被同步移除了：别拿空值把文件里的内容抹掉
-          if (!current) continue;
-
-          let touched = false;
-          for (const field of SYNC_FIELDS) {
-            const fresh = current[field];
-            if (fresh === undefined) {
-              // 译文被删掉了（内存里字段整个 delete）：文件里也要清，
-              // 否则重启又从文件读回来，删了等于没删
-              if (TRANSLATION_FIELDS.includes(field) && record[field] !== undefined) {
-                delete record[field];
-                touched = true;
-              }
-              continue;
-            }
-            const before = record[field];
-            const same = typeof fresh === 'number' ? Number(before) === fresh : String(before ?? '') === String(fresh ?? '');
-            if (same) continue;
-            record[field] = fresh;
-            touched = true;
-          }
-          if (touched) changed += 1;
-        }
-        if (changed > 0) await writeRecords(filePath, doc.records, doc.meta);
-      });
-    } catch (err) {
-      console.warn(`简介写回 ${source} 失败：${err.message}`);
-    }
-  }
 }
 
 /**
@@ -3628,7 +3564,8 @@ async function ensureDescription(pid, { fast = true } = {}) {
 
     if (text) {
       record.description = text;
-      queueDescriptionSave(key);
+      // 简介是抓来的，不是用户输入：跟批量任务的节奏落盘就行
+      state.docs.touch(record.source, { urgent: false });
     } else {
       // 空简介也是结论：记下来，别在每轮「全部下载」里反复请求同一个作品
       descEmpty.add(key);
@@ -4319,6 +4256,8 @@ async function handleApi(req, res, url) {
         uid: state.uid,
         name: state.accounts.accounts.find((item) => item.uid === state.uid)?.name ?? '',
       },
+      // 落盘状态：前端轮询时看它，写失败就在界面上提示一次
+      save: state.docs.status(),
     });
   }
 
@@ -4961,7 +4900,8 @@ async function handleApi(req, res, url) {
     // 删译文：只清这条作品的翻译字段，原文一个字都不动
     if (action === 'delete') {
       for (const field of TRANSLATION_FIELDS) delete record[field];
-      queueDescriptionSave(pid);
+      // 译文是用户主动翻的，1 秒后就写下去
+      state.docs.touch(record.source);
       return sendJson(res, 200, { ok: true });
     }
     if (action) return sendJson(res, 404, { error: '未知操作' });
@@ -4998,7 +4938,8 @@ async function handleApi(req, res, url) {
       record.trans_hash = translationHash(title, description);
       record.trans_at = Date.now();
       record.trans_model = result.model;
-      queueDescriptionSave(pid); // 和简介共用同一条写回队列
+      // 翻译花了额度，值得立刻落盘
+      state.docs.touch(record.source);
 
       return sendJson(res, 200, {
         ok: true,
@@ -5098,7 +5039,7 @@ async function handleApi(req, res, url) {
       const result = await withBookmarkLock(() =>
         editBookmark({
           client: state.client,
-          files: dataFiles(),
+          docs: state.docs,
           kind,
           pid,
           tags,
@@ -5154,7 +5095,7 @@ async function handleApi(req, res, url) {
       const result = await withBookmarkLock(() =>
         setBookmarkRating({
           client: state.client,
-          files: dataFiles(),
+          docs: state.docs,
           kind,
           pid,
           rating,
@@ -5370,6 +5311,8 @@ async function handleApi(req, res, url) {
       mediaJob: pickMaintJob(),
       unavailable: [...state.unavailable],
       pages: { total: allPagesTotal, done: allPagesDone, missing: allPagesTotal - allPagesDone },
+      // 落盘状态跟着这个每秒一次的轮询走，前端发现写失败就提示，不用另开通道
+      save: state.docs.status(),
     });
   }
 
@@ -5760,9 +5703,10 @@ async function gracefulShutdown(reason) {
     console.log(`[launch] 还有 ${queue.actives.size} 个任务没跑完，等超时了，直接退`);
   }
 
-  // 4. 简介攒在内存里还没落盘的先写掉，否则刚抓到的那几条会跟着进程一起没了
+  // 4. 内存里还没落盘的改动先写掉，否则最后这一分钟里的编辑会跟着进程一起没了
   try {
-    await flushDescriptionSaves();
+    await state.docs.flushAll();
+    state.docs.stop();
   } catch {
     /* 写不进去也不能挡着退出 */
   }
@@ -6067,6 +6011,10 @@ async function switchAccount(uid) {
     throw err;
   }
 
+  // 切之前先把旧账号没写完的写下去。晚一步 dataDir 就变了，这些改动会跟着
+  // 新账号的路径落盘 —— 等于把 A 的收藏写进 B 的文件。
+  await state.docs.flushAll();
+
   state.client.setCredentials({ cookie: target.cookie, userId: target.uid });
   state.uid = target.uid;
   // 新账号第一次开菜单要能立刻验一次，别被上一个账号的冷却时间挡住
@@ -6086,6 +6034,8 @@ async function switchAccount(uid) {
   queue.failed.clear();
   queue.recentDone.splice(0);
   queue.donePages.splice(0);
+  // 内存里的文档整批换掉：新账号少一份文件时，不能把旧账号那份留着顶上
+  state.docs.clear();
 
   await loadRecords();
   state.tagGroups = createTagGroupStore(tagGroupsPath(), {
@@ -6147,6 +6097,15 @@ async function main() {
   // 写盘崩溃留下的 .tmp 顺手清掉。只认一小时以前的 —— 别的进程可能正在写自己那份
   const sweptTemps = await sweepTempFiles(state.dataDir).catch(() => []);
   if (sweptTemps.length > 0) console.log(`  清掉遗留临时文件：${sweptTemps.length} 个`);
+
+  // 数据文件的内存副本。界面和后台任务只改内存，落盘由它安排：
+  // 手动操作 1 秒后写，批量任务每分钟一次，退出与切账号时全部写掉。
+  state.docs = createLiveDocs({
+    log: (text) => console.warn(`  [落盘] ${text}`),
+    onError: ({ filePath, message }) => {
+      console.warn(`  [落盘] ${path.relative(ROOT, filePath)} 写不进去：${message}`);
+    },
+  });
 
   await loadRecords();
   await refreshIndex();

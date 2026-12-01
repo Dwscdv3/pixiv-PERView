@@ -36,7 +36,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { decodeHtmlEntities } from './html-text.mjs';
-import { readRecords, withDataWriteLock, writeRecords } from './store.mjs';
 
 const CACHE_FORMAT = 'pixiv-export/tags/1';
 
@@ -265,31 +264,36 @@ export async function updateBookmarkTagMap(client, options) {
 }
 
 /**
- * 把标签映射写进数据文件。只改 bookmark_tags 字段，其他字段原样保留。
+ * 把标签映射写进内存里的记录。只改 bookmark_tags 字段，其他字段原样保留。
  * 返回实际发生变化的记录数。
+ *
+ * `records` 就是查看器内存里的那个数组（src/live-docs.mjs），改完调 `commit`
+ * 标脏即可。以前这里是「读文件 → 改 → 整份写回」，两路并发时后写的会盖掉先写的；
+ * 对象只有一份之后这个坑就不存在了。
+ *
+ * @param {object[]} records 内存里该文件全部记录
+ * @param {Map<string, string[]>} map pid → 收藏标签
+ * @param {{ commit?: () => void }} [options]
  */
-export async function applyBookmarkTags(filePath, map, meta = {}) {
-  return withDataWriteLock(async () => {
-    const records = await readRecords(filePath);
-    if (records.length === 0) return 0;
+export async function applyBookmarkTags(records, map, { commit } = {}) {
+  if (!Array.isArray(records) || records.length === 0) return 0;
 
-    let changed = 0;
+  let changed = 0;
 
-    for (const record of records) {
-      const tags = map.get(String(record.pid)) ?? [];
-      const current = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
+  for (const record of records) {
+    const tags = map.get(String(record.pid)) ?? [];
+    const current = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
 
-      if (JSON.stringify(tags) !== JSON.stringify(current)) {
-        if (tags.length > 0) record.bookmark_tags = tags;
-        else delete record.bookmark_tags;
-        changed += 1;
-      }
+    if (JSON.stringify(tags) !== JSON.stringify(current)) {
+      if (tags.length > 0) record.bookmark_tags = tags;
+      else delete record.bookmark_tags;
+      changed += 1;
     }
+  }
 
-    if (changed > 0) await writeRecords(filePath, records, meta);
+  if (changed > 0 && commit) commit();
 
-    return changed;
-  });
+  return changed;
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -354,18 +358,21 @@ function sameTagSet(a, b) {
 }
 
 /**
- * 对指定的一批作品逐个查收藏标签，写回数据文件。
+ * 对指定的一批作品逐个查收藏标签，改回内存记录。
  *
  * 只动这批作品，其余记录原样保留 —— 所以差分同步可以放心调用它，
  * 不会像「整表套用映射」那样把没查到的作品标签清空。
  *
- * 返回 { total, checked, changed, failed }。
+ * @param {object[]} options.records 内存里该文件的记录数组
+ * @param {() => void} [options.commit] 改完标脏的回调
+ * @returns {Promise<{ total: number, checked: number, changed: number, failed: number }>}
  */
 export async function refreshBookmarkTags(client, options) {
-  const { filePath, kind, pids, meta = {}, onProgress } = options;
+  const { records, kind, pids, onProgress, commit } = options;
 
-  const records = await readRecords(filePath);
-  if (records.length === 0) return { total: 0, checked: 0, changed: 0, failed: 0 };
+  if (!Array.isArray(records) || records.length === 0) {
+    return { total: 0, checked: 0, changed: 0, failed: 0 };
+  }
 
   const byPid = new Map(records.map((record) => [String(record.pid), record]));
   const targets = [];
@@ -406,13 +413,12 @@ export async function refreshBookmarkTags(client, options) {
       }
     }
   } finally {
-    // 被「停止」打断时也要把已经查到的写回去 —— 每一条都是独立完整的，
+    // 被「停止」打断时也要把已经查到的留下 —— 每一条都是独立完整的，
     // 不像下载那样会留下半截文件，没理由整批丢掉。
     //
-    // 只把落盘这一步放进写锁：上面的读取和查标签要跑几分钟（一条一条请求 pixiv），
-    // 整段抱着锁会把简介写回、评分编辑全堵住。代价是这期间别人改的记录可能被
-    // 这份「几分钟前的快照」盖掉 —— 唯一临时文件名保证不会把文件写坏。
-    if (changed > 0) await withDataWriteLock(() => writeRecords(filePath, records, meta));
+    // 改的一直是内存里那批对象，所以这里不存在「拿几分钟前的快照盖掉别人改动」
+    // 的问题：期间你手动点评分改的是同一个对象，落盘时看到的就是最新值。
+    if (changed > 0 && commit) commit();
   }
 
   return { total: targets.length, checked, changed, failed };
