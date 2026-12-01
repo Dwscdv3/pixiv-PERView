@@ -129,6 +129,7 @@ const state = {
   dbWriter: null, // 预编译好的写入语句
   byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
+  byType: new Map(), // type -> 记录数（illust / manga / ugoira / novel）
   imageIndex: new Map(), // `${pid}` -> { pages: Set<number>, ugoira: bool }
   thumbJobs: new Map(), // 缩略图生成去重
   client: null,
@@ -590,8 +591,15 @@ function rebuildRecordIndex() {
     all.push(...doc.records);
   }
 
+  const typeCounts = new Map();
+  for (const record of all) {
+    const type = String(record.type ?? '');
+    if (type) typeCounts.set(type, (typeCounts.get(type) ?? 0) + 1);
+  }
+
   state.records = all;
   state.bySource = counts;
+  state.byType = typeCounts;
   state.byPid = new Map(all.map((record) => [String(record.pid), record]));
 }
 
@@ -3742,8 +3750,39 @@ function isComplete(record) {
  * 各写一遍迟早会出现「网格里 120 个作品，右栏却说 118」这种对不上的情况。
  * 排序不在这里做：统计用不上排序，别为它白排一万多条。
  */
+/** 逗号分隔的参数拆成数组，去空去重。 */
+function parseList(value) {
+  if (!value) return [];
+  return [...new Set(String(value).split(',').map((item) => item.trim()).filter(Boolean))];
+}
+
+/**
+ * 筛选范围：来源 × 类型。
+ *
+ *   sources  具体的四个来源键（illustPublic / illustPrivate / novelPublic / novelPrivate）
+ *   types    原始的 type 值（illust / manga / novel / ugoira）
+ *
+ * 两个维度都要：光看来源分不出「动图」，它和插画在同一个来源里；
+ * 光看类型分不出公开私密。空数组表示这一维不限。
+ *
+ * `source`（单数）是 2026-12-01 之前的老参数，前端已经不用了，留着给旧书签兜底。
+ */
+function scopeOf(params) {
+  const sources = parseList(params.get('sources'));
+  const legacy = String(params.get('source') ?? '').trim();
+  if (sources.length === 0 && legacy) sources.push(legacy);
+  return { sources, types: parseList(params.get('types')) };
+}
+
+/** 一条记录是否落在筛选范围里。维度内是 OR（列表包含即命中），维度间是 AND。 */
+function inScope(record, scope) {
+  if (scope.sources.length > 0 && !scope.sources.includes(record.source)) return false;
+  if (scope.types.length > 0 && !scope.types.includes(record.type)) return false;
+  return true;
+}
+
 function selectRecords(params) {
-  const source = params.get('source') ?? 'illustPublic';
+  const scope = scopeOf(params);
   const queryText = (params.get('q') ?? '').trim();
   // 默认过滤器（f）：与 q 各自编译后 AND，避免 `a OR b` 被外层 AND 改掉优先级
   const filterText = (params.get('f') ?? '').trim();
@@ -3756,7 +3795,7 @@ function selectRecords(params) {
   const missingOnly = params.get('missing') === '1';
   const showRemoved = params.get('removed') === '1';
 
-  let list = state.records.filter((r) => r.source === source);
+  let list = state.records.filter((r) => inScope(r, scope));
   if (!showRemoved) list = list.filter((r) => r.removed !== 'yes');
 
   // 标签组：搜索词命中组员时展开成同义词的 OR
@@ -3776,7 +3815,7 @@ function selectRecords(params) {
   // 按页判断：多页作品只下了首张也算「未下载完」
   if (missingOnly) list = list.filter((r) => !isComplete(r));
 
-  return { list, source };
+  return { list, scope };
 }
 
 function decorate(record) {
@@ -3904,7 +3943,7 @@ async function handleApi(req, res, url) {
    * 和「右栏统计多少」永远对得上。整条收藏就是不带筛选的同一件事。
    */
   if (url.startsWith('/api/pagescope')) {
-    const { list, source } = selectRecords(params);
+    const { list, scope } = selectRecords(params);
 
     let works = 0;
     let total = 0;
@@ -3924,7 +3963,8 @@ async function handleApi(req, res, url) {
     }
 
     return sendJson(res, 200, {
-      source,
+      sources: scope.sources,
+      types: scope.types,
       works,
       dead,
       pages: { total, done, missing: total - done },
@@ -3933,14 +3973,14 @@ async function handleApi(req, res, url) {
 
   // 作者聚合：默认按收藏作品数降序
   if (url.startsWith('/api/authors')) {
-    const source = params.get('source');
+    const scope = scopeOf(params);
     const queryText = (params.get('q') ?? '').trim();
     const ast = queryText ? compileQuery(queryText) : null;
 
     const map = new Map();
 
     for (const record of state.records) {
-      if (source && record.source !== source) continue;
+      if (!inScope(record, scope)) continue;
       if (record.removed === 'yes') continue;
       if (ast && !matchQuery(ast, record)) continue;
       if (record.status === 'unavailable') continue;
@@ -4306,6 +4346,8 @@ async function handleApi(req, res, url) {
         label: s.label,
         count: state.bySource.get(s.key) ?? 0,
       })),
+      // 按作品类型分布（illust / manga / ugoira / novel）：左栏筛选按钮上的计数
+      types: [...state.byType].map(([value, count]) => ({ value, count })),
       downloaded: state.imageIndex.size,
       records: state.records.length,
       account: {
@@ -4329,7 +4371,7 @@ async function handleApi(req, res, url) {
   //   · 组内成员按「成员计数之和」排序，并保证挨在一起；
   //   · 两个统计都跟随 include 开关，和单个标签的计数口径一致。
   if (url.startsWith('/api/tags')) {
-    const source = params.get('source') ?? 'illustPublic';
+    const scope = scopeOf(params);
     const includeWork = params.get('include') === '1';
     const counter = new Map(); // 原始标签 -> { count, own }
     const byNorm = new Map(); // 归一化标签 -> 次数（处理大小写不一致）
@@ -4359,7 +4401,7 @@ async function handleApi(req, res, url) {
     };
 
     for (const record of state.records) {
-      if (record.source !== source) continue;
+      if (!inScope(record, scope)) continue;
 
       // 同一作品上的同名标签只算一次；大小写不同视为同一个（和卡片上的去重一致）
       const seen = new Set();
@@ -4498,9 +4540,15 @@ async function handleApi(req, res, url) {
   if (url === '/api/tag-convert/plan' || url.startsWith('/api/tag-convert/plan?')) {
     if (!state.tagGroups) return sendJson(res, 503, { error: '标签组未初始化' });
 
-    const source = params.get('source') ?? 'illustPublic';
+    // 批量转换是往 pixiv 逐条写收藏标签，一次只能针对一个来源 —— 多选时让前端先筛窄，
+    // 别在这里替用户挑一个（写错了要一条条改回来）。
+    const sources = scopeOf(params).sources;
+    const source = sources.length === 1 ? sources[0] : (sources[0] ?? 'illustPublic');
     const target = (params.get('target') ?? '').trim();
 
+    if (sources.length > 1) {
+      return sendJson(res, 400, { error: '批量转换一次只能处理一个来源，先把来源筛窄' });
+    }
     if (!SOURCES.some((item) => item.key === source)) {
       return sendJson(res, 400, { error: '来源不合法' });
     }
@@ -5374,7 +5422,7 @@ async function handleApi(req, res, url) {
 
   // 把「所有还没下载的」一次性塞进队列
   if (url.startsWith('/api/enqueue-all')) {
-    const source = params.get('source');
+    const scope = scopeOf(params);
     // mode=first：每个作品只补首张，不给没图的作品排队补简介
     const wantMode = params.get('mode') === 'first' ? 'first' : 'full';
     const pids = [];
@@ -5382,7 +5430,7 @@ async function handleApi(req, res, url) {
     const descOnly = [];
 
     for (const record of state.records) {
-      if (source && record.source !== source) continue;
+      if (!inScope(record, scope)) continue;
       if (record.removed === 'yes') continue;
       if (record.status === 'unavailable') continue;
       if (record.type === 'novel') continue; // 小说没有图片，不参与图片批量下载

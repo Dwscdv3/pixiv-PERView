@@ -178,9 +178,39 @@ function freshSeed() {
   return Math.floor(Math.random() * 1e9) + 1;
 }
 
+/**
+ * 筛选的两个维度（2026-12-01 第 21 条）。
+ *
+ * 原来顶栏那 4 个分类（插画·公开 / 插画·私密 / 小说·公开 / 小说·私密）拆成两组多选：
+ *   · 来源：公开 / 私密
+ *   · 类型：插画·漫画 / 小说 / 动图
+ * 维度内 OR、维度间 AND（用户定稿口径）。一组里一个都不选 = 这一维不限，
+ * 免得「把最后一个按钮点掉就变成 0 条」这种死角。
+ *
+ * 拆开之后才能表达原来表达不了的组合：「公开的动图」「私密的小说 + 插画」。
+ */
+const FILTER_SOURCES = [
+  { v: 'public', label: '公开', keys: ['illustPublic', 'novelPublic'] },
+  { v: 'private', label: '私密', keys: ['illustPrivate', 'novelPrivate'] },
+];
+
+/** 类型按钮和原始 type 值的对应：动图是独立的 type，但和插画同一批来源。 */
+const FILTER_TYPES = [
+  { v: 'illust', label: '插画·漫画', types: ['illust', 'manga'] },
+  { v: 'novel', label: '小说', types: ['novel'] },
+  { v: 'ugoira', label: '动图', types: ['ugoira'] },
+];
+
+const ALL_SOURCES = FILTER_SOURCES.flatMap((item) => item.keys);
+
 const state = {
   sources: [],
-  current: null,
+  typeCounts: {},
+  // 默认全选 = 全部收藏
+  filters: {
+    sources: new Set(FILTER_SOURCES.map((item) => item.v)),
+    types: new Set(FILTER_TYPES.map((item) => item.v)),
+  },
   records: [],
   total: 0,
   offset: 0,
@@ -205,15 +235,63 @@ const state = {
   finishedConverts: new Set(),
 };
 
+/** 当前选中的具体来源键。来源这一维全不选时按「不限」处理。 */
+function activeSources() {
+  const keys = [];
+  for (const item of FILTER_SOURCES) {
+    if (state.filters.sources.has(item.v)) keys.push(...item.keys);
+  }
+  return keys.length > 0 ? [...new Set(keys)] : ALL_SOURCES;
+}
+
+/** 当前选中的原始 type 值。全不选 = 不限（返回空数组）。 */
+function activeTypes() {
+  const types = [];
+  for (const item of FILTER_TYPES) {
+    if (state.filters.types.has(item.v)) types.push(...item.types);
+  }
+  return [...new Set(types)];
+}
+
+/**
+ * 当前筛选恰好只落在一个来源上时返回它，否则返回 ''。
+ *
+ * 批量写收藏标签这类操作一次只能针对一个来源（要逐条往 pixiv 写），
+ * 用这个判断能不能点亮按钮 —— 多选时说清楚为什么不能点，别替用户猜。
+ */
+function singleSource() {
+  const types = activeTypes();
+  const hit = activeSources().filter((key) => {
+    // 小说来源里只有小说；插画来源里是插画 / 漫画 / 动图
+    const kinds = key.startsWith('novel') ? ['novel'] : ['illust', 'manga', 'ugoira'];
+    return types.length === 0 || kinds.some((kind) => types.includes(kind));
+  });
+  return hit.length === 1 ? hit[0] : '';
+}
+
+/** 筛选范围拼成查询串。所有走筛选的接口都用这一份，口径只有一处。 */
+function scopeParams(target = new URLSearchParams()) {
+  target.set('sources', activeSources().join(','));
+  target.set('types', activeTypes().join(','));
+  return target;
+}
+
+/** 当前是不是「收窄过」的状态 —— 右栏那个标题要靠它决定写「当前筛选」还是「全部收藏」。 */
+function isFiltered() {
+  const all = state.filters.sources.size === FILTER_SOURCES.length && state.filters.types.size === FILTER_TYPES.length;
+  return !all || Boolean(state.tag) || Boolean(state.authorId) || Boolean(state.query) ||
+    Boolean(settings.filterEnabled && String(settings.defaultFilter ?? '').trim());
+}
+
 const PAGE_SIZE = 120;
 
 const els = {};
 for (const id of [
-  'tabs', 'search', 'sortMode', 'btnReshuffle', 'btnView', 'btnConfig', 'queueState', 'counter',
+  'search', 'sortMode', 'btnReshuffle', 'btnView', 'btnConfig', 'queueState', 'counter',
   'cfgModal', 'cfgTabs', 'cfgBody', 'cfgClose', 'cfgReload', 'cfgSave', 'cfgStatus',
   'syncStart', 'syncStop', 'syncMeta', 'syncBar', 'syncFill',
   'syncModal', 'syncClose', 'syncCancel', 'syncGo', 'syncDryRun', 'syncNovels', 'syncPrivate',
-  'reload', 'sideLeft', 'sideTabs', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
+  'reload', 'sideLeft', 'sideTabs', 'sideFilters', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
   'onlyGroupsWrap', 'onlyGroups', 'sideMenu', 'ctxMenu',
   'tagSettingsToggle', 'tagSettings', 'ratingFilter', 'specialFilter', 'hidePopularWrap', 'hidePopularTags',
@@ -790,29 +868,60 @@ function applySettings({ rerender = true } = {}) {
   }
 }
 
-// ---------- 来源 ----------
+// ---------- 筛选（来源 × 类型） ----------
 
-function renderTabs() {
-  els.tabs.innerHTML = '';
-  for (const source of state.sources) {
-    const btn = document.createElement('button');
-    btn.dataset.key = source.key;
-    btn.innerHTML = `${escapeHtml(source.label)}<span class="n">${source.count}</span>`;
-    if (source.key === state.current) btn.classList.add('active');
-    btn.addEventListener('click', () => switchSource(source.key));
-    els.tabs.appendChild(btn);
+/** 一个按钮上那个数字：来源看 /api/state 的分来源计数，类型看按 type 的分布。 */
+function filterCount(dim, item) {
+  if (dim === 'sources') {
+    return item.keys.reduce(
+      (sum, key) => sum + (state.sources.find((source) => source.key === key)?.count ?? 0),
+      0,
+    );
   }
+  return item.types.reduce((sum, type) => sum + (state.typeCounts[type] ?? 0), 0);
 }
 
-function switchSource(key) {
-  if (key === state.current) return;
-  state.current = key;
-  state.tag = '';
-  state.authorId = '';
-  for (const btn of els.tabs.children) btn.classList.toggle('active', btn.dataset.key === key);
+function renderFilters() {
+  const groups = [
+    { dim: 'sources', label: '来源', items: FILTER_SOURCES },
+    { dim: 'types', label: '类型', items: FILTER_TYPES },
+  ];
+
+  els.sideFilters.innerHTML = groups
+    .map((group) => {
+      const chips = group.items
+        .map((item) => {
+          const on = state.filters[group.dim].has(item.v);
+          return `<button type="button" class="sf-chip${on ? ' on' : ''}"
+            data-dim="${group.dim}" data-v="${item.v}" aria-pressed="${on ? 'true' : 'false'}"
+            title="${on ? '点一下取消' : '点一下加入'}（同一组内是或，两组之间是且）"
+            >${escapeHtml(item.label)}<span class="n">${filterCount(group.dim, item)}</span></button>`;
+        })
+        .join('');
+      return `<div class="sf-group"><span class="sf-label">${group.label}</span><div class="sf-chips">${chips}</div></div>`;
+    })
+    .join('');
+}
+
+/**
+ * 切一个按钮。不重置作者 / 标签 / 搜索 —— 那两个是另外的维度，
+ * 用户要的正是「这个作者 + 私密」这种组合，撞空就照实显示 0 条。
+ */
+function toggleFilter(dim, value) {
+  const set = state.filters[dim];
+  if (set.has(value)) set.delete(value);
+  else set.add(value);
+  renderFilters();
   loadSidePanel();
   reloadAll();
+  void refreshScopeStats(true);
 }
+
+els.sideFilters.addEventListener('click', (event) => {
+  const chip = event.target.closest('.sf-chip');
+  if (!chip) return;
+  toggleFilter(chip.dataset.dim, chip.dataset.v);
+});
 
 // ---------- 左栏 ----------
 
@@ -828,7 +937,6 @@ let sidePanelSeq = 0;
 async function loadSidePanel() {
   const seq = ++sidePanelSeq;
   const panel = state.sidePanel;
-  const source = state.current;
 
   renderSideTabs();
   els.tagIncludeWork.checked = settings.tagIncludeWork;
@@ -846,13 +954,13 @@ async function loadSidePanel() {
 
   try {
     if (panel === 'authors') {
-      const data = await api(`/api/authors?source=${encodeURIComponent(source)}`);
+      const data = await api(`/api/authors?${scopeParams().toString()}`);
       if (seq !== sidePanelSeq) return;
       state.authors = data.authors;
       renderAuthors();
     } else {
       const include = settings.tagIncludeWork ? '&include=1' : '';
-      const data = await api(`/api/tags?source=${encodeURIComponent(source)}${include}`);
+      const data = await api(`/api/tags?${scopeParams().toString()}${include}`);
       if (seq !== sidePanelSeq) return;
       state.tags = data.tags;
       state.groupSummaries = data.groups ?? [];
@@ -1107,9 +1215,7 @@ function renderSpecialFilter() {
 async function refreshSpecialCounts() {
   try {
     const include = settings.tagIncludeWork ? '&include=1' : '';
-    const data = await api(
-      `/api/tags?source=${encodeURIComponent(state.current ?? '')}${include}`,
-    );
+    const data = await api(`/api/tags?${scopeParams().toString()}${include}`);
     state.special = { unrated: 0, untagged: 0, ratings: {}, ...(data.special ?? {}), loaded: true };
     renderRatingFilter();
     renderSpecialFilter();
@@ -1643,7 +1749,8 @@ function openGroupEditor(group) {
     tags: Array.isArray(group?.tags) ? [...group.tags] : [],
   };
   els.tgTitle.textContent = group?.id ? '编辑标签组' : '新建标签组';
-  els.tgSub.textContent = state.current ? `来源：${state.current}` : '';
+  const onlySource = singleSource();
+  els.tgSub.textContent = onlySource ? `来源：${onlySource}` : '来源：多个（批量转换需要先筛到一个来源）';
   els.tgSearch.value = '';
   els.tgHint.hidden = true;
   els.tgDissolve.hidden = !group?.id;
@@ -1739,7 +1846,7 @@ async function openConvertDialog(tag) {
   let total = 0;
   try {
     const data = await api(
-      `/api/tag-convert/plan?source=${encodeURIComponent(state.current)}&target=${encodeURIComponent(tag)}`,
+      `/api/tag-convert/plan?sources=${encodeURIComponent(singleSource())}&target=${encodeURIComponent(tag)}`,
     );
     total = data.total ?? 0;
   } catch (err) {
@@ -1843,7 +1950,7 @@ els.tcStart.addEventListener('click', async () => {
     const data = await api('/api/tag-convert/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: state.current, target: pending.tag }),
+      body: JSON.stringify({ source: singleSource(), target: pending.tag }),
     });
     closeConvertDialog();
 
@@ -1943,7 +2050,7 @@ function specialQueryText() {
  * /api/pagescope 都用它，否则「看到的作品数」和「统计的页数」迟早对不上。
  */
 function filterParams() {
-  const params = new URLSearchParams({ source: state.current ?? '' });
+  const params = scopeParams();
   // 评分按钮和搜索框里的评分词是同一个筛选维度：按钮有选中时以按钮为准，
   // 否则「7 + 搜索框里写着 9/10」会直接筛成空集。
   const rating = ratingQueryText();
@@ -3683,7 +3790,7 @@ function renderSummary(data, filtered) {
   // 不带额外筛选时口径就是这个分类（而不是「整个收藏」），名字直接写出来
   const label = filtered
     ? '当前筛选'
-    : (state.sources?.find((item) => item.key === state.current)?.label ?? '当前分类');
+    : '全部收藏';
   els.dlScope.textContent = `${label} · ${works} 个作品`;
 }
 
@@ -3708,7 +3815,7 @@ async function refreshScopeStats(force = false) {
   try {
     const data = await api(`/api/pagescope?${key}`);
     if (seq !== scopeStats.seq) return; // 期间又换了筛选，这份已经是旧口径
-    renderSummary(data, [...params.keys()].some((name) => name !== 'source'));
+    renderSummary(data, isFiltered());
   } catch {
     // 统计失败不影响下载面板本身
   }
@@ -3763,7 +3870,8 @@ function renderDownloadPanel(data) {
 els.dlAll.addEventListener('click', async () => {
   els.dlAll.disabled = true;
   try {
-    const data = await api('/api/enqueue-all', { method: 'POST' });
+    // 范围 = 当前筛选（来源 × 类型 × 作者 × 搜索），不再是「这一个分类」
+    const data = await api(`/api/enqueue-all?${filterParams().toString()}`, { method: 'POST' });
     // 被守卫拦下时队列不会动，直接刷新一次状态好把横幅显示出来
     if (data.blocked) { els.dlAll.disabled = false; await pollQueue(); return; }
     startPolling();
@@ -3781,8 +3889,9 @@ els.dlAll.addEventListener('click', async () => {
 async function enqueueFirstPages(source, btn) {
   btn?.setAttribute('disabled', '');
   try {
-    const qs = new URLSearchParams({ mode: 'first' });
-    if (source) qs.set('source', source);
+    // 指定了来源就是那一行的来源；没指定（顶端按钮）跟着当前筛选走
+    const qs = source ? new URLSearchParams({ mode: 'first', source }) : filterParams();
+    qs.set('mode', 'first');
     const data = await api(`/api/enqueue-all?${qs.toString()}`, { method: 'POST' });
     // 被守卫拦下时队列不会动，直接刷新一次状态把横幅显示出来
     if (data.blocked) {
@@ -5597,11 +5706,13 @@ async function afterBookmarkSaved(record, moved) {
   // 不 await：星星要立刻回到真实分值上，别让这几个数字挡在前面
   void refreshSpecialCounts();
 
-  // 来源数量变了（跨文件搬迁时尤其明显），顺手把标签页上的数字更新掉
+  // 来源数量变了（跨公开/私密搬迁时尤其明显），顺手把筛选按钮上的数字更新掉
   try {
     const data = await api('/api/state');
     state.sources = data.sources;
-    renderTabs();
+    state.typeCounts = {};
+    for (const item of data.types ?? []) state.typeCounts[item.value] = item.count;
+    renderFilters();
   } catch {
     /* 计数没刷上不影响主流程 */
   }
@@ -6768,8 +6879,33 @@ async function loadState() {
 
   const params = new URLSearchParams(location.search);
 
+  state.typeCounts = {};
+  for (const item of data.types ?? []) state.typeCounts[item.value] = item.count;
+
+  // 旧书签里可能还是 ?source=illustPublic 这种单来源写法，认一下并翻成新口径
   const fromUrl = params.get('source');
-  if (fromUrl && data.sources.some((s) => s.key === fromUrl)) state.current = fromUrl;
+  if (fromUrl && data.sources.some((s) => s.key === fromUrl)) {
+    state.filters.sources = new Set([fromUrl.endsWith('Private') ? 'private' : 'public']);
+    state.filters.types = new Set([fromUrl.startsWith('novel') ? 'novel' : 'illust']);
+  }
+
+  // 新口径：?sources=public,private&types=illust,novel
+  const sourcesParam = params.get('sources');
+  if (sourcesParam) {
+    const picked = sourcesParam
+      .split(',')
+      .map((v) => v.trim())
+      .filter((v) => FILTER_SOURCES.some((item) => item.v === v));
+    if (picked.length > 0) state.filters.sources = new Set(picked);
+  }
+  const typesParam = params.get('types');
+  if (typesParam) {
+    const picked = typesParam
+      .split(',')
+      .map((v) => v.trim())
+      .filter((v) => FILTER_TYPES.some((item) => item.v === v));
+    if (picked.length > 0) state.filters.types = new Set(picked);
+  }
 
   const qParam = params.get('q');
   if (qParam) {
@@ -6783,11 +6919,7 @@ async function loadState() {
   const authorParam = params.get('author_id');
   if (authorParam) state.authorId = authorParam;
 
-  if (!state.current) {
-    const first = data.sources.find((s) => s.count > 0) ?? data.sources[0];
-    state.current = first?.key ?? 'illustPublic';
-  }
-  renderTabs();
+  renderFilters();
 }
 
 // ---------- 收藏同步 ----------

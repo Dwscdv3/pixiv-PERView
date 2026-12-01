@@ -5,13 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊 · Dollery</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=64">
+<link rel="stylesheet" href="style.css?v=65">
 </head>
 <body>
 
 <header class="toolbar">
-  <button id="btnLeft" class="icon-btn edge-in-toolbar" title="作者 / 标签">☰</button>
-  <div class="tabs" id="tabs"></div>
+  <button id="btnLeft" class="icon-btn edge-in-toolbar" title="筛选 / 作者 / 标签">☰</button>
 
   <div class="filters">
     <div class="filter-pill" id="filterPill">
@@ -96,6 +95,8 @@
       <button data-panel="authors" class="active">作者</button>
       <button data-panel="tags">标签</button>
     </div>
+    <!-- 来源 × 类型：原来是顶栏那 4 个分类，现在拆成两组可多选的按钮 -->
+    <div class="side-filters" id="sideFilters" role="group" aria-label="收藏筛选（同一组内可多选）"></div>
     <div class="side-query-row">
       <input id="sideQuery" class="side-query" placeholder="筛选…" autocomplete="off" spellcheck="false">
       <button id="tagSettingsToggle" class="side-query-btn" type="button" hidden
@@ -505,7 +506,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=95"></script>
+<script src="app.js?v=96"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>
