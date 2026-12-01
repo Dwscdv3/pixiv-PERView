@@ -23,6 +23,7 @@
  *   2. sync  —— 用假接口喂数据，验证增量断点、id 分配、取消标记、安全阀。
  */
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +39,16 @@ import {
   writeRecords,
 } from './store.mjs';
 import { createLiveDocs } from './live-docs.mjs';
+import {
+  counts,
+  createWriter,
+  inTransaction,
+  loadArtists,
+  loadRatings,
+  loadRecords,
+  openDb,
+  pidsOfArtist,
+} from './db.mjs';
 import { normalizeTags, parseEditorPage, writeLocalBookmark } from './bookmark-edit.mjs';
 import { applyRating, findRating, parseRatingTag, stripRating } from './rating.mjs';
 import { keepPreviousMeta, syncKind, SyncAbort } from './sync.mjs';
@@ -1510,6 +1521,141 @@ await test('写盘失败时保留脏标记，并把原因记下来', async () =>
   assert.match(status.lastError.filePath, /blocked\.json/);
   assert.equal(errors.length, 1, 'onError 应当被调用一次');
   docs.stop();
+});
+
+console.log('\nSQLite 数据层 —— 两层拆分与合并口径\n');
+
+const dbFile = path.join(tempRoot, 'test.db');
+
+function freshDb() {
+  for (const suffix of ['', '-wal', '-shm']) rmSync(`${dbFile}${suffix}`, { force: true });
+  return openDb(dbFile, { create: true });
+}
+
+await test('记录写进两层再拼回来，字段一致（含 0 值与数组）', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  const source = {
+    pid: '123',
+    type: 'illust',
+    title: '标题',
+    tags: ['a', 'b'],
+    x_restrict: 0,
+    pages: 2,
+    status: 'unavailable',
+    id: 7,
+    bookmark_tags: ['R-18'],
+    private_bookmark: 'yes',
+    first_seen: '2026-01-02',
+  };
+  inTransaction(db, () => writer.record(source, { account: '42', source: 'illustPrivate' }));
+
+  const record = loadRecords(db, '42', ['illustPrivate']).get('illustPrivate')[0];
+  assert.equal(record.pid, '123');
+  assert.deepEqual(record.tags, ['a', 'b'], '数组要原样解析回来，不能变成字符串');
+  assert.equal(record.x_restrict, 0, '数字 0 是有效值，不能当空值丢掉');
+  assert.equal(record.pages, 2);
+  assert.equal(record.status, 'unavailable');
+  assert.equal(record.id, 7, 'seq 回内存要叫回 id');
+  assert.deepEqual(record.bookmark_tags, ['R-18']);
+  assert.equal(record.private_bookmark, 'yes');
+  assert.equal(record.source, 'illustPrivate', 'source 是内存字段，由收藏层带出来');
+  db.close();
+});
+
+await test('作品层合并：后来的记录缺字段时不覆盖已有的简介', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', title: '标题', description: '抓到的简介' }, { account: 'A', source: 'illustPublic' });
+    // 另一个账号只拿到标题，没有简介
+    writer.record({ pid: '1', title: '标题' }, { account: 'B', source: 'illustPublic' });
+  });
+  const artwork = db.prepare('SELECT description FROM artworks WHERE pid = ?').get('1');
+  assert.equal(artwork.description, '抓到的简介', '跨账号共用作品层，不能被空字段抹掉');
+  db.close();
+});
+
+await test('作品层合并：status 是例外，允许被清掉（作品可能被作者恢复）', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', status: 'unavailable' }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '1', status: '' }, { account: 'A', source: 'illustPublic' });
+  });
+  const artwork = db.prepare('SELECT status FROM artworks WHERE pid = ?').get('1');
+  assert.equal(artwork.status, null, '失效标记必须能被撤销，否则会一直挡住下载');
+  db.close();
+});
+
+await test('用户层整行覆盖：标签删空就是真的删空', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', bookmark_tags: ['x'] }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '1' }, { account: 'A', source: 'illustPublic' });
+  });
+  const row = db.prepare('SELECT bookmark_tags FROM bookmarks WHERE pid = ?').get('1');
+  assert.equal(row.bookmark_tags, null);
+  db.close();
+});
+
+await test('同一作品在两个账号里各占一行，互不影响', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', title: 'T', id: 1, bookmark_tags: ['甲'] }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '1', title: 'T', id: 9, bookmark_tags: ['乙'] }, { account: 'B', source: 'illustPrivate' });
+  });
+  assert.equal(counts(db).artworks, 1, '作品层跨账号共用，只有一行');
+  assert.equal(counts(db).bookmarks, 2, '用户层按账号分开');
+  const a = loadRecords(db, 'A', ['illustPublic']).get('illustPublic')[0];
+  const b = loadRecords(db, 'B', ['illustPrivate']).get('illustPrivate')[0];
+  assert.deepEqual(a.bookmark_tags, ['甲']);
+  assert.deepEqual(b.bookmark_tags, ['乙']);
+  assert.equal(b.id, 9);
+  db.close();
+});
+
+await test('事务中途出错会整体回滚', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  assert.throws(() => {
+    inTransaction(db, () => {
+      writer.record({ pid: '1' }, { account: 'A', source: 'illustPublic' });
+      throw new Error('中途炸了');
+    });
+  }, /中途炸了/);
+  assert.equal(counts(db).artworks, 0, '一条都不该留下');
+  db.close();
+});
+
+await test('作者索引与作者评分分开存，评分不会写进共用索引', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.artist({ artist_id: '9', name: '画师' });
+    writer.rating('A', '9', 8, '2026-12-01T00:00:00.000Z');
+  });
+  const artists = loadArtists(db);
+  assert.equal(artists.length, 1);
+  assert.equal(artists[0].name, '画师');
+  assert.equal('score' in artists[0], false, '评分是用户数据，不能进作者索引');
+  assert.equal(loadRatings(db, 'A').get('9').score, 8);
+  assert.equal(loadRatings(db, 'B').size, 0, '别的账号看不到这份评分');
+  db.close();
+});
+
+await test('作者名下的作品 pid 直接从作品层反查', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '2', author_id: '9' }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '1', author_id: '9' }, { account: 'A', source: 'illustPrivate' });
+    writer.record({ pid: '3', author_id: '10' }, { account: 'A', source: 'illustPublic' });
+  });
+  assert.deepEqual(pidsOfArtist(db, '9'), ['1', '2']);
+  db.close();
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

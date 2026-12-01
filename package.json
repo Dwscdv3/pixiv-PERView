@@ -14,7 +14,9 @@
   "type": "module",
   "description": "色廊 / Dollery —— Pixiv 收藏的本地浏览、同步与下载",
   "scripts": {
-    "selftest": "node src/selftest.mjs"
+    "selftest": "node src/selftest.mjs",
+    "migrate:sqlite": "node tools/migrate-sqlite.mjs",
+    "verify:sqlite": "node tools/migrate-sqlite.mjs --verify"
   },
   "engines": {
     "node": ">=18"

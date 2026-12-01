@@ -1,0 +1,457 @@
+/*
+ * Copyright (C) 2026 静瑶 (Dwscdv3)
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * 本地数据的 SQLite 存储层（`data/dollery.db`）。
+ *
+ * 为什么从「一堆 JSON」换成数据库（2026-12-01 决定）：
+ *   · 作者索引按人一份文件是 2726 个文件，启动要开 2726 次；
+ *   · 每次落盘都要把整份文件重新序列化（作品库单文件 11.6MB），改一行写一份；
+ *   · 事务保证「要么全写进去、要么一条都不写」，12-01 那次文件尾巴多出一截
+ *     这类事故从结构上就不成立了。
+ *
+ * 为什么仍然把记录整批读进内存：过滤、筛选、排序全在内存里做，15k 条的量级
+ * 下比每次查询都过一遍 SQL 快得多，业务代码（同步 / 标签 / 下载）也不必改成
+ * 异步查询。数据库在这里的角色是「可靠的落盘」，不是「查询引擎」。
+ *
+ * 三层数据的分界（PLAN 第 21 条）：
+ *   artworks        作品固有字段 + 译文，跨账号共用。status（是否失效）也在这层，
+ *                   因为「这件作品在 pixiv 上还在不在」跟哪个账号看到它无关。
+ *   bookmarks       用户自己的东西：收藏序号、私有标签、可见性、首次看到时间。
+ *                   按账号 + pid 唯一，一件作品在一个账号里只占一行。
+ *   artists         作者索引：名字、抓取游标、下次检查时间。跨账号共用。
+ *   artist_ratings  作者评分。**用户数据**，按账号分开存，绝不能进 artists。
+ *
+ * 库是 node:sqlite（Node 22+ 自带，不引入依赖）。它在 22.x 还带
+ * ExperimentalWarning，升级 Node 大版本时要复核一次 API。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export const DB_FORMAT = 'dollery/db/1';
+
+/**
+ * 表结构版本。改结构时 +1，`openDb` 发现库里的版本不一样就直接报错，
+ * 而不是让 `CREATE TABLE IF NOT EXISTS` 悄悄跳过、然后读到一堆缺列的行。
+ * 现在还没到「自动升级」的复杂度：删掉 data/dollery.db 重跑迁移就行。
+ */
+const SCHEMA_VERSION = 1;
+
+/**
+ * 作品层字段。顺序只影响这里的可读性，不影响数据库（列序在建表时就定了）。
+ *
+ * 与 src/store.mjs 的 FIELD_ORDER 对照：那边是「一条收藏记录」的完整形状，
+ * 这边被拆成作品层 + 用户层两张表，拆分的边界见文件头。
+ */
+export const ARTWORK_FIELDS = [
+  'pid',
+  'type',
+  'title',
+  'description',
+  // 译文跟着作品走。trans_hash 是翻译时原文的指纹，原文改过就能靠它提示「译文可能过期」。
+  'title_trans',
+  'desc_trans',
+  'trans_hash',
+  'trans_at',
+  'trans_model',
+  'author',
+  'author_id',
+  'published',
+  'pages',
+  'width',
+  'height',
+  'text_length',
+  'language',
+  'tags',
+  'x_restrict',
+  'ai_type',
+  'status',
+  'url',
+];
+
+/** 用户层字段。`seq` 就是老 JSON 里的 `id`（收藏顺序号，不是作品 id）。 */
+export const BOOKMARK_FIELDS = ['seq', 'bookmark_tags', 'private_bookmark', 'first_seen', 'removed'];
+
+/** 数组字段：进库时序列化成 JSON 文本，出库时解析回来。 */
+const ARRAY_FIELDS = new Set(['tags', 'bookmark_tags']);
+
+/**
+ * pixiv 在作品失效后会把作者 id 抹成 `'0'`、作者名抹成 `'-----'`。
+ * 这不是「有个作者叫 0」，是「不知道是谁」—— 建作者索引时必须跳过，
+ * 否则会出现一个挂着几百件失效作品的假作者。
+ */
+export const UNKNOWN_AUTHOR_ID = '0';
+export const PLACEHOLDER_TEXT = '-----';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS artworks (
+  pid           TEXT PRIMARY KEY,
+  type          TEXT,
+  title         TEXT,
+  description   TEXT,
+  title_trans   TEXT,
+  desc_trans    TEXT,
+  trans_hash    TEXT,
+  -- 毫秒时间戳。必须是 INTEGER：声明成 TEXT 的话，TEXT 亲和性会把数字转成
+  -- "1795925919398.0" 这种带小数的文本，读回来就和原 JSON 对不上了。
+  trans_at      INTEGER,
+  trans_model   TEXT,
+  author        TEXT,
+  author_id     TEXT,
+  published     TEXT,
+  pages         INTEGER,
+  width         INTEGER,
+  height        INTEGER,
+  text_length   INTEGER,
+  language      TEXT,
+  tags          TEXT,
+  x_restrict    INTEGER,
+  ai_type       INTEGER,
+  status        TEXT,
+  url           TEXT
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS artworks_author ON artworks(author_id);
+CREATE INDEX IF NOT EXISTS artworks_type ON artworks(type);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+  account          TEXT NOT NULL,
+  pid              TEXT NOT NULL,
+  source           TEXT NOT NULL,
+  seq              INTEGER,
+  bookmark_tags    TEXT,
+  private_bookmark TEXT,
+  first_seen       TEXT,
+  removed          TEXT,
+  PRIMARY KEY (account, pid)
+) WITHOUT ROWID;
+
+-- 收藏序号是有序的，同步/展示都要按它排；按 (账号, 来源) 建索引让这件事不必全表扫。
+CREATE INDEX IF NOT EXISTS bookmarks_order ON bookmarks(account, source, seq);
+
+CREATE TABLE IF NOT EXISTS artists (
+  artist_id     TEXT PRIMARY KEY,
+  name          TEXT,
+  avatar        TEXT,
+  cursor        TEXT,
+  last_sync     TEXT,
+  next_check_at TEXT,
+  complete      INTEGER
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS artist_ratings (
+  account   TEXT NOT NULL,
+  artist_id TEXT NOT NULL,
+  score     INTEGER,
+  at        TEXT,
+  PRIMARY KEY (account, artist_id)
+) WITHOUT ROWID;
+`;
+
+/** 数据库文件位置。跨账号共用，所以不在 data/<uid>/ 下面。 */
+export function dbPath(root) {
+  return path.join(root, 'data', 'dollery.db');
+}
+
+/**
+ * 打开数据库。
+ *
+ * `create: false` 时文件不存在会直接报错 —— 迁移脚本用这种方式避免「路径写错了
+ * 却悄悄建出一个空库」。查看器启动时传 true。
+ */
+export function openDb(filePath, { create = false } = {}) {
+  const absolute = path.resolve(filePath);
+  if (!create && !fs.existsSync(absolute)) {
+    throw new Error(`数据库不存在：${absolute}`);
+  }
+  fs.mkdirSync(path.dirname(absolute), { recursive: true });
+  const db = new DatabaseSync(absolute);
+  // WAL：读写不互相堵，崩溃后恢复也只需重放日志。synchronous=NORMAL 是 WAL 下的
+  // 常用档位，断电最多丢最后几个事务，够用且明显快于 FULL。
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA synchronous = NORMAL');
+  db.exec('PRAGMA busy_timeout = 5000');
+  db.exec('PRAGMA foreign_keys = ON');
+
+  // 空库（user_version = 0）算新建，直接升到当前版本；否则版本必须一致。
+  const version = db.prepare('PRAGMA user_version').get().user_version;
+  if (version !== 0 && version !== SCHEMA_VERSION) {
+    db.close();
+    throw new Error(
+      `数据库结构版本是 ${version}，当前代码需要 ${SCHEMA_VERSION}。` +
+        '删掉 data/dollery.db 重跑 tools/migrate-sqlite.mjs 即可（原 JSON 没动过）。',
+    );
+  }
+
+  db.exec(SCHEMA);
+  if (version === 0) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)').run('format', DB_FORMAT);
+  return db;
+}
+
+/**
+ * 只读打开（迁移校验、导出工具用）。不给 create，也不改库。
+ */
+export function openReadOnly(filePath) {
+  const absolute = path.resolve(filePath);
+  if (!fs.existsSync(absolute)) throw new Error(`数据库不存在：${absolute}`);
+  const db = new DatabaseSync(absolute, { readOnly: true });
+  db.exec('PRAGMA busy_timeout = 5000');
+  return db;
+}
+
+/**
+ * 值归一化：`undefined` / `null` / `''` / `[]` 一律存成 NULL。
+ *
+ * 跟 src/store.mjs 的 hasValue 一个口径 —— 老 JSON 里这些值根本不会出现，
+ * 进库也不该出现，否则「有没有这个字段」会从两种状态变成五种。
+ * 数字 0 是有效值（x_restrict: 0），必须留住。
+ */
+function toCell(value, field) {
+  if (value === undefined || value === null || value === '') return null;
+  if (Array.isArray(value)) {
+    if (value.length === 0) return null;
+    return JSON.stringify(value);
+  }
+  if (ARRAY_FIELDS.has(field) && typeof value === 'string') {
+    // 已经是 JSON 文本（从库里读出来又写回去时会出现），原样存
+    return value;
+  }
+  return value;
+}
+
+function fromCell(value, field) {
+  if (value === null || value === undefined) return undefined;
+  if (ARRAY_FIELDS.has(field)) {
+    if (typeof value !== 'string') return value;
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return value;
+}
+
+/** 一条收藏记录 → 作品层行。 */
+export function toArtworkRow(record) {
+  const row = {};
+  for (const field of ARTWORK_FIELDS) row[field] = toCell(record[field], field);
+  if (row.pid === null) row.pid = String(record.pid ?? '');
+  return row;
+}
+
+/** 一条收藏记录 → 用户层行。seq：老 JSON 的 `id` 落到 `seq`（收藏顺序号）。 */
+export function toBookmarkRow(record, { account, source }) {
+  return {
+    account: String(account),
+    source: String(source),
+    pid: String(record.pid),
+    seq: toCell(record.id ?? record.seq, 'seq'),
+    bookmark_tags: toCell(record.bookmark_tags, 'bookmark_tags'),
+    private_bookmark: toCell(record.private_bookmark, 'private_bookmark'),
+    first_seen: toCell(record.first_seen, 'first_seen'),
+    removed: toCell(record.removed, 'removed'),
+  };
+}
+
+/**
+ * 两层行 → 一条内存记录（运行时用）。
+ *
+ * `source` 是内存专用字段，不落库 —— 它已经作为 bookmarks.source 存着了。
+ */
+export function toRecord(artworkRow, bookmarkRow) {
+  const record = {};
+  for (const field of ARTWORK_FIELDS) {
+    const value = fromCell(artworkRow?.[field], field);
+    if (value !== undefined) record[field] = value;
+  }
+  for (const field of BOOKMARK_FIELDS) {
+    const value = fromCell(bookmarkRow?.[field], field);
+    if (value === undefined) continue;
+    // seq 回内存要叫回 id —— 字段名对不上是最容易埋雷的地方，宁可在这里翻译一次
+    record[field === 'seq' ? 'id' : field] = value;
+  }
+  if (bookmarkRow?.source) record.source = bookmarkRow.source;
+  return record;
+}
+
+/**
+ * INSERT ... ON CONFLICT DO UPDATE。
+ *
+ * `keepExisting` 为真时，新值缺字段就保留旧值（`COALESCE(excluded.x, x)`）。
+ * 这是作品层的正确语义：同一件作品可能被 A 账号抓到了简介、被 B 账号只抓到标题，
+ * 后写的那条不该把前一条的简介抹成空。用户层不用这套 —— 一个账号的一份记录
+ * 就是完整的一份，缺了就是真的缺了。
+ *
+ * `overwrite` 里的列例外：哪怕新值是空也要盖掉。目前只有 status ——
+ * 「失效」是可能被撤销的（作者恢复作品），留着旧的 'unavailable' 会一直挡住下载。
+ */
+function upsertSql(table, columns, conflict, { keepExisting = false, overwrite = [] } = {}) {
+  const placeholders = columns.map(() => '?').join(', ');
+  const updates = columns
+    .filter((column) => !conflict.includes(column))
+    .map((column) => {
+      if (!keepExisting || overwrite.includes(column)) return `${column} = excluded.${column}`;
+      return `${column} = COALESCE(excluded.${column}, ${table}.${column})`;
+    })
+    .join(', ');
+  return `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})
+          ON CONFLICT(${conflict.join(', ')}) DO UPDATE SET ${updates}`;
+}
+
+const ARTWORK_COLUMNS = ARTWORK_FIELDS;
+const BOOKMARK_COLUMNS = ['account', 'source', 'pid', ...BOOKMARK_FIELDS];
+const ARTIST_COLUMNS = ['artist_id', 'name', 'avatar', 'cursor', 'last_sync', 'next_check_at', 'complete'];
+const RATING_COLUMNS = ['account', 'artist_id', 'score', 'at'];
+
+/**
+ * 批量写事务。
+ *
+ * node:sqlite 是同步 API，所以「事务」就是 begin → 若干次 run → commit，
+ * 中间不会有别的代码插进来。返回事务里写进去的行数。
+ */
+export function inTransaction(db, task) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = task();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* 回滚失败就让它抛原始错误 */
+    }
+    throw err;
+  }
+}
+
+export function createWriter(db) {
+  const artStmt = db.prepare(
+    upsertSql('artworks', ARTWORK_COLUMNS, ['pid'], { keepExisting: true, overwrite: ['status'] }),
+  );
+  const markStmt = db.prepare(upsertSql('bookmarks', BOOKMARK_COLUMNS, ['account', 'pid']));
+  const artistStmt = db.prepare(upsertSql('artists', ARTIST_COLUMNS, ['artist_id']));
+  const ratingStmt = db.prepare(upsertSql('artist_ratings', RATING_COLUMNS, ['account', 'artist_id']));
+
+  const pick = (row, columns) => {
+    const values = columns.map((column) => (row[column] === undefined ? null : row[column]));
+    return values;
+  };
+
+  return {
+    artwork(record) {
+      artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
+    },
+    bookmark(record, { account, source }) {
+      markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
+    },
+    /** 作品 + 收藏一起写，同步/编辑走这个，保证两层不会写出半条记录。 */
+    record(record, { account, source }) {
+      artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
+      markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
+    },
+    artist(artist) {
+      const row = {
+        artist_id: String(artist.artist_id ?? artist.artistId ?? ''),
+        name: artist.name ?? null,
+        avatar: artist.avatar ?? null,
+        cursor: artist.cursor ?? null,
+        last_sync: artist.last_sync ?? artist.lastSync ?? null,
+        next_check_at: artist.next_check_at ?? artist.nextCheckAt ?? null,
+        complete: artist.complete ?? null,
+      };
+      artistStmt.run(...pick(row, ARTIST_COLUMNS));
+    },
+    rating(account, artistId, score, at) {
+      ratingStmt.run(String(account), String(artistId), score ?? null, at ?? null);
+    },
+  };
+}
+
+/* ── 读 ─────────────────────────────────────────────────────── */
+
+function countOf(db, table) {
+  return db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c;
+}
+
+export function counts(db) {
+  return {
+    artworks: countOf(db, 'artworks'),
+    bookmarks: countOf(db, 'bookmarks'),
+    artists: countOf(db, 'artists'),
+    ratings: countOf(db, 'artist_ratings'),
+  };
+}
+
+/**
+ * 载入某个账号的全部收藏记录（作品层 + 用户层拼好）。
+ *
+ * `source` 顺序按 SOURCE_ORDER 传进来的顺序走，保证「同一 pid 出现在多个来源」
+ * 时结果稳定（正常情况下不会出现）。
+ */
+export function loadRecords(db, account, sources = []) {
+  const rows = db
+    .prepare(
+      `SELECT b.account, b.source, b.seq, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed,
+              a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
+              a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
+              a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
+              a.ai_type, a.status, a.url
+         FROM bookmarks b
+    LEFT JOIN artworks a ON a.pid = b.pid
+        WHERE b.account = ?
+        ORDER BY b.source, b.seq`,
+    )
+    .all(String(account));
+
+  const bySource = new Map(sources.map((source) => [source, []]));
+  for (const row of rows) {
+    // 同一行里既有作品层字段也有用户层字段，两耳朵都传 row 即可
+    const record = toRecord(row, row);
+    if (!bySource.has(row.source)) bySource.set(row.source, []);
+    bySource.get(row.source).push(record);
+  }
+  return bySource;
+}
+
+export function loadArtists(db) {
+  return db.prepare('SELECT * FROM artists ORDER BY artist_id').all();
+}
+
+export function loadRatings(db, account) {
+  const rows = db.prepare('SELECT artist_id, score, at FROM artist_ratings WHERE account = ?').all(String(account));
+  const map = new Map();
+  for (const row of rows) map.set(String(row.artist_id), { score: row.score, at: row.at });
+  return map;
+}
+
+/** 某个作者名下的作品 pid（作品层直接反查，不需要额外的索引表）。 */
+export function pidsOfArtist(db, artistId) {
+  return db
+    .prepare('SELECT pid FROM artworks WHERE author_id = ? ORDER BY pid')
+    .all(String(artistId))
+    .map((row) => row.pid);
+}
