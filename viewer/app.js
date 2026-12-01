@@ -3217,11 +3217,11 @@ async function loadTagUsage() {
   }
 }
 
-/** 封面右下角那颗红心。`filled` 为真就是收藏着（公开），未收藏画空心。 */
+/** 封面右下角那颗红心。共用一条心形路径：未收藏描边空心，收藏过填实心红。 */
 function heartIcon(filled) {
-  return `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-    <path d="M8 13.6C5.7 12.1 2.6 9.7 2.6 7 2.6 5.1 4 3.6 5.8 3.6c.9 0 1.7.4 2.2 1.1.5-.7 1.3-1.1 2.2-1.1C12 3.6 13.4 5.1 13.4 7c0 2.7-3.1 5.1-5.4 6.6z"
-      fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+  return `<svg class="bm-heart" viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+    <path d="M12 21.35 10.55 20.03C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+      fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
   </svg>`;
 }
 
