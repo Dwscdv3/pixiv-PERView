@@ -42,7 +42,15 @@ import {
   applyDelta,
   createWriter,
   dbPath,
+  artistWorkCount,
+  artistWorks,
+  ensureArtist,
+  loadArtists,
+  loadRatings,
   loadRecords as loadRecordsFromDb,
+  inTransaction,
+  maxArtistRating,
+  updateArtist,
   loadSourceMeta,
   openDb,
 } from '../src/db.mjs';
@@ -67,6 +75,7 @@ import { createGuard, DEFAULT_GUARD } from '../src/guard.mjs';
 import { RequestPacer, DEFAULT_PACER } from '../src/pacer.mjs';
 import { withDefaults } from '../src/config.mjs';
 import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
+import { nextCheckAt } from '../src/artist-schedule.mjs';
 import { syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
 import { createMediaStore, ORIG_EXTENSIONS } from './media.mjs';
@@ -130,6 +139,8 @@ const state = {
   byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
   byType: new Map(), // type -> 记录数（illust / manga / ugoira / novel）
+  artists: new Map(), // 作者 uid -> { artist_id, name, avatar, cursor, last_sync, next_check_at, complete }
+  artistWorks: new Map(), // 作者 uid -> 库里已知作品数（含没收藏的）
   imageIndex: new Map(), // `${pid}` -> { pages: Set<number>, ugoira: bool }
   thumbJobs: new Map(), // 缩略图生成去重
   client: null,
@@ -652,6 +663,34 @@ function saveDoc(key, { records, pids, deleted, meta, persist }) {
   const account = persist?.account ?? state.uid;
   const source = persist?.source ?? key;
   applyDelta(state.db, { account, source, records, pids, deleted, meta, writer: state.dbWriter });
+}
+
+/**
+ * 把作者索引和「每个作者库里有几件作品」读进内存。
+ *
+ * 收藏列表是按收藏铺开的，作者页要的是「这个人有多少作品」—— 包括没收藏的那些，
+ * 所以这个数只能从作品层数（crawled 之后会大于收藏数）。
+ */
+async function loadArtistsIntoState() {
+  state.artists = new Map();
+  for (const row of loadArtists(state.db)) {
+    state.artists.set(String(row.artist_id), {
+      artist_id: String(row.artist_id),
+      name: row.name ?? '',
+      avatar: row.avatar ?? '',
+      cursor: row.cursor ?? '',
+      last_sync: row.last_sync ?? '',
+      next_check_at: row.next_check_at ?? '',
+      complete: Number(row.complete) || 0,
+    });
+  }
+
+  state.artistWorks = new Map();
+  const rows = state.db
+    .prepare('SELECT author_id, COUNT(*) AS c FROM artworks WHERE author_id IS NOT NULL GROUP BY author_id')
+    .all();
+  for (const row of rows) state.artistWorks.set(String(row.author_id), row.c);
+  console.log(`  作者索引：${state.artists.size} 位`);
 }
 
 async function refreshIndex() {
@@ -3996,11 +4035,100 @@ async function handleApi(req, res, url) {
       if (state.imageIndex.has(String(record.pid))) entry.done += 1;
     }
 
+    // 作者评分（按账号）与「库里有几件作品」（跨账号）都挂到行上：
+    // 评分用于左栏那排星星，works 用于作者页标题和「收藏了一部分」的对比
+    const scores = loadRatings(state.db, state.uid);
+
     const authors = [...map.values()]
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-      .map((item) => ({ ...item, sources: [...item.sources] }));
+      .map((item) => ({
+        ...item,
+        sources: [...item.sources],
+        works: state.artistWorks.get(item.author_id) ?? item.count,
+        score: scores.get(item.author_id)?.score ?? 0,
+      }));
 
     return sendJson(res, 200, { total: authors.length, authors });
+  }
+
+  /* ── 作者评分 ──────────────────────────────────────────────
+   * GET  /api/artist-ratings                    当前账号给作者打的分
+   * POST /api/artist-ratings { artist_id, score }  0~10，0 = 清除
+   *
+   * 评分是**用户数据**，按账号分开存（artist_ratings）；作者索引是跨账号共用的，
+   * 只有 next_check_at 会按「所有账号里的最高分」重算 —— 切账号不该让查的频率抖。
+   */
+  if (url.startsWith('/api/artist-ratings')) {
+    if (req.method === 'POST') {
+      const body = await readBody(req);
+      const artistId = String(body.artist_id ?? '').trim();
+      if (!/^\d+$/.test(artistId)) return sendJson(res, 400, { error: '作者 uid 不合法' });
+
+      const raw = Number(body.score);
+      const score = Number.isFinite(raw) ? Math.max(0, Math.min(10, Math.round(raw))) : 0;
+      const at = new Date().toISOString();
+
+      inTransaction(state.db, () => {
+        if (score === 0) state.dbWriter.deleteRating(state.uid, artistId);
+        else state.dbWriter.rating(state.uid, artistId, score, at);
+      });
+
+      // 频率按所有账号的最高分算
+      const best = maxArtistRating(state.db, artistId);
+      const next = nextCheckAt(best);
+      ensureArtist(state.db, artistId, body.name ?? null);
+      updateArtist(state.db, artistId, { next_check_at: next });
+      const cached = state.artists.get(artistId);
+      if (cached) cached.next_check_at = next;
+      else state.artists.set(artistId, { artist_id: artistId, name: String(body.name ?? ''), next_check_at: next });
+
+      return sendJson(res, 200, { ok: true, artist_id: artistId, score, at, best, next_check_at: next });
+    }
+
+    const ratings = {};
+    for (const [artistId, item] of loadRatings(state.db, state.uid)) {
+      ratings[artistId] = item;
+    }
+    return sendJson(res, 200, { artist_id: null, ratings });
+  }
+
+  /* ── 作者页 ────────────────────────────────────────────────
+   * GET /api/artist/:id/works?offset=&limit=
+   *
+   * 作品层是跨账号共用的，所以这里返回的是「库里已知的这位作者的全部作品」——
+   * 收藏过的是其中一部分（带 source / id / 收藏标签），没收藏的也在，只是不能编辑收藏。
+   */
+  const artistMatch = url.match(/^\/api\/artist\/(\d+)(?:\/works)?(?:\?|$)/);
+  if (artistMatch && req.method === 'GET') {
+    const artistId = artistMatch[1];
+    const offset = Math.max(0, Number(params.get('offset') ?? 0) || 0);
+    const limit = Math.min(Number(params.get('limit') ?? 60) || 60, 200);
+
+    const rows = artistWorks(state.db, state.uid, artistId, { offset, limit });
+    const total = artistWorkCount(state.db, artistId);
+    const artist = state.artists.get(artistId) ?? null;
+
+    return sendJson(res, 200, {
+      artist_id: artistId,
+      artist: artist
+        ? {
+            artist_id: artist.artist_id,
+            name: artist.name,
+            avatar: artist.avatar,
+            last_sync: artist.last_sync,
+            next_check_at: artist.next_check_at,
+            complete: artist.complete,
+          }
+        : null,
+      total,
+      offset,
+      limit,
+      items: rows.map((record) => ({
+        ...decorate(record),
+        source: record.source ?? '',
+        bookmarked: Boolean(record.source),
+      })),
+    });
   }
 
   /* ── 账号 ──────────────────────────────────────────────────
@@ -6228,6 +6356,7 @@ async function main() {
   });
 
   await loadRecords();
+  await loadArtistsIntoState();
   await refreshIndex();
 
   state.tagGroups = createTagGroupStore(tagGroupsPath(), {

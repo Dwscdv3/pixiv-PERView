@@ -908,6 +908,51 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* 作者评分：平时只显示一个小数字，鼠标移到这一行才把 10 颗星换出来。
+   星星只占数字那点位置，所以悬停时把 .cnt 藏起来 —— 侧栏一行放不下两样东西。 */
+.side-item .as-score {
+  flex: 0 0 auto;
+  color: #f5c542;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.side-item .as-stars {
+  display: none;
+  flex: 0 0 auto;
+  gap: 1px;
+  align-items: center;
+}
+
+.side-item:hover .as-stars { display: flex; }
+.side-item:hover .as-score { display: none; }
+.side-item:hover .cnt { display: none; }
+
+.as-star {
+  width: 10px;
+  height: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 用伪元素画星：空星是描边色，打过分 / 悬停预览是金色 */
+.as-star::before {
+  content: '★';
+  font-size: 10px;
+  line-height: 1;
+  color: var(--line);
+  transition: color .1s;
+}
+
+.as-star.on::before { color: #f5c542; }
+.as-star.preview::before { color: #f5c542; }
+
 .side-head {
   font-size: 13px;
   font-weight: 600;

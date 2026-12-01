@@ -385,6 +385,7 @@ export function createWriter(db) {
   const dropMarkStmt = db.prepare('DELETE FROM bookmarks WHERE account = ? AND pid = ? AND source = ?');
   const dropSourceStmt = db.prepare('DELETE FROM bookmarks WHERE account = ? AND source = ?');
   const metaStmt = db.prepare(upsertSql('source_meta', ['account', 'source', 'kind', 'last_sync', 'source_total'], ['account', 'source']));
+  const dropRatingStmt = db.prepare('DELETE FROM artist_ratings WHERE account = ? AND artist_id = ?');
 
   const pick = (row, columns) => {
     const values = columns.map((column) => (row[column] === undefined ? null : row[column]));
@@ -438,6 +439,10 @@ export function createWriter(db) {
     },
     rating(account, artistId, score, at) {
       ratingStmt.run(String(account), String(artistId), score ?? null, at ?? null);
+    },
+    /** 0 分 = 清除，不是「打 0 分」。 */
+    deleteRating(account, artistId) {
+      dropRatingStmt.run(String(account), String(artistId));
     },
   };
 }
@@ -547,6 +552,65 @@ export function loadRatings(db, account) {
   const map = new Map();
   for (const row of rows) map.set(String(row.artist_id), { score: row.score, at: row.at });
   return map;
+}
+
+/**
+ * 作者页：某个作者名下的作品，带上「当前账号有没有收藏它」。
+ *
+ * 作品层是跨账号共用的，收藏层按账号 —— LEFT JOIN 出来，没收藏的 source 就是 NULL。
+ * 排序用发布时间倒序：新作品在前，和 pixiv 作者页一致。
+ */
+export function artistWorks(db, account, artistId, { offset = 0, limit = 60 } = {}) {
+  const rows = db
+    .prepare(
+      `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
+              a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
+              a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
+              a.ai_type, a.status, a.url,
+              b.source, b.seq, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed
+         FROM artworks a
+    LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+        WHERE a.author_id = ?
+        ORDER BY COALESCE(a.published, '') DESC, a.pid DESC
+        LIMIT ? OFFSET ?`,
+    )
+    .all(String(account), String(artistId), limit, offset);
+
+  return rows.map((row) => toRecord(row, row));
+}
+
+export function artistWorkCount(db, artistId) {
+  return db.prepare('SELECT COUNT(*) AS c FROM artworks WHERE author_id = ?').get(String(artistId)).c;
+}
+
+/** 所有账号里这个作者的最高分 —— 调度频率按它算，切账号不会让频率抖。 */
+export function maxArtistRating(db, artistId) {
+  const row = db
+    .prepare('SELECT MAX(score) AS score FROM artist_ratings WHERE artist_id = ?')
+    .get(String(artistId));
+  return row?.score ?? 0;
+}
+
+/**
+ * 只更新作者索引里的几个字段（不动整行）。
+ *
+ * 单独写这个是因为 `createWriter().artist()` 是整行 upsert：只传 artist_id 和
+ * next_check_at 会把名字、游标一起清成 NULL。
+ */
+export function updateArtist(db, artistId, fields = {}) {
+  const columns = ['name', 'avatar', 'cursor', 'last_sync', 'next_check_at', 'complete'].filter(
+    (key) => fields[key] !== undefined,
+  );
+  if (columns.length === 0) return false;
+  const sets = columns.map((key) => `${key} = ?`).join(', ');
+  const values = columns.map((key) => fields[key]);
+  db.prepare(`UPDATE artists SET ${sets} WHERE artist_id = ?`).run(...values, String(artistId));
+  return true;
+}
+
+/** 作者索引里还没有这个人时补一行（爬到新作者时用）。 */
+export function ensureArtist(db, artistId, name = null) {
+  db.prepare('INSERT OR IGNORE INTO artists(artist_id, name) VALUES(?, ?)').run(String(artistId), name);
 }
 
 /** 某个作者名下的作品 pid（作品层直接反查，不需要额外的索引表）。 */

@@ -57,6 +57,7 @@ import { RequestPacer } from './pacer.mjs';
 import { withDefaults } from './config.mjs';
 import { RateLimiter } from './http.mjs';
 import { planTagConversion } from './tag-convert.mjs';
+import { nextCheckAt, periodDays } from './artist-schedule.mjs';
 import { normalizeGroups } from '../viewer/tag-groups.mjs';
 import { hasUsableMeta, isPlaceholderText } from './placeholder.mjs';
 import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
@@ -1741,6 +1742,39 @@ await test('公开↔私密搬移：目标写入 + 原来源删除，最后只�
   assert.ok(row, '搬过去的那条不能被删掉 —— 删除要按来源限定');
   assert.equal(row.source, 'illustPrivate');
   db.close();
+});
+
+console.log('\n作者调度 —— 评分决定多久查一次\n');
+
+await test('评分映射到周期：9~10 三天、未评分两周、1~2 三个月', () => {
+  assert.equal(periodDays(10), 3);
+  assert.equal(periodDays(9), 3);
+  assert.equal(periodDays(8), 7);
+  assert.equal(periodDays(7), 7);
+  assert.equal(periodDays(6), 14);
+  assert.equal(periodDays(5), 14);
+  assert.equal(periodDays(4), 30);
+  assert.equal(periodDays(3), 30);
+  assert.equal(periodDays(2), 90);
+  assert.equal(periodDays(1), 90);
+  assert.equal(periodDays(0), 14, '未评分按 14 天');
+  assert.equal(periodDays(undefined), 14);
+  assert.equal(periodDays('乱写'), 14, '非法值也按未评分');
+});
+
+await test('下次检查时间落在周期的 0.85~1.15 倍之间', () => {
+  const now = Date.parse('2026-12-01T00:00:00.000Z');
+  const day = 86400000;
+
+  const min = nextCheckAt(9, { now, random: () => 0 });
+  const max = nextCheckAt(9, { now, random: () => 1 });
+  assert.equal(Date.parse(min) - now, Math.round(3 * day * 0.85));
+  assert.equal(Date.parse(max) - now, Math.round(3 * day * 1.15));
+
+  // 抖动必须是真的随机源，否则几百个作者会在同一分钟一起出门
+  const a = nextCheckAt(7, { now, random: () => 0.2 });
+  const b = nextCheckAt(7, { now, random: () => 0.8 });
+  assert.notEqual(a, b);
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

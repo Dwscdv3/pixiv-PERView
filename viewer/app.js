@@ -1003,13 +1003,33 @@ function sidebarItemHtml(item) {
   return tagRowHtml(item.data, item.showBadge);
 }
 
+/** 作者行的 10 颗星：0 = 没打过分，点当前分值那颗等于清除（和作品评分同口径）。 */
+function authorStarsHtml(a) {
+  const score = Number(a.score) || 0;
+  let stars = '';
+  for (let value = 1; value <= 10; value += 1) {
+    stars +=
+      `<button type="button" class="as-star${value <= score ? ' on' : ''}" data-star="${value}"` +
+      ` data-star-author="${escapeHtml(a.author_id)}" aria-label="打 ${value} 分"></button>`;
+  }
+  return `<span class="as-stars">${stars}</span>`;
+}
+
 function authorRowHtml(a) {
+  const score = Number(a.score) || 0;
+  // 打过分的行在名字后面挂一个小数字，星星只在悬停时出现（侧栏一行放不下 10 颗常驻）
+  const badge = score > 0 ? `<span class="as-score" title="作者评分 ${score}/10">${score}</span>` : '';
+  const count = a.count !== a.works && a.works
+    ? `${a.count}/${a.works}`
+    : String(a.count);
   return `
     <div class="side-item${a.author_id === state.authorId ? ' active' : ''}"
          data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(a.name)}">
       <img class="avatar" src="/api/avatar/${encodeURIComponent(a.author_id)}" loading="lazy" alt="">
       <span class="name">${escapeHtml(a.name)}</span>
-      <span class="cnt">${a.count}</span>
+      ${badge}
+      ${authorStarsHtml(a)}
+      <span class="cnt" title="${a.count} 个收藏${a.works ? ` / 库里 ${a.works} 件` : ''}">${count}</span>
     </div>`;
 }
 
@@ -1474,6 +1494,47 @@ els.sideTabs.addEventListener('click', (event) => {
   loadSidePanel();
 });
 
+/** 作者打分：POST 之后只更新这一行，不重拉整个列表（会丢滚动位置）。 */
+async function rateArtist(artistId, value) {
+  const author = state.authors.find((item) => String(item.author_id) === String(artistId));
+  // 点当前分值那颗 = 清除（0 分），和作品评分的交互一致
+  const next = author && Number(author.score) === value ? 0 : value;
+
+  if (author) author.score = next;
+  renderAuthors();
+
+  try {
+    const data = await api('/api/artist-ratings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artist_id: String(artistId), score: next, name: author?.name ?? '' }),
+    });
+    if (author) author.score = data.score;
+    renderAuthors();
+  } catch (err) {
+    // 写失败就把分数退回上一次的值，别让界面显示一个没存上的分数
+    if (author) author.score = next === 0 ? value : 0;
+    renderAuthors();
+    toast(`作者评分没存上：${err.message}`, 'err');
+  }
+}
+
+// 鼠标划过星星时左边全部点亮，给个「点下去会是几分」的预览
+els.sideList.addEventListener('mouseover', (event) => {
+  const star = event.target.closest('.as-star');
+  if (!star) return;
+  const value = Number(star.dataset.star);
+  for (const item of star.parentElement.children) {
+    item.classList.toggle('preview', Number(item.dataset.star) <= value);
+  }
+});
+
+els.sideList.addEventListener('mouseout', (event) => {
+  const star = event.target.closest('.as-star');
+  if (!star) return;
+  for (const item of star.parentElement.children) item.classList.remove('preview');
+});
+
 els.sideList.addEventListener('click', (event) => {
   const more = event.target.closest('[data-more]');
   if (more) {
@@ -1486,6 +1547,13 @@ els.sideList.addEventListener('click', (event) => {
   if (moreGroup) {
     event.stopPropagation();
     openGroupMenu(moreGroup.dataset.moreGroup, moreGroup);
+    return;
+  }
+
+  const star = event.target.closest('.as-star');
+  if (star) {
+    event.stopPropagation();
+    rateArtist(star.dataset.starAuthor, Number(star.dataset.star));
     return;
   }
 
