@@ -1521,6 +1521,10 @@ body {
   position: absolute;
   right: 7px;
   bottom: 7px;
+  /* 信息叠在图上时，.info（在 DOM 里排在 .frame 后面）的渐变会盖住这里，
+     而且里面的作者名 / 星星设了 pointer-events:auto，会把点击截走。
+     层级提到它们之上，红心才看得见、点得到。 */
+  z-index: 3;
   width: 32px;
   height: 32px;
   padding: 0;
