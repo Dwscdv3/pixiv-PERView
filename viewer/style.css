@@ -1521,25 +1521,24 @@ body {
   position: absolute;
   right: 7px;
   bottom: 7px;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 50%;
-  background: rgba(0, 0, 0, .52);
+  background: transparent;
   color: rgba(255, 255, 255, .95);
-  /* 两圈阴影：外圈把按钮从封面上托起来，内圈细描边让空心心在浅色画面上也看得清 */
-  box-shadow: 0 2px 7px rgba(0, 0, 0, .45), inset 0 0 0 1px rgba(255, 255, 255, .25);
+  /* 没有圆形背景：阴影落在心形本身上（下面 .bm-heart 的 drop-shadow），
+     不然浅色封面上白心会看不清。 */
   cursor: pointer;
-  transition: background .15s, color .15s, transform .15s;
+  transition: color .15s, transform .15s;
 }
 
-.card .card-bm:hover { background: rgba(0, 0, 0, .78); transform: scale(1.06); }
+.card .card-bm:hover { transform: scale(1.08); }
 .card .card-bm.on { color: #ff4d6d; }
-.card .card-bm .bm-heart { filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .5)); }
-.card .card-bm .lock { position: absolute; right: 2px; bottom: 2px; color: #fff; }
+.card .card-bm .bm-heart { filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .7)); }
+.card .card-bm .lock { position: absolute; right: 2px; bottom: 2px; color: #fff; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .8)); }
 
 /* ---------- 星级评分 ---------- */
 
