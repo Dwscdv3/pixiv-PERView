@@ -47,7 +47,8 @@ export function accountsFilePath(root) {
 /**
  * cookie 归一化：一行一个 cookie、以 # 开头的是注释，拼成 `a=b; c=d`。
  *
- * 和 cli.mjs 里读 cookies.txt 的规则保持一致 —— 两边对同一个文件的解读不能分叉。
+ * 读 cookies.txt 的规则（一行一个 cookie、# 开头是注释）统一在这里，
+ * 别在别处再抄一份 —— 同一个文件两种解读迟早会分叉。
  */
 export function normalizeCookieText(text) {
   return String(text ?? '')
@@ -160,7 +161,7 @@ export function userPaths(root, uid) {
  *
  * 只改内存里的 state.config，**不写回 config.json** —— 配置文件里仍然保留
  * 相对的默认值（data/bookmarks-*.json），换账号时由这里重新算一遍。
- * cli.mjs 与 viewer/server.mjs 都调它，两边不会各有一套路径规则。
+ * 查看器与迁移脚本都调它，不会各有一套路径规则。
  */
 export function applyUserDataDir(config, root, uid) {
   if (!config || !uid) return config;

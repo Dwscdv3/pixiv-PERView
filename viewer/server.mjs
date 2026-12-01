@@ -2327,8 +2327,8 @@ async function markRecordUnavailable(record) {
 }
 
 /* ── 收藏同步（前端） ──────────────────────────────────────
- * 跑的就是 cli.mjs 那套：buildChannels → syncKind → syncTagsForChannel。
- * 抽到 src/channels.mjs 之后两边共用一份，命令行和界面不会各跑各的口径。
+ * 跑的是 src/channels.mjs 那套：buildChannels → syncKind → syncTagsForChannel。
+ * 规则只有这一份，不另写一套。
  *
  * 这是**批量**任务，走普通通道（fast:false）：别因为「用户点了按钮」就当成快速请求，
  * 一次同步是几十上百个请求，图快只会换来封号。
@@ -6161,7 +6161,7 @@ async function main() {
   if (guardStatus.blocked) {
     console.warn(
       '\n⚠️  上次检测到 pixiv 的「过度访问警告」，下载队列已停用。' +
-        '\n   在界面点「恢复运行」，或执行 node src/cli.mjs resume。\n',
+        '\n   在界面底部横幅上点「我已了解，恢复运行」。\n',
     );
   } else if (guardStatus.dailyExhausted) {
     console.warn(`\n⚠️  今日下载额度已用完（${guardStatus.daily.files} 个文件），明天自动恢复。\n`);

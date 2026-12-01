@@ -168,7 +168,7 @@ export async function syncKind(client, options) {
   if (missingSeq > 0 && !full) {
     throw new SyncAbort(
       `${label}：本地有 ${missingSeq} 条记录还没有 id（收藏顺序号），属于旧版本数据。` +
-        `请先运行一次  node src/cli.mjs sync --full  完成迁移，之后再回到增量模式。`,
+        `请在查看器里跑一次「全量同步」完成迁移，之后再回到增量模式。`,
     );
   }
 

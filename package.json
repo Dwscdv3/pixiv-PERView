@@ -13,13 +13,7 @@
   ],
   "type": "module",
   "description": "色廊 / Dollery —— Pixiv 收藏的本地浏览、同步与下载",
-  "bin": {
-    "dollery": "./src/cli.mjs"
-  },
   "scripts": {
-    "sync": "node src/cli.mjs sync",
-    "sync:full": "node src/cli.mjs sync --full",
-    "status": "node src/cli.mjs status",
     "selftest": "node src/selftest.mjs"
   },
   "engines": {
