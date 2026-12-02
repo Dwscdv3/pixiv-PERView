@@ -266,10 +266,7 @@ async function loadConfig() {
  *
  * effect 决定改完怎么生效：
  *   live    立即生效（pacer 参数、AVIF 质量这类运行时现读的）
- *   restart 需要重启查看器（限速间隔、代理、userId、cookie 都已烘进 client / limiter）
- *   cli     查看器还没读，目前只有命令行在用 —— 这是**临时状态**：
- *           第 7 条（收藏同步搬进前端）落地后，这些字段要重新标成 live / restart。
- *   none    代码里还没有任何实现（AI 那组），面板里锁住
+ *   restart 需要重启查看器（限速间隔、代理都已烘进 client / limiter）
  */
 const CONFIG_FIELDS = [
   // 启动
@@ -328,7 +325,7 @@ const CONFIG_FIELDS = [
 /**
  * 给面板的字段表：把「密钥从哪来」塞进输入框的 placeholder。
  *
- * 服务端允许留空、退回读 GEMINI_API_KEY / GOOGLE_API_KEY（命令行习惯），
+ * 服务端允许留空、退回读 GEMINI_API_KEY / GOOGLE_API_KEY，
  * 但这份信息放在说明文字里太长，写在框里一眼就能看到，也不会挤占两行。
  */
 function configFieldsForClient() {
@@ -2686,7 +2683,7 @@ async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
   const today = localDateString();
 
   try {
-    // 开跑前再看一眼禁令：排队期间命令行可能刚写下「过度访问警告」
+    // 开跑前再看一眼禁令：排队期间它可能已经被改写（手动编辑 / 另一个实例）
     await state.guard.assertAllowed();
 
     for (let i = 0; i < artistIds.length; i += 1) {
@@ -2724,7 +2721,7 @@ async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
           onProgress: async (event) => {
             artistJob.artistWorksDone = event.done;
             artistJob.artistWorksTotal = event.total;
-            // 每批一次请求，照命令行的做法记账
+            // 每批一次请求，记一笔（守卫按请求数巡检）
             await state.guard.bump({ requests: 1 });
           },
           shouldStop: () => artistJob.stopRequested,
@@ -2977,7 +2974,7 @@ function syncLog(text) {
 
 async function runSyncJob(channels, { full, dryRun }) {
   try {
-    // 开跑前再看一眼禁令：排队期间命令行可能刚写下「过度访问警告」
+    // 开跑前再看一眼禁令：排队期间它可能已经被改写（手动编辑 / 另一个实例）
     await state.guard.assertAllowed();
 
     for (const entry of channels) {
@@ -3009,7 +3006,7 @@ async function runSyncJob(channels, { full, dryRun }) {
           syncJob.page = event.page;
           syncJob.fetched = event.fetchedSoFar;
           syncJob.serverTotal = event.serverTotal;
-          // 每翻一页就是一次请求，照命令行的做法记账
+          // 每翻一页就是一次请求，记一笔（守卫按请求数巡检）
           await state.guard.bump({ requests: 1 });
           if (syncJob.stopRequested) throw new SyncStopRequested();
         },
@@ -3028,7 +3025,7 @@ async function runSyncJob(channels, { full, dryRun }) {
         syncLog(`⚠ ${entry.label}：${result.warning}`);
       }
 
-      // 标签补抓：dry-run 不写文件，跳过；关掉的话照命令行的开关走
+      // 标签补抓：dry-run 不写文件，跳过；bookmarkTags.enabled 关掉就不抓
       if (state.config.bookmarkTags?.enabled && !dryRun && !syncJob.stopRequested) {
         // 全量是「逐标签反推」（几百个标签），差分是「逐作品补抓」（本次新增几条）
         syncJob.current = `${entry.label} · ${full ? '反推收藏标签' : '补抓收藏标签'}`;
@@ -6189,7 +6186,7 @@ async function handleApi(req, res, url) {
   }
 
   if (url.startsWith('/api/stats')) {
-    // 命令行那边可能刚写了禁令，先把磁盘状态同步进来
+    // 磁盘上的禁令可能比内存新（手动改过 / 另一个实例写的），先同步进来
     if (state.guard) await state.guard.refresh();
 
     let allPagesTotal = 0;

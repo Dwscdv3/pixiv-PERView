@@ -363,13 +363,13 @@ export function createGuard({ client = null, statePath, thresholds = {}, log = (
   /**
    * 从磁盘重新读一次状态。
    *
-   * 命令行和查看器是两个进程：命令行那边巡检到警告写了禁令，正在跑的查看器
-   * 内存里还是旧的，会继续下载。所以界面每次拉状态前都调一次。
+   * 禁令不一定是本进程写的：手动改过 guard-state.json、或者另开了一个实例，
+   * 正在跑的这边内存里还是旧的，会继续下载。所以界面每次拉状态前都调一次。
    * 本地有未落盘的账本时不覆盖（那说明本进程才是最权威的）。
    */
   async function refresh() {
     try {
-      // 谁最后写的就听谁的：文件比本进程写得晚，说明是另一个进程（比如命令行）改的
+      // 谁最后写的就听谁的：文件比本进程最后一次落盘还晚，说明是别处（手动编辑 / 另一个实例）改的
       const stat = await fs.stat(statePath);
       if (stat.mtimeMs <= lastSaveMs + 500) return;
 

@@ -18,11 +18,10 @@
 /**
  * 配置的默认值与合并规则。
  *
- * 抽成单独模块是因为命令行和查看器都要用：命令行一直有这份默认值，
- * 而查看器曾经直接返回 `JSON.parse` 的结果 —— config.json 里少写一段，
- * 那边就是 `undefined`。收藏标签开关（bookmarkTags）就是这么静默失效的：
- * 文件里没写 → `config.bookmarkTags?.enabled` 恒为 undefined → 同步时永远不抓标签，
- * 界面上还看不到任何报错。
+ * 单独成模块，是为了让「默认值」只有一份：以前查看器直接返回 `JSON.parse` 的结果，
+ * config.json 里少写一段，那边就是 `undefined`。收藏标签开关（bookmarkTags）就是这么
+ * 静默失效的：文件里没写 → `config.bookmarkTags?.enabled` 恒为 undefined →
+ * 同步时永远不抓标签，界面上还看不到任何报错。
  */
 import { DEFAULT_PACER } from './pacer.mjs';
 
