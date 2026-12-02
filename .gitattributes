@@ -10,5 +10,6 @@ data/*.json indent=2
 *.md text eol=lf
 
 # 批处理反过来必须 CRLF —— cmd 解析 LF 换行的 .bat 在 goto 跳转上会出问题
+# 中文按 GBK（936）写进工作区，仓库里仍存 UTF-8，diff 才看得懂
+*.cmd text eol=crlf working-tree-encoding=GBK
 *.bat text eol=crlf
-*.cmd text eol=crlf

@@ -622,5 +622,8 @@ state.records.concat(state.looseRecords)`，那份快照里没有新作品，所
 - **翻译走配置里的代理**：官方 SDK 的 `httpOptions.fetch` 换成了项目自己的 `httpsRequest`，
   否则 Node 自带 fetch 不认代理，在国内直接 fetch failed。
 - 改前端记得同步 `index.html` 里的 `app.js?v=` / `style.css?v=`。
+- `.cmd` 在工作区是 **GBK（936）** 编码，仓库里存 UTF-8（`.gitattributes` 的
+  `working-tree-encoding=GBK`）。cmd.exe 按系统 ANSI 页解析脚本，存成 UTF-8 中文必乱码；
+  改脚本时注意保存编码，别被编辑器顺手转成 UTF-8。
 - 改 `viewer/server.mjs` 或 `src/*` 要重启查看器 —— 托盘菜单里有「重启后端」，不用重开 `PERView.exe`。
 - `config.example.json` 是给人抄的模板：`config.json` 结构有变动时要跟着更新。

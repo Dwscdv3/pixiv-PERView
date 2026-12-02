@@ -1,6 +1,6 @@
 @echo off
-rem Keep this file ASCII-only. cmd.exe parses .cmd with the system ANSI code page,
-rem so any UTF-8 Chinese here turns into garbage. All Chinese output comes from Node.
+rem This file is GBK (code page 936), like every .cmd here; the text in it is
+rem plain ASCII. Git stores it as UTF-8 (working-tree-encoding in .gitattributes).
 rem
 rem Builds launcher\PERView.cs into PERView.exe at the repo root.
 rem Uses the csc.exe that ships with .NET Framework 4.x (present on every Windows).

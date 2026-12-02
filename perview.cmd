@@ -1,6 +1,7 @@
 @echo off
-rem Keep this file ASCII-only. cmd.exe parses .cmd with the system ANSI code page,
-rem so any UTF-8 Chinese here turns into garbage. All Chinese output comes from Node.
+rem This file is GBK (code page 936). cmd.exe parses .cmd with the system ANSI
+rem code page, so Chinese in here must be GBK bytes -- not UTF-8. Git stores it
+rem as UTF-8 (working-tree-encoding=GBK in .gitattributes).
 rem
 rem PERView launcher: one entry point for the server and the front end.
 rem Browser mode and port come from config.json ("launch" section):
@@ -23,7 +24,7 @@ if errorlevel 1 (
 )
 
 echo ==========================================================
-echo   COLLECTION VIEWER
+echo   色廊
 echo ----------------------------------------------------------
 echo   Starts the local server and opens the front end.
 echo   Closing the console with Ctrl+C shuts down cleanly.
