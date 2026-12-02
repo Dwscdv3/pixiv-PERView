@@ -47,6 +47,7 @@ import {
   loadArtists,
   loadFollows,
   loadLooseArtworks,
+  loadLooseByArtist,
   loadRatings,
   loadTagGroups,
   loadRecords,
@@ -77,6 +78,7 @@ import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
 import { buildTranslatePrompt, parseTranslation, splitParagraphs } from './ai.mjs';
 import { normalizeDelays } from '../viewer/ugoira.mjs';
 import { decodeHtmlEntities, htmlToText } from './html-text.mjs';
+import { orderRecords, seededShuffle } from './record-order.mjs';
 import {
   applyUserDataDir,
   migrateLegacyData,
@@ -1981,6 +1983,58 @@ await test('未收藏的作品：loadLooseArtworks 只挑没有收藏行的那�
 
   assert.deepEqual(loadLooseArtworks(db, 'B').map((r) => r.pid), ['1', '2'], '各账号各算各的');
   db.close();
+});
+
+await test('抓完作者增量进池：loadLooseByArtist 只给这一位、这个账号没收藏的作品', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.artwork({ pid: '1', title: '作者 X 没收藏', author_id: 'X' });
+    writer.artwork({ pid: '2', title: '作者 X 被 A 收藏', author_id: 'X' });
+    writer.artwork({ pid: '3', title: '作者 Y 没收藏', author_id: 'Y' });
+    writer.record({ pid: '2', title: '作者 X 被 A 收藏' }, { account: 'A', source: 'illustPublic' });
+  });
+
+  // 形状要和 loadLooseArtworks 一致，才能直接灌进 state.looseRecords
+  const byArtist = loadLooseByArtist(db, 'A', 'X');
+  const full = loadLooseArtworks(db, 'A');
+  assert.deepEqual(byArtist.map((r) => r.pid), ['1'], '只算这位作者、且只算 A 没收藏的');
+  assert.deepEqual(Object.keys(byArtist[0]).sort(), Object.keys(full.find((r) => r.pid === '1')).sort(), '字段形状与全量加载一致');
+  assert.equal(byArtist[0].source, undefined, '未收藏的作品没有来源');
+  assert.deepEqual(loadLooseByArtist(db, 'B', 'X').map((r) => r.pid), ['1', '2'], '别的账号看到的未收藏集合不同');
+  db.close();
+});
+
+await test('排序：发布日期正倒序、缺日期沉底、收藏序号两档不变', () => {
+  const list = [
+    { pid: '3', id: 30, published: '2024-05-01T10:00:00+09:00' },
+    { pid: '1', id: 10, published: '2022-01-01T00:00:00+09:00' },
+    { pid: '4', id: 40, published: '' },
+    { pid: '2', id: 20, published: '2023-03-02T09:00:00+09:00' },
+  ];
+  assert.deepEqual(orderRecords(list, 'asc').map((r) => r.pid), ['1', '2', '3', '4'], 'asc 按收藏序号升序');
+  assert.deepEqual(orderRecords(list, 'desc').map((r) => r.pid), ['4', '3', '2', '1'], 'desc 按收藏序号降序');
+  assert.deepEqual(orderRecords(list, 'pubAsc').map((r) => r.pid), ['1', '2', '3', '4'], '发布日期旧→新，缺日期排末尾');
+  assert.deepEqual(orderRecords(list, 'pubDesc').map((r) => r.pid), ['3', '2', '1', '4'], '发布日期新→旧，缺日期仍排末尾');
+
+  // 同一时刻的作品按 pid 兜底，避免分页之间顺序漂移
+  const tie = [
+    { pid: '9', published: '2024-01-01T00:00:00+09:00' },
+    { pid: '5', published: '2024-01-01T00:00:00+09:00' },
+  ];
+  assert.deepEqual(orderRecords(tie, 'pubDesc').map((r) => r.pid), ['5', '9'], '同日作品按 pid 升序兜底，顺序稳定');
+  assert.deepEqual(orderRecords(list, 'unknown').map((r) => r.pid), ['1', '2', '3', '4'], '未知档位回落到收藏序号升序');
+});
+
+await test('随机排序：同种子同顺序，异种子不同', () => {
+  const list = Array.from({ length: 20 }, (_, i) => ({ pid: String(i) }));
+  const a = seededShuffle(list, 42).map((r) => r.pid);
+  const b = seededShuffle(list, 42).map((r) => r.pid);
+  const c = seededShuffle(list, 43).map((r) => r.pid);
+  assert.deepEqual(a, b, '同种子必须洗出同一顺序，否则翻页会重复/漏项');
+  assert.notDeepEqual(a, c, '不同种子应当不同');
+  assert.deepEqual(new Set(a), new Set(list.map((r) => r.pid)), '洗牌不丢不重');
+  assert.notEqual(list.map((r) => r.pid).join(','), a.join(','), '确实打乱了');
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

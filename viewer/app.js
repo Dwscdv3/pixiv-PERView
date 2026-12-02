@@ -852,12 +852,45 @@ function syncFilterUI() {
   syncFilterActive();
 }
 
+/**
+ * 当前是不是「无筛选视图」—— 来源一个都不选，网格连作品层里没收藏的一起列。
+ * 判据只看 sources，和 poolFor()/scope.sources 完全一致：types 默认全选，不参与判断。
+ */
+function isAllWorksView() {
+  return state.filters.sources.size === 0;
+}
+
+/** 收藏顺序的两档（按收藏序号 id 排），在含未收藏作品的无筛选视图里没有意义。 */
+const BOOKMARK_SORTS = new Set(['asc', 'desc']);
+
+/**
+ * 实际发给后端的排序档位。
+ *
+ * 无筛选视图里有未收藏作品，它们没有收藏序号，按收藏顺序排会乱；此时把收藏顺序
+ * 临时替换成发布日期倒序（= PID 倒序），但 **settings.sort 记忆值不动** ——
+ * 用户切回「只看收藏」时自动恢复原来的收藏顺序。用户主动改过排序则记忆值变了，
+ * 不再回退，也不再恢复。
+ */
+function effectiveSort() {
+  if (isAllWorksView() && BOOKMARK_SORTS.has(settings.sort)) return 'pubDesc';
+  return settings.sort;
+}
+
+/** 排序下拉与「换一批」按钮：选项可用性跟着当前视图走，值显示生效档位。 */
+function syncSortUI() {
+  const noFilter = isAllWorksView();
+  for (const option of els.sortMode.options) {
+    option.disabled = noFilter && BOOKMARK_SORTS.has(option.value);
+  }
+  const effective = effectiveSort();
+  if (els.sortMode.value !== effective) els.sortMode.value = effective;
+  els.btnReshuffle.hidden = effective !== 'random';
+}
+
 function applySettings({ rerender = true } = {}) {
   document.documentElement.style.setProperty('--card-w', `${settings.cardWidth}px`);
 
-  els.sortMode.value = settings.sort;
-  // 「换一批」只在随机排序下有意义
-  els.btnReshuffle.hidden = settings.sort !== 'random';
+  syncSortUI();
   for (const btn of els.optRatio.querySelectorAll('button')) {
     btn.classList.toggle('on', btn.dataset.v === settings.ratio);
   }
@@ -966,8 +999,8 @@ function renderFilters() {
   const hintOf = (dim, on) => {
     if (dim !== 'sources') return `${on ? '点一下取消' : '点一下加入'}（同一组内是或，两组之间是且）`;
     return on
-      ? '点一下取消；两个都不选就是全部作品（含未收藏）'
-      : '点一下加入；两个都选 = 只看收藏';
+      ? '点一下取消；选一个或都选 = 只看收藏，两个都不选才是全部作品（含未收藏）'
+      : '点一下加入；只要选了就是只看收藏（选一个看一档，都选看全部收藏）';
   };
 
   // 两组各一块，看着就是「来源一组、类型一组」；不给组名也不给数字，
@@ -1001,13 +1034,14 @@ function toggleFilter(dim, value) {
   const wasOn = set.has(value);
 
   // 两个维度都是普通多选。「来源」那组虽然只有两个，但三态是刻意的：
-  // 都不选 = 不筛收藏（连未收藏的作品一起看），都选 = 只看收藏。
+  // 都不选 = 不筛收藏（连未收藏的作品一起看）；只要选了（一个或两个）都是只看收藏。
   if (wasOn) {
     set.delete(value);
   } else {
     set.add(value);
   }
   renderFilters();
+  syncSortUI(); // 来源变了可能进出「无筛选视图」，收藏顺序档位的可用性与生效值要跟着换
   loadSidePanel();
   reloadAll();
   void refreshScopeStats(true);
@@ -1161,17 +1195,17 @@ function authorRowHtml(a) {
   // 名字的颜色就是分数：直接用作品评分那套色阶，10 分再补一层辉光
   const nameStyle = score > 0 ? ` style="color:${ratingHex(score)}${ratingGlow(score)}"` : '';
 
-  // 一行放不下四个角标，能挪的都挪进提示里：
-  // 悄悄关注不是高频信息，抓取时间更是只有想追进度时才看。
-  const tip = [`${a.name} · ${a.count} 个收藏`];
-  if (score > 0) tip.push(`评分 ${score}/10`);
+  // tooltip 分四行，用原生 title 的换行符。名字和评分不写在这 —— 名字就在行上、
+  // 评分的颜色就是分数；作品数用 works（库里全部，含未收藏、不受筛选影响），
+  // 不用 count（那是筛选后的收藏数，行内角标已经在显示）。
+  const tip = [`${Number(a.works) || 0} 件作品`];
   if (a.followPrivate) tip.push('悄悄关注（别人看不到）');
   tip.push(fetched ? `上次抓取 ${formatStamp(a.last_sync)}（${formatWhen(a.last_sync)}）` : '还没抓过全部作品');
   tip.push(a.next_check_at ? `下次计划 ${formatStamp(a.next_check_at)}` : '下次计划：未安排');
 
   return `
     <div class="side-item${a.author_id === state.authorId ? ' active' : ''}"
-         data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(tip.join(' · '))}">
+         data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(tip.join('\n'))}">
       <img class="avatar" src="/api/avatar/${encodeURIComponent(a.author_id)}" loading="lazy" alt="">
       <span class="name-wrap">
         <span class="name"${nameStyle}>${escapeHtml(a.name)}</span>
@@ -1180,6 +1214,8 @@ function authorRowHtml(a) {
       <span class="grow"></span>
       ${authorStarsHtml(a)}
       <span class="cnt" title="${a.count} 个收藏">${a.count}</span>
+      <button type="button" class="author-more" data-author-more="${escapeHtml(a.author_id)}"
+              title="作者菜单" aria-label="作者菜单">⋯</button>
     </div>`;
 }
 
@@ -1732,6 +1768,14 @@ els.sideList.addEventListener('mouseout', (event) => {
 });
 
 els.sideList.addEventListener('click', (event) => {
+  // 作者行的 ⋯ 必须在 [data-author] 行点击之前拦下，否则会先打开作者页
+  const authorMore = event.target.closest('[data-author-more]');
+  if (authorMore) {
+    event.stopPropagation();
+    openAuthorMenu(authorMore.dataset.authorMore, authorMore);
+    return;
+  }
+
   const more = event.target.closest('[data-more]');
   if (more) {
     event.stopPropagation();
@@ -1790,10 +1834,12 @@ els.sideList.addEventListener('click', (event) => {
 els.sideList.addEventListener('contextmenu', (event) => {
   const tagItem = event.target.closest('[data-tag]');
   const card = event.target.closest('[data-group-card]');
-  if (!tagItem && !card) return;
+  const authorRow = event.target.closest('.side-item[data-author]');
+  if (!tagItem && !card && !authorRow) return;
   event.preventDefault();
   if (tagItem) openTagMenu(tagItem.dataset.tag, null, event.clientX, event.clientY);
-  else openGroupMenu(card.dataset.groupCard, null, event.clientX, event.clientY);
+  else if (card) openGroupMenu(card.dataset.groupCard, null, event.clientX, event.clientY);
+  else openAuthorMenu(authorRow.dataset.author, null, event.clientX, event.clientY);
 });
 
 /** 点标签不是立即筛选，而是把它拼进顶部搜索框（用引号包住，标签里可能有空格）。 */
@@ -1912,6 +1958,37 @@ function openGroupMenu(groupId, anchor, x, y) {
     { label: '解散组', danger: true, action: () => dissolveGroup(groupId) },
   ];
 
+  const point = menuPoint(anchor, x, y);
+  openSideMenuAt(items, point.x, point.y);
+}
+
+/** 立即更新这一位作者：走批量抓取同一个任务/进度/内存池更新路径。 */
+async function updateArtistNow(artistId) {
+  const author = state.authors.find((item) => String(item.author_id) === String(artistId));
+  const name = author?.name || `#${artistId}`;
+  try {
+    await api('/api/artist-fetch/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artist_id: String(artistId), mode: 'incremental', skipHours: 0 }),
+    });
+    toast(`开始更新 ${name} 的作品`);
+    startArtistPolling();
+  } catch (err) {
+    toast(err.message || '启动失败', 'err', 4000);
+  }
+}
+
+/** 作者行的三点 / 右键共用菜单。 */
+function openAuthorMenu(artistId, anchor, x, y) {
+  const author = state.authors.find((item) => String(item.author_id) === String(artistId));
+  const name = author?.name || `#${artistId}`;
+  const items = [
+    { header: name },
+    { label: '立即更新此作者', sub: '抓 TA 的全部作品', action: () => void updateArtistNow(artistId) },
+    { label: '打开 pixiv 主页', action: () => window.open(`https://www.pixiv.net/users/${encodeURIComponent(artistId)}`, '_blank', 'noopener') },
+    { label: '复制作者 UID', action: () => void copyText(String(artistId)).then((ok) => toast(ok ? `已复制作者 UID：${artistId}` : '复制失败', ok ? 'ok' : 'warn')) },
+  ];
   const point = menuPoint(anchor, x, y);
   openSideMenuAt(items, point.x, point.y);
 }
@@ -2248,7 +2325,7 @@ els.convertStop.addEventListener('click', async () => {
 document.addEventListener('mousedown', (event) => {
   if (els.sideMenu.hidden) return;
   if (els.sideMenu.contains(event.target)) return;
-  if (event.target.closest('[data-more], [data-more-group]')) return;
+  if (event.target.closest('[data-more], [data-more-group], [data-author-more]')) return;
   closeSideMenu();
 });
 
@@ -2339,8 +2416,9 @@ function buildQuery(offset) {
   const params = filterParams();
   params.set('offset', String(offset));
   params.set('limit', String(PAGE_SIZE));
-  params.set('sort', settings.sort);
-  if (settings.sort === 'random') params.set('seed', String(state.seed));
+  const sort = effectiveSort();
+  params.set('sort', sort);
+  if (sort === 'random') params.set('seed', String(state.seed));
   return `/api/records?${params}`;
 }
 
@@ -6693,10 +6771,12 @@ document.addEventListener('click', (event) => {
 });
 
 els.sortMode.addEventListener('change', () => {
+  // 下拉显示的是生效档位；用户主动选了就写进记忆值，从此不再回退/恢复。
+  // 无筛选视图下 asc/desc 已 disabled，用户选不到，不会把记忆值污染成收藏顺序。
   settings.sort = els.sortMode.value;
   if (settings.sort === 'random') state.seed = freshSeed();
-  els.btnReshuffle.hidden = settings.sort !== 'random';
   saveSettings();
+  syncSortUI();
   reloadAll();
 });
 
@@ -7278,7 +7358,7 @@ async function loadState() {
   }
 
   // 新口径：?sources=public&types=illust,novel
-  // 来源留空 = 不筛收藏（全部作品，含未收藏）；两个都写 = 只看收藏。
+  // 来源留空 = 不筛收藏（全部作品，含未收藏）；写了哪怕一个 = 只看收藏。
   const sourcesParam = params.get('sources');
   if (sourcesParam !== null) {
     const picked = sourcesParam
@@ -7314,12 +7394,13 @@ async function loadState() {
   }
 
   const sortParam = params.get('sort');
-  if (sortParam && ['asc', 'desc', 'random'].includes(sortParam)) settings.sort = sortParam;
+  if (sortParam && ['asc', 'desc', 'pubDesc', 'pubAsc', 'random'].includes(sortParam)) settings.sort = sortParam;
 
   const authorParam = params.get('author_id');
   if (authorParam) state.authorId = authorParam;
 
   renderFilters();
+  syncSortUI(); // 筛选从 URL / 默认值恢复后，重算排序档位的可用性与生效值
 }
 
 // ---------- 收藏同步 ----------

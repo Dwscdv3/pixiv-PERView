@@ -51,6 +51,7 @@ import {
   inTransaction,
   loadFollows,
   loadLooseArtworks,
+  loadLooseByArtist,
   loadPrivateFollows,
   maxArtistRating,
   pidsOfArtist,
@@ -91,6 +92,7 @@ import { createMediaStore, ORIG_EXTENSIONS } from './media.mjs';
 import { encodeUgoira, resolveFfmpeg } from './ugoira.mjs';
 import { translateWithGoogle, AiError } from '../src/ai.mjs';
 import { htmlToText } from '../src/html-text.mjs';
+import { orderRecords } from '../src/record-order.mjs';
 import {
   applyUserDataDir,
   ensureUserDirs,
@@ -685,6 +687,30 @@ function dropLoose(pid) {
   state.looseRecords.splice(index, 1);
   rebuildRecordIndex();
   return true;
+}
+
+/**
+ * 把刚抓完的这位作者的新作品灌进内存查询池。
+ *
+ * 抓作者对作品层是 INSERT，不会触发任何文档 touch，所以 state.looseRecords 这份
+ * 启动时读一次的快照一直不知道有新作品 —— 表现就是「不重启后端看不到」。
+ * 这里按作者重读库里未收藏的作品，只补进 pool 里还没有的 pid，再重建索引。
+ * 形状直接走 loadLooseByArtist（和 loadLooseArtworks 同一套 SELECT），不手搓对象。
+ * 返回本次新进池的件数，供进度快照给前端判断要不要提示刷新。
+ */
+function absorbLooseForArtist(artistId) {
+  const rows = loadLooseByArtist(state.db, state.uid, artistId);
+  const have = new Set((state.pool ?? state.records).map((record) => String(record.pid)));
+  let added = 0;
+  for (const row of rows) {
+    const key = String(row.pid);
+    if (have.has(key)) continue;
+    (state.looseRecords ??= []).unshift(row);
+    have.add(key);
+    added += 1;
+  }
+  if (added > 0) rebuildRecordIndex();
+  return added;
 }
 
 /** 取消收藏：记录回到「未收藏」那份里，用户层字段一并清掉（库里的行已经删了）。 */
@@ -2621,6 +2647,7 @@ const artistJob = {
   artistsFailed: 0,
   worksWritten: 0,
   worksNew: 0,
+  looseAdded: 0, // 本次抓取累计有多少件新作品进了内存查询池（前端据此提示刷新）
   failed: [],
   log: [],
   error: '',
@@ -2723,9 +2750,15 @@ async function runArtistFetchJob(artistIds, { mode, skipHours }) {
         if (state.artists.has(artistId)) state.artists.get(artistId).last_sync = at;
         state.artistWorks.set(artistId, artistWorkCount(state.db, artistId));
 
+        // 每抓完一位就把新作品灌进内存查询池 —— 不等整批结束，也不用重启后端。
+        // 抓的作品只写作品层，不碰文档，所以这一步是唯一让它们出现在网格里的途径。
+        const addedToPool = absorbLooseForArtist(artistId);
+        artistJob.looseAdded += addedToPool;
+
         artistLog(
           `${label}：写入 ${result.records.length} 件（新 ${fresh}）` +
-            (result.skippedKnown > 0 ? `，跳过已知 ${result.skippedKnown} 件` : ''),
+            (result.skippedKnown > 0 ? `，跳过已知 ${result.skippedKnown} 件` : '') +
+            (addedToPool > 0 ? `，列表新增 ${addedToPool} 件` : ''),
         );
       } catch (err) {
         // 停止与守卫是「整轮结束」，别的错误只是「这一位失败」，继续下一位
@@ -3832,37 +3865,6 @@ const CONTENT_TYPES = {
 /** 解析查询串。 */
 function searchParams(url) {
   return new URL(url, 'http://127.0.0.1').searchParams;
-}
-
-/** 确定性 PRNG，用于「随机排序」——同一个种子必须每次洗出同样的顺序，否则翻页会重复。 */
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function seededShuffle(list, seed) {
-  const rand = mulberry32(seed);
-  const out = list.slice();
-  for (let i = out.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(rand() * (i + 1));
-    [out[i], out[j]] = [out[j], out[i]];
-  }
-  return out;
-}
-
-/**
- * 排序。id 是收藏序号，升序 = 最早收藏在前。
- * 随机排序必须带种子，否则分页请求之间顺序会变，出现重复和漏项。
- */
-function orderRecords(list, sort, seed) {
-  if (sort === 'desc') return list.slice().sort((a, b) => Number(b.id) - Number(a.id));
-  if (sort === 'random') return seededShuffle(list, seed);
-  return list.slice().sort((a, b) => Number(a.id) - Number(b.id));
 }
 
 /** 确保小说正文和封面在本地，缺就现抓。封面来自详情接口的 coverUrl。 */
@@ -5984,6 +5986,7 @@ async function handleApi(req, res, url) {
       artistsFailed: 0,
       worksWritten: 0,
       worksNew: 0,
+      looseAdded: 0,
       failed: [],
       log: [],
       error: '',

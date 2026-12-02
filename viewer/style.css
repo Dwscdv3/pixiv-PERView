@@ -3777,3 +3777,39 @@ body.booting::after {
 
 /* 视频真正开始播了才藏封面，避免加载那一下闪黑 */
 .card .frame.previewing img { opacity: 0; }
+
+/* ---------- 作者行 ⋯ 菜单按钮 ----------
+ * 和标签列表的 .tag-more 同一套：绝对定位脱离 flex 流，不挤占作品数的位置；
+ * 悬停时 ⋯ 与数字在同一处交替显隐，而不是把数字往左推。 */
+.side-item .author-more {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .12s, background .12s, color .12s;
+}
+.side-item:hover .author-more,
+.side-item:focus-within .author-more,
+.author-more:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.side-item .author-more:hover { background: rgba(255, 255, 255, .12); color: var(--text); }
+
+/* 作者行悬停时要同时摆下星星和 ⋯：星星往左让出按钮的位置，两者不叠。
+   作品数那条已有 .side-item:hover .cnt { display:none } 兜底，不用再写一遍。 */
+.side-item[data-author]:hover .as-stars,
+.side-item[data-author]:focus-within .as-stars { margin-right: 24px; }

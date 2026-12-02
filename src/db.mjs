@@ -619,6 +619,29 @@ export function loadLooseArtworks(db, account) {
   return rows.map((row) => toRecord(row, null));
 }
 
+/**
+ * 某位作者的作品层里，当前账号没收藏的那些。
+ *
+ * 抓完作者后用它把新作品增量灌进内存查询池：形状与 loadLooseArtworks 完全一致，
+ * 且天然排除了当前账号已收藏的（那些在 state.records 里，不该再进 loose 池）。
+ */
+export function loadLooseByArtist(db, account, artistId) {
+  const rows = db
+    .prepare(
+      `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
+              a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
+              a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
+              a.ai_type, a.status, a.url
+         FROM artworks a
+    LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+        WHERE b.pid IS NULL AND a.author_id = ?
+        ORDER BY a.published DESC, a.pid`,
+    )
+    .all(String(account), String(artistId));
+
+  return rows.map((row) => toRecord(row, null));
+}
+
 export function loadArtists(db) {
   return db.prepare('SELECT * FROM artists ORDER BY artist_id').all();
 }
