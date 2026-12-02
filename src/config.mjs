@@ -33,7 +33,6 @@ export const DEFAULT_CONFIG = {
   cookieFile: '.secrets/cookies.txt',
   userId: '',
   includeNovels: true,
-  includePrivateBookmarks: true,
   pageSize: { illust: 100, novel: 100 },
   maxPagesPerRun: 0,
   output: {
