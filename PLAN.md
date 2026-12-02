@@ -79,7 +79,8 @@
 - ✅ **22** 无筛选视图禁用「按收藏顺序排序」，回退发布日期倒序 + 记忆值恢复 —— 见第 22 条
 - ✅ **23** 作者行三点 / 右键菜单（立即更新 / 打开主页 / 复制 UID）+ 多行 tooltip —— 见第 23 条
 - ✅ **25** 抓取作者作品后列表不更新：内存池每抓完一位就增量吸收 —— 见第 25 条
-- ✅ **8** 全量改名为 PERView、目录 / 库文件 / 格式签名统一（见第 8 条）
+- ✅ **8** 全量改名 PERView：目录 / 包名 / 启动器 / 格式签名 / 文件名保留大小写
+  — `9bab9eb` / `7e6a72e`（界面只显示「色廊」）/ `3fe644e`（.cmd 按 GBK 存）/ `1b6d177`（大小写）
 - ⏳ **10** README 重写：未做
 - ✅ **18** 多账号切换：data/<uid> 分目录 + 账号库 + 右上角切换 + 首次启动自动迁移（见第 18 条）
 - ✅ **20** 并发写把收藏 JSON 写坏 — `b339ca0`（唯一临时文件名）
@@ -94,32 +95,6 @@
 - ✅ **19** 点进作品页时，队列里本作品的页被**倒序**提到队首 — `720e0eb`
   - 改为「扫一遍待办、整批 splice 到快速车道队头」：新缺页与提升上来的老页合成一批、按页码升序；
     顺序逻辑抽到 `viewer/queue-order.mjs`（`insertBatch` / `spliceOut` / `mergeHeadPages`），自测 4 项覆盖
-
----
-
-## 8. 全量改名（已定稿：PERView，2026-12-02 完成）
-
-**最终英文名：`PERView`（保留大小写）**，仓库地址 <https://github.com/Dwscdv3/pixiv-PERView>
-（加 `pixiv-` 前缀便于搜索）。此前用过的 `Dollery` / `dollery` 一律弃用。
-
-**已改**
-- 程序名：`PERView.exe`（源文件 `launcher/PERView.cs`，命名空间 / 托盘文案 / 互斥体同名）、
-  备用入口 `PERView.cmd`、`build-launcher.cmd`。
-- 包名与仓库：`package.json` / `package-lock.json` 的 `name` 为 `PERView`，
-  `repository.url` 指向新仓库；`description` 只写「色廊」。
-- 界面：`index.html` 标题只写「色廊」；托盘 / 窗口 / 消息框同样只写中文名；`sessionStorage` 键改 `PERView:watchPort`。
-- 目录：`pixiv-export/` → `pixiv-PERView/`（纯文件系统操作，git 仓库跟着走）。
-- 数据库文件：`data/dollery.db` → `data/PERView.db`（含 WAL / SHM 一起搬）。
-- **格式签名全部统一成 `PERView/*`**（2026-12-02 用户拍板）：`PERView/db/1`、`PERView/accounts/1`、
-  `PERView/2`、`PERView/tags/1`、`PERView/guard/1`。
-  读取时新旧都认（`dollery/*`、`pixiv-export/*`、小写 `perview/*` 都留了 legacy 集合），写入只写新值；
-  现存库 / 账号库 / 守卫状态已原地改成新值，标签缓存会在下次重建时换过来。
-- `.workbuddy/memory/*.md` 里的旧路径已一并更新。
-- 文件名保留大小写（2026-12-02 追加）：`PERView.cmd`、`data/PERView.db`、包名 `PERView`、
-  `sessionStorage` 键 `PERView:watchPort` —— 纯小写容易让人以为是敲错了。
-
-**不动**：`README.md`（用户自己维护，见第 10 条）、`data/` 里的业务内容、git 历史。
-历史提交里出现的 `Dollery` 字样保留原样 —— 那是事实记录，不改写。
 
 ---
 
@@ -562,7 +537,7 @@ state.records.concat(state.looseRecords)`，那份快照里没有新作品，所
   包名用大写不符合 npm 惯例，但 `private: true` 不发布，用户 2026-12-02 明确要求统一。
 - **开源范围**：已开源 —— <https://github.com/Dwscdv3/pixiv-PERView>，许可证 `GPL-3.0-or-later`。
 - **注意**：`package.json` 的 `private: true` 保留，它只用来挡住误 `npm publish`，不表示「不公开」。
-- **目录与签名**：目录已改为 `pixiv-PERView`，格式签名统一 `PERView/*`（见第 8 条）。
+- **目录与签名**：目录已改为 `pixiv-PERView`，格式签名统一 `PERView/*`（见索引第 8 条）。
 
 ---
 
