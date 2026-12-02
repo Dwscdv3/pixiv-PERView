@@ -4,7 +4,7 @@
   "proxy": "http://127.0.0.1:7897",
   "intervalMs": 2000,
 
-  "_账号说明": "账号与 Cookie 不在这里配。右上角账号菜单可以新增账号、编辑每个账号的 Cookie、切换账号；账号库在 .secrets/accounts.json。首次启动若还没有账号库，会用 .secrets/cookies.txt 里的 cookie 识别一次并建库，之后一律以账号库为准。收藏 JSON 与标签组在 data/<uid>/，标签缓存在 .cache/<uid>/；images/ 与守卫额度所有账号共用。",
+  "_账号说明": "账号与 Cookie 不在这里配。右上角账号菜单可以新增账号、编辑每个账号的 Cookie、切换账号；账号库在 .secrets/accounts.json。首次启动若还没有账号库，会用 .secrets/cookies.txt 里的 cookie 识别一次并建库，之后一律以账号库为准。收藏、作品、作者、标签组全在 data/PERView.db 一个库里（跨账号共用）；images/ 与守卫额度同样共用。",
 
   "includeNovels": true,
 
@@ -15,6 +15,7 @@
 
   "maxPagesPerRun": 0,
 
+  "_output说明": "这四行现在只用来表示「这个通道存在」——实际路径按账号走（data/<uid>/），运行时会被覆盖，写在这里的值不起作用。等下次动同步那块时再清掉。",
   "output": {
     "illustPublic": "data/bookmarks-illust.json",
     "illustPrivate": "data/bookmarks-illust-private.json",
@@ -38,6 +39,16 @@
     "minPauseMs": 60000,
     "maxPauseMs": 5400000,
     "shape": 2
+  },
+
+  "_guard说明": "防封号守卫：按下载文件数 / 请求数定期去查一遍站内信，命中「过度访问警告」就停掉下载队列，等你在界面底部横幅上确认后再恢复；每日额度用完后当天不再下载，第二天自动恢复。所有账号共用一个额度账本，切账号不清零。",
+  "guard": {
+    "enabled": true,
+    "checkEveryFiles": 100,
+    "checkEveryRequests": 300,
+    "minCheckIntervalMs": 200000,
+    "dailyFileLimit": 2000,
+    "dailyByteLimit": 0
   },
 
   "bookmarkTags": {
