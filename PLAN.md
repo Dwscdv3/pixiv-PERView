@@ -101,8 +101,8 @@
 - 程序名：`PERView.exe`（源文件 `launcher/PERView.cs`，命名空间 / 托盘文案 / 互斥体同名）、
   备用入口 `perview.cmd`、`build-launcher.cmd`。
 - 包名与仓库：`package.json` / `package-lock.json` 的 `name` 为 `perview`，
-  `repository.url` 指向新仓库；`description` 为「色廊 / PERView」。
-- 界面：`index.html` 标题「色廊 · PERView」；`sessionStorage` 键改 `perview:watchPort`。
+  `repository.url` 指向新仓库；`description` 只写「色廊」。
+- 界面：`index.html` 标题只写「色廊」；托盘 / 窗口 / 消息框同样只写中文名；`sessionStorage` 键改 `perview:watchPort`。
 - 目录：`pixiv-export/` → `pixiv-PERView/`（纯文件系统操作，git 仓库跟着走）。
 - 数据库文件：`data/dollery.db` → `data/perview.db`（含 WAL / SHM 一起搬）。
 - **格式签名全部统一成 `perview/*`**（2026-12-02 用户拍板）：`perview/db/1`、`perview/accounts/1`、
@@ -581,8 +581,12 @@ state.records.concat(state.looseRecords)`，那份快照里没有新作品，所
 - **Logo：直接用汉字「廊」**，不做图形化。
 - **英文名：PERView（2026-12-02 最终定稿，保留大小写）**。此前用过的 `Dollery` 弃用，
   原因是要一个更好搜、也更贴合「Pixiv 本地浏览」的名字；仓库加 `pixiv-` 前缀便于搜索。
-- **中英分工**：界面标题「色廊」/ 副标题 `PERView` / 目录名 `pixiv-PERView` / 包名 `perview`。不做音译。
-- **大小写**：显示名、托盘、窗口标题一律 `PERView`；包名照 npm 规矩用小写 `perview`。
+- **中英分工**：目录名 `pixiv-PERView` / 包名 `perview` / 仓库名 `pixiv-PERView`；
+  界面上**只说中文名「色廊」**。
+- **中文界面只显示中文名（2026-12-02 用户要求）**：页面标题、托盘、窗口标题、消息框都不再
+  写 `PERView`，英文名只作为目录 / 包名 / 仓库名存在。将来做多语言时，按语言切换名字，
+  中文只给「色廊」，不做「色廊 · PERView」并排。
+- **大小写**：英文名一律 `PERView`（保留大小写），包名照 npm 规矩用小写 `perview`。
 - **开源范围**：已开源 —— <https://github.com/Dwscdv3/pixiv-PERView>，许可证 `GPL-3.0-or-later`。
 - **注意**：`package.json` 的 `private: true` 保留，它只用来挡住误 `npm publish`，不表示「不公开」。
 - **目录与签名**：目录已改为 `pixiv-PERView`，格式签名统一 `perview/*`（见第 8 条）。

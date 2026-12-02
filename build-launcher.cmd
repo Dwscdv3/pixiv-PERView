@@ -31,6 +31,6 @@ if errorlevel 1 (
 
 echo.
 echo Done: PERView.exe
-echo Double-click it to run PERView from the system tray.
+echo Double-click it to run the viewer from the system tray.
 pause
 exit /b 0

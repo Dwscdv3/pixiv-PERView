@@ -12,7 +12,7 @@
     "DeepSeek"
   ],
   "type": "module",
-  "description": "色廊 / PERView —— Pixiv 收藏的本地浏览、同步与下载",
+  "description": "色廊 —— Pixiv 收藏的本地浏览、同步与下载",
   "scripts": {
     "selftest": "node src/selftest.mjs",
     "migrate:sqlite": "node tools/migrate-sqlite.mjs",

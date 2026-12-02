@@ -55,8 +55,8 @@ namespace PERView
                 if (!createdNew)
                 {
                     MessageBox.Show(
-                        "PERView 已经在运行了，看系统托盘。",
-                        "PERView",
+                        "色廊 已经在运行了，看系统托盘。",
+                        "色廊",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Information);
                     return;
@@ -150,7 +150,7 @@ namespace PERView
             tray = new NotifyIcon
             {
                 Icon = TrayIcons.Starting,
-                Text = "PERView 启动中…",
+                Text = "色廊 启动中…",
                 ContextMenuStrip = menu,
                 Visible = true,
             };
@@ -272,8 +272,8 @@ namespace PERView
                     openItem.Enabled = true;
                     restartItem.Enabled = true;
                     tray.Icon = TrayIcons.Running;
-                    tray.Text = "PERView 运行中";
-                    tray.ShowBalloonTip(3000, "PERView", "已就绪：" + url, ToolTipIcon.Info);
+                    tray.Text = "色廊 运行中";
+                    tray.ShowBalloonTip(3000, "色廊", "已就绪：" + url, ToolTipIcon.Info);
                 });
             }
         }
@@ -304,7 +304,7 @@ namespace PERView
                     AppendLog("[launcher] 后端已退出（码 " + code + "），重新启动");
                     var old = node;
                     tray.Icon = TrayIcons.Starting;
-                    tray.Text = "PERView 启动中…";
+                    tray.Text = "色廊 启动中…";
                     restartItem.Enabled = false;
                     RetireProcess(old);
                     StartNode(false);
@@ -407,7 +407,7 @@ namespace PERView
             exitItem.Enabled = false;
             restartItem.Enabled = false;
             openItem.Enabled = false;
-            tray.Text = "PERView 正在退出…";
+            tray.Text = "色廊 正在退出…";
             AppendLog("[launcher] 请求退出");
 
             if (node == null || node.HasExited)
@@ -435,7 +435,7 @@ namespace PERView
                 openItem.Enabled = false;
                 restartItem.Enabled = false;
                 tray.Icon = TrayIcons.Starting;
-                tray.Text = "PERView 启动中…";
+                tray.Text = "色廊 启动中…";
                 StartNode(false);
                 return;
             }
@@ -444,7 +444,7 @@ namespace PERView
             openItem.Enabled = false;
             restartItem.Enabled = false;
             tray.Icon = TrayIcons.Starting;
-            tray.Text = "PERView 正在重启…";
+            tray.Text = "色廊 正在重启…";
             AppendLog("[launcher] 请求重启后端");
             RequestNodeStop();
         }
@@ -488,10 +488,10 @@ namespace PERView
         private void Fail(string message)
         {
             tray.Icon = TrayIcons.Failed;
-            tray.Text = "PERView 异常";
+            tray.Text = "色廊 异常";
             // 后端挂了也要能点「重启后端」救回来，不用整个启动器重开
             restartItem.Enabled = true;
-            tray.ShowBalloonTip(5000, "PERView", message, ToolTipIcon.Error);
+            tray.ShowBalloonTip(5000, "色廊", message, ToolTipIcon.Error);
         }
 
         private void DisposeTray()
@@ -540,7 +540,7 @@ namespace PERView
 
         public LogForm()
         {
-            Text = "PERView 标准输出";
+            Text = "色廊 标准输出";
             Width = 900;
             Height = 520;
             StartPosition = FormStartPosition.CenterScreen;

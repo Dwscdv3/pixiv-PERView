@@ -23,7 +23,7 @@ if errorlevel 1 (
 )
 
 echo ==========================================================
-echo   PERVIEW   COLLECTION VIEWER
+echo   COLLECTION VIEWER
 echo ----------------------------------------------------------
 echo   Starts the local server and opens the front end.
 echo   Closing the console with Ctrl+C shuts down cleanly.
@@ -34,7 +34,7 @@ node viewer\server.mjs
 set "EXITCODE=%ERRORLEVEL%"
 
 echo.
-if not "%EXITCODE%"=="0" echo PERView exited with code %EXITCODE%.
-echo PERView stopped.
+if not "%EXITCODE%"=="0" echo Viewer exited with code %EXITCODE%.
+echo Viewer stopped.
 pause
 exit /b %EXITCODE%
