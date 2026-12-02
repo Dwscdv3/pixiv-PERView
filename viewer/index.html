@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=76">
+<link rel="stylesheet" href="style.css?v=77">
 </head>
 <body>
 
@@ -110,6 +110,11 @@
       </select>
       <button type="button" class="af-refresh" id="followsRefresh"
               title="从 pixiv 更新关注列表（平时每天自动更新一次）">↻</button>
+    </div>
+    <!-- 后台自动抓取：到期的作者每 5 分钟扫一次（每轮最多 3 位） -->
+    <div class="auto-fetch" id="autoFetchBar" hidden>
+      <span class="af-state" id="autoFetchState"></span>
+      <button type="button" class="af-pause" id="autoFetchToggle">暂停</button>
     </div>
     <div class="side-query-row">
       <input id="sideQuery" class="side-query" placeholder="筛选…" autocomplete="off" spellcheck="false">
@@ -569,7 +574,7 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="app.js?v=111"></script>
+<script src="app.js?v=112"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

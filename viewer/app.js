@@ -309,6 +309,7 @@ for (const id of [
   'artistFetchModal', 'afClose', 'afCancel', 'afGo', 'afSkip', 'afCountFiltered', 'afCountAll',
   'reload', 'sideLeft', 'sideTabs', 'scopeBar', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
   'authorFilter', 'followedOnly', 'followedCount', 'followsRefresh', 'authorSort',
+  'autoFetchBar', 'autoFetchState', 'autoFetchToggle',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
   'onlyGroupsWrap', 'onlyGroups', 'sideMenu', 'ctxMenu',
   'tagSettingsToggle', 'tagSettings', 'ratingFilter', 'specialFilter', 'hidePopularWrap', 'hidePopularTags',
@@ -1105,6 +1106,7 @@ async function loadSidePanel() {
   renderSideTabs();
   // 「只看关注」是作者面板专属的，标签面板上藏起来
   els.authorFilter.hidden = panel !== 'authors';
+  els.autoFetchBar.hidden = panel !== 'authors';
   if (panel === 'authors') renderAuthorSort();
   els.followedOnly.classList.toggle('on', Boolean(settings.followedOnly));
   els.followedOnly.setAttribute('aria-pressed', settings.followedOnly ? 'true' : 'false');
@@ -7671,6 +7673,92 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !els.artistFetchModal.hidden) els.artistFetchModal.hidden = true;
 });
 
+// ---------- 后台自动抓取 ----------
+/**
+ * 调度在服务端跑（每 5 分钟扫一次到期的作者，每轮最多 3 位）。
+ * 界面这边只做三件事：显示「在抓谁 / 还有几位在等」、给一个暂停开关、
+ * 抓完之后把左栏的作者行（库里几件）刷一遍。
+ *
+ * 只在作者面板可见时轮询，10 秒一次 —— 打的是本地接口，不进 pixiv 的限速器。
+ */
+let autoFetchTimer = null;
+let autoFetchLast = null;
+let autoFetchSettledAt = 0;
+
+function renderAutoFetch(data = {}) {
+  const auto = data.auto;
+  const fetch = data.fetch;
+  if (auto) autoFetchLast = auto;
+  const snap = auto ?? autoFetchLast;
+  if (!snap) return;
+
+  const runningAuto = Boolean(fetch?.running && fetch?.auto);
+  const paused = Boolean(snap.paused);
+
+  els.autoFetchBar.hidden = state.sidePanel !== 'authors';
+  els.autoFetchBar.classList.toggle('paused', paused);
+  els.autoFetchBar.classList.toggle('running', runningAuto);
+
+  els.autoFetchToggle.textContent = paused ? '继续' : '暂停';
+  els.autoFetchToggle.title = paused
+    ? '恢复后台自动抓取到期作者'
+    : '暂停后台自动抓取（只停定时那一轮，手动抓取照常）';
+
+  if (runningAuto) {
+    els.autoFetchState.textContent =
+      `自动抓取 ${fetch.index}/${fetch.total} · ${fetch.current || '准备中'}`;
+  } else if (paused) {
+    els.autoFetchState.textContent = '自动更新已暂停';
+  } else if (snap.due > 0) {
+    els.autoFetchState.textContent = `自动更新 · 待抓 ${snap.due} 位`;
+  } else {
+    els.autoFetchState.textContent = '自动更新 · 暂无到期作者';
+  }
+
+  els.autoFetchBar.title = paused
+    ? '后台不会自己开始抓取；点「继续」恢复'
+    : '每 5 分钟检查一次到期的作者，每次最多 3 位；有下载 / 同步在跑时让路';
+
+  // 自动调度跑完一轮：作者行的「库里几件」变了，重新拉一次左栏
+  if (fetch && !fetch.running && fetch.finishedAt && fetch.finishedAt !== autoFetchSettledAt) {
+    autoFetchSettledAt = fetch.finishedAt;
+    if (fetch.auto && fetch.artistsDone > 0) loadSidePanel();
+  }
+}
+
+async function pollAutoFetch() {
+  if (els.authorFilter.hidden) return;
+  try {
+    renderAutoFetch(await api('/api/artist-fetch/status'));
+  } catch {
+    /* 本地接口偶尔抽风，不必打扰用户 */
+  }
+}
+
+function startAutoFetchPolling() {
+  if (autoFetchTimer) return;
+  autoFetchTimer = setInterval(() => void pollAutoFetch(), 10_000);
+  void pollAutoFetch();
+}
+
+els.autoFetchToggle.addEventListener('click', async () => {
+  const paused = !autoFetchLast?.paused;
+  els.autoFetchToggle.disabled = true;
+  try {
+    const data = await api('/api/artist-schedule/pause', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paused }),
+    });
+    renderAutoFetch({ auto: data.auto });
+    toast(paused ? '已暂停后台自动抓取' : '已恢复后台自动抓取');
+  } catch (err) {
+    toast(err.message || '操作失败', 'err', 4000);
+  } finally {
+    els.autoFetchToggle.disabled = false;
+  }
+});
+
 // ---------- 后端配置（config.json） ----------
 /**
  * 表单完全由服务端的字段表驱动：GET /api/config 返回 { config, fields }，
@@ -7966,6 +8054,8 @@ function watchServerMove(port) {
     await pollQueue();
     // 刷新页面时抓取可能还在跑：接上进度，别让人以为任务丢了
     void pollArtistFetch();
+    // 后台自动调度的状态（只在作者面板可见时轮询）
+    startAutoFetchPolling();
   } catch (err) {
   }
 })();

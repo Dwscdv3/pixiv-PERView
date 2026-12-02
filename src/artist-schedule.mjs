@@ -57,3 +57,26 @@ export function nextCheckAt(score, { now = Date.now(), random = Math.random } = 
   const jitter = 0.85 + random() * 0.3;
   return new Date(now + Math.round(period * jitter)).toISOString();
 }
+
+/**
+ * 到期的作者，最早的排前面。
+ *
+ * 只看 `next_check_at`：它由评分周期 + 抖动算出，抓完一轮会重算。
+ *   · `last_sync` 为空的跳过 —— 那表示从没完整抓过，首次是整份全量，
+ *     该由用户在抓取对话框里决定，不该在后台悄悄跑起来；
+ *   · `next_check_at` 为空 / 不是合法时间也跳过（没有排期就没有「到期」）。
+ *
+ * 传 `state.artists.values()` 进来就能用；抽成纯函数是为了自测能断言顺序与过滤。
+ */
+export function dueArtists(artists, { now = Date.now() } = {}) {
+  const due = [];
+  for (const artist of artists ?? []) {
+    const id = String(artist?.artist_id ?? '');
+    if (!id || id === '0') continue;
+    if (!artist.last_sync) continue;
+    const at = Date.parse(artist.next_check_at ?? '');
+    if (!Number.isFinite(at) || at > now) continue;
+    due.push({ id, at });
+  }
+  return due.sort((a, b) => a.at - b.at);
+}

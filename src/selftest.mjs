@@ -71,8 +71,9 @@ import { RequestPacer } from './pacer.mjs';
 import { withDefaults } from './config.mjs';
 import { RateLimiter } from './http.mjs';
 import { planTagConversion } from './tag-convert.mjs';
-import { nextCheckAt, periodDays } from './artist-schedule.mjs';
+import { dueArtists, nextCheckAt, periodDays } from './artist-schedule.mjs';
 import { createTagGroupStore, normalizeGroups } from '../viewer/tag-groups.mjs';
+import { insertBatch, mergeHeadPages, spliceOut } from '../viewer/queue-order.mjs';
 import { hasUsableMeta, isPlaceholderText } from './placeholder.mjs';
 import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
 import { buildTranslatePrompt, parseTranslation, splitParagraphs } from './ai.mjs';
@@ -2035,6 +2036,63 @@ await test('随机排序：同种子同顺序，异种子不同', () => {
   assert.notDeepEqual(a, c, '不同种子应当不同');
   assert.deepEqual(new Set(a), new Set(list.map((r) => r.pid)), '洗牌不丢不重');
   assert.notEqual(list.map((r) => r.pid).join(','), a.join(','), '确实打乱了');
+});
+
+await test('待办重排：老队列页提到队头后页码仍是升序（第 19 条）', () => {
+  const task = (pid, page) => ({ key: `${pid}#${page}`, pid, page, lane: 'normal' });
+
+  const pending = [task('A', 0), task('A', 1), task('B', 0), task('A', 2), task('A', 3), task('B', 1)];
+  // enqueuePages 在按键页升序的循环里收集，天然也是升序
+  const promoted = [pending[0], pending[1], pending[3], pending[4]];
+
+  const moving = new Set(promoted);
+  assert.equal(spliceOut(pending, moving), 4, '四条都从普通车道摘掉');
+  assert.deepEqual(pending.map((t) => t.key), ['B#0', 'B#1'], '别的作品留在原地、顺序不变');
+
+  const fast = [];
+  insertBatch(fast, mergeHeadPages([], promoted, ['A']), true);
+  assert.deepEqual(fast.map((t) => t.page), [0, 1, 2, 3], '快速车道里 A 的页码必须是 0→3，不能倒过来');
+});
+
+await test('待办重排：新缺页与提升上来的老页合成一批', () => {
+  const task = (pid, page) => ({ key: `${pid}#${page}`, pid, page });
+  const promoted = [task('A', 1), task('A', 3)];
+  const batch = [task('A', 0), task('A', 2)]; // 这次新排进来的缺页
+
+  const merged = mergeHeadPages(batch, promoted, ['A']);
+  assert.deepEqual(merged.map((t) => t.page), [0, 1, 2, 3], '两段拼成一段升序');
+  assert.equal(new Set(merged).size, 4, '同一个任务只出现一次');
+
+  // 多个作品一起排队时，按调用参数里的先后分组，组内页码升序
+  const twoWorks = mergeHeadPages([task('B', 0)], [task('A', 1), task('A', 0)], ['A', 'B']);
+  assert.deepEqual(twoWorks.map((t) => t.key), ['A#0', 'A#1', 'B#0'], '作品先后按入参，组内按页码');
+});
+
+await test('待办重排：insertBatch 插到队头时保持批内顺序', () => {
+  const list = ['x', 'y'];
+  insertBatch(list, ['a', 'b', 'c'], true);
+  assert.deepEqual(list, ['a', 'b', 'c', 'x', 'y'], '整批插到最前面且不反过来');
+  insertBatch(list, ['d'], false);
+  assert.deepEqual(list, ['a', 'b', 'c', 'x', 'y', 'd'], '不进队头就追加到末尾');
+});
+
+await test('到期作者：排除没抓过 / 没排期的，按到期时间升序', () => {
+  const now = Date.parse('2026-12-03T00:00:00.000Z');
+  const rows = [
+    { artist_id: '1', last_sync: '2026-11-01T00:00:00.000Z', next_check_at: '2026-12-02T00:00:00.000Z' },
+    { artist_id: '2', last_sync: '2026-12-02T00:00:00.000Z', next_check_at: '2026-12-03T12:00:00.000Z' },
+    { artist_id: '3', last_sync: '', next_check_at: '2020-01-01T00:00:00.000Z' },
+    { artist_id: '4', last_sync: '2026-11-01T00:00:00.000Z', next_check_at: '' },
+    { artist_id: '5', last_sync: '2026-11-01T00:00:00.000Z', next_check_at: '2026-12-01T00:00:00.000Z' },
+    { artist_id: '0', last_sync: '2026-11-01T00:00:00.000Z', next_check_at: '2026-12-01T00:00:00.000Z' },
+  ];
+
+  assert.deepEqual(
+    dueArtists(rows, { now }).map((item) => item.id),
+    ['5', '1'],
+    '未到期的、没抓过的、没排期的、占位 0 都不进队列；早到期的排前面',
+  );
+  assert.deepEqual(dueArtists([], { now }), [], '空表返回空');
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

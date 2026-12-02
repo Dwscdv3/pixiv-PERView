@@ -844,6 +844,50 @@ body {
 
 @keyframes af-spin { to { transform: rotate(360deg); } }
 
+/* 后台自动抓取：比上面那行更矮更淡，只在作者面板出现。
+   平时就是一行字加一个小按钮；正在抓时文字换成主题色，暂停后整行压暗。 */
+.auto-fetch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 0;
+  font-size: 11px;
+  color: var(--muted);
+  user-select: none;
+}
+
+.auto-fetch[hidden] { display: none; }
+
+.auto-fetch .af-state {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.auto-fetch.running .af-state { color: var(--accent); }
+
+.auto-fetch .af-pause {
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+}
+
+.auto-fetch .af-pause:hover { color: var(--text); border-color: var(--muted); }
+.auto-fetch .af-pause:disabled { opacity: .4; cursor: default; }
+
+/* 暂停后别再抢注意力：字压暗，按钮回到常态 */
+.auto-fetch.paused .af-state { opacity: .8; }
+
 /* 「还没抓过」只留一个红点：一行里最不占地方，又能一眼扫到。
    上次/下次抓取时间都在行的 tooltip 里。 */
 .fetch-dot {

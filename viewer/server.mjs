@@ -77,6 +77,7 @@ import {
 import { RateLimiter, httpsGetWithRetry } from '../src/http.mjs';
 import { lastMagickProgress, stripMagickMonitor } from '../src/magick.mjs';
 import { compileQuery, matches as matchQuery } from './query.mjs';
+import { insertBatch, mergeHeadPages, spliceOut } from './queue-order.mjs';
 import { parseRatingTag } from '../src/rating.mjs';
 import { createTagGroupStore } from './tag-groups.mjs';
 import { planTagConversion } from '../src/tag-convert.mjs';
@@ -84,7 +85,7 @@ import { createGuard, DEFAULT_GUARD } from '../src/guard.mjs';
 import { RequestPacer, DEFAULT_PACER } from '../src/pacer.mjs';
 import { withDefaults } from '../src/config.mjs';
 import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
-import { nextCheckAt } from '../src/artist-schedule.mjs';
+import { dueArtists, nextCheckAt } from '../src/artist-schedule.mjs';
 import { fetchArtistWorks, resolveMode, shouldSkipArtist } from '../src/artist-fetch.mjs';
 import { localDateString, syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
@@ -2633,6 +2634,7 @@ function markRecordUnavailable(record) {
 const artistJob = {
   running: false,
   stopRequested: false,
+  auto: false, // 这一轮是后台调度起的，还是用户手动点的
   mode: 'incremental',
   skipHours: 0,
   startedAt: 0,
@@ -2679,7 +2681,7 @@ function artistsInScope(scope) {
   return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
 }
 
-async function runArtistFetchJob(artistIds, { mode, skipHours }) {
+async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
   const writer = state.dbWriter;
   const today = localDateString();
 
@@ -2769,6 +2771,13 @@ async function runArtistFetchJob(artistIds, { mode, skipHours }) {
         const message = err?.message ?? String(err);
         artistJob.failed.push({ artist_id: artistId, name: label, error: message });
         artistLog(`${label}：失败，本次抓到的内容整份丢弃 —— ${message}`);
+
+        // 自动调度不能让一个总抓不下来的作者每 5 分钟重来一次（它没写 last_sync，
+        // next_check_at 还是老的，不推开的话下一轮又会第一个被挑中）。手动抓取不管这个。
+        if (auto) {
+          postponeArtist(artistId, AUTO_FETCH_RETRY_MS);
+          artistLog(`${label}：自动调度往后推一天再试`);
+        }
       }
     }
   } catch (err) {
@@ -2786,6 +2795,131 @@ async function runArtistFetchJob(artistIds, { mode, skipHours }) {
     artistJob.finishedAt = Date.now();
     artistJob.current = '';
   }
+}
+
+/* ── 后台自动抓取（第 21 条：调度循环） ────────────────────
+ * 口径（2026-12-03 用户定）：
+ *   · 每 5 分钟扫一次，每轮最多 3 位到期的作者；
+ *   · 有下载 / 同步 / 编码 / 关注更新 / 手动作者抓取在跑，就跳过本轮；
+ *   · 重启后不补跑，等常规扫描点（最多晚 5 分钟）；
+ *   · 界面上给进度和暂停按钮，暂停状态存 viewer-settings.json，重启后保持。
+ *
+ * 「到期」只看 `artists.next_check_at`：它由评分（跨账号取最高）算出的周期 + 抖动决定，
+ * 抓完一轮会重算。**从没抓过的作者不自动开跑** —— 首次是整份全量，几百上千件，
+ * 该由用户自己在抓取对话框里决定，不该在开机 5 分钟后偷偷跑起来。
+ */
+const AUTO_FETCH_INTERVAL_MS = 5 * 60 * 1000;
+const AUTO_FETCH_BATCH = 3;
+const AUTO_FETCH_RETRY_MS = 24 * 60 * 60 * 1000;
+
+const autoFetch = {
+  paused: false,
+  scanning: false,
+  lastScanAt: 0,
+  dueCount: 0,
+};
+
+/** 到期的作者，最早到期的排前面（筛选规则在 src/artist-schedule.mjs）。 */
+function dueArtistsNow() {
+  return dueArtists(state.artists.values());
+}
+
+/** 有别的活在做就让路。额度是共用的，别和用户当场点的下载抢。 */
+function autoFetchMustYield() {
+  return Boolean(
+    syncJob.running ||
+      artistJob.running ||
+      followsJob.running ||
+      queue.running ||
+      queue.pending.length > 0 ||
+      queue.pendingFast.length > 0 ||
+      encodeJob.running ||
+      encodeQueue.length > 0,
+  );
+}
+
+/** 把一位作者的下次检查时间往后推（失败退避）。 */
+function postponeArtist(artistId, ms) {
+  const next = new Date(Date.now() + ms).toISOString();
+  updateArtist(state.db, artistId, { next_check_at: next });
+  const cached = state.artists.get(String(artistId));
+  if (cached) cached.next_check_at = next;
+}
+
+/** 把 artistJob 重置成「这一轮开跑」的状态。手动与自动共用，口径只写一份。 */
+function beginArtistJob(artistIds, { mode, skipHours, auto = false }) {
+  Object.assign(artistJob, {
+    running: true,
+    stopRequested: false,
+    auto,
+    mode,
+    skipHours,
+    startedAt: Date.now(),
+    finishedAt: 0,
+    current: '',
+    index: 0,
+    total: artistIds.length,
+    artistWorksDone: 0,
+    artistWorksTotal: 0,
+    artistsDone: 0,
+    artistsSkipped: 0,
+    artistsFailed: 0,
+    worksWritten: 0,
+    worksNew: 0,
+    looseAdded: 0,
+    failed: [],
+    log: [],
+    error: '',
+  });
+}
+
+function autoFetchStatus() {
+  const dueCount = dueArtistsNow().length;
+  autoFetch.dueCount = dueCount;
+  return {
+    paused: autoFetch.paused,
+    scanning: autoFetch.scanning,
+    lastScanAt: autoFetch.lastScanAt,
+    nextScanAt: autoFetch.lastScanAt ? autoFetch.lastScanAt + AUTO_FETCH_INTERVAL_MS : 0,
+    due: dueCount,
+    batch: AUTO_FETCH_BATCH,
+    intervalMs: AUTO_FETCH_INTERVAL_MS,
+  };
+}
+
+async function autoFetchScan() {
+  if (autoFetch.paused || autoFetch.scanning) return;
+  if (!state.uid || !state.client) return;
+
+  autoFetch.scanning = true;
+  try {
+    autoFetch.lastScanAt = Date.now();
+    const due = dueArtistsNow();
+    autoFetch.dueCount = due.length;
+    if (due.length === 0) return;
+    if (autoFetchMustYield()) return; // 让路：本轮跳过，5 分钟后再看
+
+    const ids = due.slice(0, AUTO_FETCH_BATCH).map((item) => item.id);
+    beginArtistJob(ids, { mode: 'incremental', skipHours: 0, auto: true });
+    artistLog(`自动调度：本轮 ${ids.length} 位（还有 ${due.length - ids.length} 位在等）`);
+    await runArtistFetchJob(ids, { mode: 'incremental', skipHours: 0, auto: true });
+  } catch (err) {
+    console.warn(`  [自动抓取] ${err?.message ?? err}`);
+  } finally {
+    autoFetch.scanning = false;
+  }
+}
+
+function startAutoFetchScheduler() {
+  // 暂停状态跟着设置走：上次按了暂停，重启后别自己又跑起来
+  void readViewerSettings()
+    .then(({ data }) => {
+      autoFetch.paused = Boolean(data?.autoFetchPaused);
+    })
+    .catch(() => {});
+
+  const timer = setInterval(() => void autoFetchScan(), AUTO_FETCH_INTERVAL_MS);
+  timer.unref?.();
 }
 
 /* ── 收藏同步（前端） ──────────────────────────────────────
@@ -3059,25 +3193,6 @@ function promoteTask(task, { head = false } = {}) {
   kickLane('fast');
 }
 
-/**
- * 把一批任务插进待办。head 时插到最前面且**保持顺序**。
- * 分块插入是因为「全部下载」一次可能排上万条，一口气展开成参数会爆栈。
- */
-function insertBatch(list, batch, atHead) {
-  const CHUNK = 500;
-
-  if (!atHead) {
-    for (let i = 0; i < batch.length; i += CHUNK) list.push(...batch.slice(i, i + CHUNK));
-    return;
-  }
-
-  // 从后往前插到第 0 位，最后顺序就是 batch 自己的顺序
-  for (let end = batch.length; end > 0; end -= CHUNK) {
-    const start = Math.max(0, end - CHUNK);
-    list.splice(0, 0, ...batch.slice(start, end));
-  }
-}
-
 /** 短作品优先：让用户尽快看到更多图，而不是被一个大合集堵住。只管普通车道。 */
 function sortPending() {
   queue.pending.sort((a, b) => {
@@ -3107,9 +3222,12 @@ function enqueuePages(
 
   const full = mode === 'full';
   const batch = [];
+  // head 时要提升的老队列页：先收集、最后一次性插队（第 19 条）
+  const promoted = [];
   let addedUgoira = 0;
+  const pidList = Array.isArray(pids) ? pids : [...pids];
 
-  for (const raw of pids) {
+  for (const raw of pidList) {
     const pid = String(raw ?? '');
     if (!pid) continue;
 
@@ -3137,7 +3255,11 @@ function enqueuePages(
       // 同一页只排一份：已经在排队 / 正在下的，用户又点了一次就提到快速车道
       const queued = queue.queued.get(key);
       if (queued) {
-        if (priority) promoteTask(queued, { head });
+        // head 的先收起来 —— 在升序循环里逐条 unshift 会把页码整个翻过来
+        if (priority) {
+          if (head) promoted.push(queued);
+          else promoteTask(queued);
+        }
         continue;
       }
       if (retryFailed) queue.failed.delete(key);
@@ -3158,6 +3280,24 @@ function enqueuePages(
     }
   }
 
+  const addedPages = batch.length;
+
+  if (promoted.length > 0) {
+    // 第 19 条：把老队列页整批搬到快速车道队头。
+    // 逐条 unshift 会让页码倒过来（表现为「从最后一页往前下」），
+    // 所以扫一遍两条车道摘出来，和新排的页合成一批、按页码升序一次插入。
+    const moving = new Set(promoted);
+    spliceOut(queue.pending, moving);
+    spliceOut(queue.pendingFast, moving);
+    for (const task of promoted) {
+      task.lane = 'fast';
+      task.fast = true;
+    }
+    insertBatch(queue.pendingFast, mergeHeadPages(batch, promoted, pidList), true);
+    batch.length = 0; // 已经并进上面那一批，下面别再插一次
+    kickLane('fast');
+  }
+
   if (batch.length > 0) {
     // 整批一次性插进去：一条一条 unshift 会把页码顺序整个翻过来
     insertBatch(priority ? queue.pendingFast : queue.pending, batch, priority && head);
@@ -3165,7 +3305,7 @@ function enqueuePages(
     kickLane(priority ? 'fast' : 'normal');
   }
 
-  return { added: batch.length + addedUgoira, blocked: null };
+  return { added: addedPages + addedUgoira, blocked: null };
 }
 
 /**
@@ -5969,28 +6109,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 409, { error: err.message });
     }
 
-    Object.assign(artistJob, {
-      running: true,
-      stopRequested: false,
-      mode,
-      skipHours,
-      startedAt: Date.now(),
-      finishedAt: 0,
-      current: '',
-      index: 0,
-      total: artistIds.length,
-      artistWorksDone: 0,
-      artistWorksTotal: 0,
-      artistsDone: 0,
-      artistsSkipped: 0,
-      artistsFailed: 0,
-      worksWritten: 0,
-      worksNew: 0,
-      looseAdded: 0,
-      failed: [],
-      log: [],
-      error: '',
-    });
+    beginArtistJob(artistIds, { mode, skipHours });
     artistLog(`共 ${artistIds.length} 位作者，${mode === 'full' ? '全量' : '增量'}` + (skipHours > 0 ? `，${skipHours} 小时内抓过的跳过` : ''));
 
     // 不等它跑完：可能几百位作者、跑上一小时。前端轮询 status 看进度。
@@ -6006,7 +6125,36 @@ async function handleApi(req, res, url) {
   }
 
   if (url.startsWith('/api/artist-fetch/status')) {
-    return sendJson(res, 200, { fetch: artistSnapshot() });
+    return sendJson(res, 200, { fetch: artistSnapshot(), auto: autoFetchStatus() });
+  }
+
+  /* ── 后台自动抓取的开关 ───────────────────────────────────
+   * POST /api/artist-schedule/pause  { paused: true|false }
+   *
+   * 只影响定时那一轮；手动「抓取作者作品」照旧。暂停状态落 viewer-settings.json，
+   * 重启后保持 —— 用户按了暂停就是不想让它自己跑，不该下次开机又冒出来。
+   * 暂停时如果正好是自动调度在跑，顺手请它停下（当前作者抓完这批就停，已抓的整份丢弃）。
+   */
+  if (url === '/api/artist-schedule/pause' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      return sendJson(res, 400, { error: '请求体不是合法 JSON' });
+    }
+
+    autoFetch.paused = Boolean(body?.paused);
+    if (autoFetch.paused && artistJob.running && artistJob.auto) {
+      artistJob.stopRequested = true;
+      artistLog('自动调度已暂停，当前这位作者抓完这批就停');
+    }
+
+    await queueSettingsWrite(async () => {
+      const { data } = await readViewerSettings();
+      await writeViewerSettings({ ...data, autoFetchPaused: autoFetch.paused });
+    });
+
+    return sendJson(res, 200, { auto: autoFetchStatus() });
   }
 
   /* ── 关注列表 ──────────────────────────────────────────────
@@ -6957,6 +7105,9 @@ async function main() {
 
   // 关注列表每天自动补一次（距上次超过 24 小时才真去拉，且会避开同步/抓取）
   startFollowsScheduler();
+
+  // 到期的作者每 5 分钟扫一次（每轮最多 3 位，别的活在做就让路）
+  startAutoFetchScheduler();
 
   // 端口来自 config.launch.port（默认 7788）；占用时 listen() 自动 +1，
   // 所以 launcher 必须认 [launch] url= 那行握手，不能自己拼。
