@@ -40,10 +40,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const FORMAT = 'perview/guard/1';
+const FORMAT = 'PERView/guard/1';
 
-/** 旧名（pixiv-export、dollery）留下的签名，读的时候一并认，写的时候只写新值。 */
-const LEGACY_FORMATS = new Set(['pixiv-export/guard/1', 'dollery/guard/1']);
+/** 旧名（pixiv-export、dollery、小写 perview）留下的签名，读的时候一并认，写的时候只写新值。 */
+const LEGACY_FORMATS = new Set(['pixiv-export/guard/1', 'dollery/guard/1', 'perview/guard/1']);
 
 /** 只认这段时间内收到的警告：更早的属于「历史记录」，不该拦今天的任务 */
 const WARN_WINDOW_MS = 3600 * 1000;

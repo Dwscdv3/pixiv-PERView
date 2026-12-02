@@ -16,7 +16,7 @@
  */
 
 /**
- * 本地数据的 SQLite 存储层（`data/perview.db`）。
+ * 本地数据的 SQLite 存储层（`data/PERView.db`）。
  *
  * 为什么从「一堆 JSON」换成数据库（2026-12-01 决定）：
  *   · 作者索引按人一份文件是 2726 个文件，启动要开 2726 次；
@@ -57,13 +57,13 @@ if (!sqlite?.DatabaseSync) {
 }
 const { DatabaseSync } = sqlite;
 
-export const DB_FORMAT = 'perview/db/1';
+export const DB_FORMAT = 'PERView/db/1';
 
 /**
  * 旧名留下的库签名。读的时候新旧都认，写的时候只写新值 ——
- * 这样用户手上 2026-12-02 之前建的 `dollery.db` 不用迁移就能直接开。
+ * 这样 2026-12-02 之前建的库（`dollery/db/1`、`perview/db/1`）不用迁移就能直接开。
  */
-const LEGACY_DB_FORMATS = new Set(['dollery/db/1']);
+const LEGACY_DB_FORMATS = new Set(['dollery/db/1', 'perview/db/1']);
 
 /**
  * 表结构版本。改结构时 +1，升级步骤写进 MIGRATIONS。
@@ -255,7 +255,7 @@ CREATE TABLE IF NOT EXISTS source_meta (
 
 /** 数据库文件位置。跨账号共用，所以不在 data/<uid>/ 下面。 */
 export function dbPath(root) {
-  return path.join(root, 'data', 'perview.db');
+  return path.join(root, 'data', 'PERView.db');
 }
 
 /**
@@ -285,7 +285,7 @@ export function openDb(filePath, { create = false } = {}) {
     db.close();
     throw new Error(
       `数据库结构版本是 ${version}，当前代码只认识到 ${SCHEMA_VERSION}。` +
-        '这个库是新版程序写的，用新版打开，或者删掉 data/perview.db 重跑 tools/migrate-sqlite.mjs。',
+        '这个库是新版程序写的，用新版打开，或者删掉 data/PERView.db 重跑 tools/migrate-sqlite.mjs。',
     );
   }
 
@@ -302,7 +302,7 @@ export function openDb(filePath, { create = false } = {}) {
   }
   db.exec(`PRAGMA user_version = ${version}`);
   // 元信息里的 format 只是个标记，不过顺手把旧名换成新名：新库直接写新值，
-  // 旧库（dollery/db/1）原地升级，不留旧字符串。
+  // 旧库（dollery/db/1、perview/db/1）原地升级，不留旧字符串。
   const formatRow = db.prepare('SELECT value FROM meta WHERE key = ?').get('format');
   if (!formatRow) {
     db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run('format', DB_FORMAT);

@@ -41,7 +41,7 @@
 - ✅ **11** 启动改造：11.1 单一入口 / 11.2 launch 配置 / 11.3 设置搬服务端 / 11.4 托盘 / 11.5 优雅退出
   —— `ff29d76` / `47eb9f1` / `4f41157` / `57aca56`。托盘 `PERView.exe` 已实机验证
   （打开前端 / 查看输出 / 重启后端 / 退出），旧入口 `open-app.bat` + `open-app.mjs` 已删，
-  `perview.cmd` 留作无托盘时的备用入口。`build-launcher.cmd` 编译产物落在仓库根的 `PERView.exe`（已 ignore）。
+  `PERView.cmd` 留作无托盘时的备用入口。`build-launcher.cmd` 编译产物落在仓库根的 `PERView.exe`（已 ignore）。
 - ✅ **13** 失效作品自动标记 + 四档细分 + 占位元数据修正 + D1 回归修复 — `48a3d9c` / `a20a4c3`
 - ✅ **17** 右键菜单：网格封面 / 作品页大图 / 详情面板三处共用一套，复制 PID、pixiv 链接、图片（位图转 PNG
   写剪贴板）、作品信息、本地文件路径，加「在文件夹中显示」— `ab82a56`
@@ -99,17 +99,19 @@
 
 **已改**
 - 程序名：`PERView.exe`（源文件 `launcher/PERView.cs`，命名空间 / 托盘文案 / 互斥体同名）、
-  备用入口 `perview.cmd`、`build-launcher.cmd`。
-- 包名与仓库：`package.json` / `package-lock.json` 的 `name` 为 `perview`，
+  备用入口 `PERView.cmd`、`build-launcher.cmd`。
+- 包名与仓库：`package.json` / `package-lock.json` 的 `name` 为 `PERView`，
   `repository.url` 指向新仓库；`description` 只写「色廊」。
-- 界面：`index.html` 标题只写「色廊」；托盘 / 窗口 / 消息框同样只写中文名；`sessionStorage` 键改 `perview:watchPort`。
+- 界面：`index.html` 标题只写「色廊」；托盘 / 窗口 / 消息框同样只写中文名；`sessionStorage` 键改 `PERView:watchPort`。
 - 目录：`pixiv-export/` → `pixiv-PERView/`（纯文件系统操作，git 仓库跟着走）。
-- 数据库文件：`data/dollery.db` → `data/perview.db`（含 WAL / SHM 一起搬）。
-- **格式签名全部统一成 `perview/*`**（2026-12-02 用户拍板）：`perview/db/1`、`perview/accounts/1`、
-  `perview/2`、`perview/tags/1`、`perview/guard/1`。
-  读取时新旧都认（`dollery/*`、`pixiv-export/*` 留了 legacy 集合），写入只写新值；
+- 数据库文件：`data/dollery.db` → `data/PERView.db`（含 WAL / SHM 一起搬）。
+- **格式签名全部统一成 `PERView/*`**（2026-12-02 用户拍板）：`PERView/db/1`、`PERView/accounts/1`、
+  `PERView/2`、`PERView/tags/1`、`PERView/guard/1`。
+  读取时新旧都认（`dollery/*`、`pixiv-export/*`、小写 `perview/*` 都留了 legacy 集合），写入只写新值；
   现存库 / 账号库 / 守卫状态已原地改成新值，标签缓存会在下次重建时换过来。
 - `.workbuddy/memory/*.md` 里的旧路径已一并更新。
+- 文件名保留大小写（2026-12-02 追加）：`PERView.cmd`、`data/PERView.db`、包名 `PERView`、
+  `sessionStorage` 键 `PERView:watchPort` —— 纯小写容易让人以为是敲错了。
 
 **不动**：`README.md`（用户自己维护，见第 10 条）、`data/` 里的业务内容、git 历史。
 历史提交里出现的 `Dollery` 字样保留原样 —— 那是事实记录，不改写。
@@ -156,7 +158,7 @@
 **凭据仓库**：`.secrets/accounts.json`
 
 ```json
-{ "format": "perview/accounts/1", "current": "<uid>", "legacyMigrated": true,
+{ "format": "PERView/accounts/1", "current": "<uid>", "legacyMigrated": true,
   "accounts": [{ "uid": "...", "name": "...", "cookie": "..." }] }
 ```
 
@@ -267,7 +269,7 @@
 - 实测对比（15540 件作品）：JSON 11.6MB / 序列化 131ms / parse 32ms；
   SQLite 12.7MB / 全量导入 163ms / 全表读回 81ms —— **速度不是理由**，结构才是：
   一次开库、只写改动的行、事务原子性（12-01 那次文件尾巴多出一截的事故类型不再可能）。
-- 数据库是 **`data/perview.db`**，跨账号共用；`node:sqlite`（Node 22 自带，不加依赖，
+- 数据库是 **`data/PERView.db`**，跨账号共用；`node:sqlite`（Node 22 自带，不加依赖，
   代价是 22.x 还带 ExperimentalWarning，升大版本要复核 API）。
 - 四张表：`artworks`（作品固有字段 + 译文 + status，跨账号）、`bookmarks`（账号 × pid：
   收藏序号 seq / 私有标签 / 可见性 / first_seen / removed）、`artists`（作者名 / 游标 /
@@ -291,7 +293,7 @@
   写失败留脏标记并定时重试。写什么由调用方说清楚：`touch(key, { record })` 写一行，
   `touch(key)` / `replace()` 整份重写。
 - **JSON 从此只是历史快照**：迁移脚本加了闸门，库里有数据时默认拒绝再导入
-  （`--force` 才覆盖）。要回滚就把 `data/perview.db` 删掉重新导一次。
+  （`--force` 才覆盖）。要回滚就把 `data/PERView.db` 删掉重新导一次。
 - 遗留小尾巴：`config.output` 与 `buildChannels()` 里的 `file` 现在只当「这个通道存在」的
   开关用，路径已经没有意义了；下次动同步那块时顺手清掉，别留着误导。
 
@@ -586,10 +588,11 @@ state.records.concat(state.looseRecords)`，那份快照里没有新作品，所
 - **中文界面只显示中文名（2026-12-02 用户要求）**：页面标题、托盘、窗口标题、消息框都不再
   写 `PERView`，英文名只作为目录 / 包名 / 仓库名存在。将来做多语言时，按语言切换名字，
   中文只给「色廊」，不做「色廊 · PERView」并排。
-- **大小写**：英文名一律 `PERView`（保留大小写），包名照 npm 规矩用小写 `perview`。
+- **大小写**：文件名、格式签名、包名、`sessionStorage` 键一律 `PERView`（保留大小写）。
+  包名用大写不符合 npm 惯例，但 `private: true` 不发布，用户 2026-12-02 明确要求统一。
 - **开源范围**：已开源 —— <https://github.com/Dwscdv3/pixiv-PERView>，许可证 `GPL-3.0-or-later`。
 - **注意**：`package.json` 的 `private: true` 保留，它只用来挡住误 `npm publish`，不表示「不公开」。
-- **目录与签名**：目录已改为 `pixiv-PERView`，格式签名统一 `perview/*`（见第 8 条）。
+- **目录与签名**：目录已改为 `pixiv-PERView`，格式签名统一 `PERView/*`（见第 8 条）。
 
 ---
 

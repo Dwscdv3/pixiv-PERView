@@ -76,7 +76,7 @@ export const FIELD_ORDER = [
   'url',
 ];
 
-const FORMAT_ID = 'perview/2';
+const FORMAT_ID = 'PERView/2';
 
 /** 判断一个值是否值得写进文件。数字 0 是有效值（比如 x_restrict: 0）。 */
 function hasValue(value) {

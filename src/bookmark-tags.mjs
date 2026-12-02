@@ -37,10 +37,10 @@ import path from 'node:path';
 
 import { decodeHtmlEntities } from './html-text.mjs';
 
-const CACHE_FORMAT = 'perview/tags/1';
+const CACHE_FORMAT = 'PERView/tags/1';
 
-/** 旧名（pixiv-export、dollery）留下的签名，读的时候一并认，写的时候只写新值。 */
-const LEGACY_CACHE_FORMATS = new Set(['pixiv-export/tags/1', 'dollery/tags/1']);
+/** 旧名（pixiv-export、dollery、小写 perview）留下的签名，读的时候一并认，写的时候只写新值。 */
+const LEGACY_CACHE_FORMATS = new Set(['pixiv-export/tags/1', 'dollery/tags/1', 'perview/tags/1']);
 
 /**
  * Pixiv 会把「没打收藏标签」的作品自动归到「未分類」这个默认分类下。

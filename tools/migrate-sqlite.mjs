@@ -16,7 +16,7 @@
  */
 
 /**
- * 把 data/ 里的收藏 JSON 导入 `data/perview.db`。
+ * 把 data/ 里的收藏 JSON 导入 `data/PERView.db`。
  *
  * 用法（**手动跑，不接在启动流程里**）：
  *

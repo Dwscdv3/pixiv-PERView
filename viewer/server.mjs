@@ -143,7 +143,7 @@ const state = {
   // 只读：不进 docs（进来就会被当成收藏写出去），收藏之后从这份列表里搬走。
   looseRecords: [],
   docs: null, // 内存副本，落盘由它安排，见 src/live-docs.mjs
-  db: null, // data/perview.db，见 src/db.mjs
+  db: null, // data/PERView.db，见 src/db.mjs
   dbWriter: null, // 预编译好的写入语句
   byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
