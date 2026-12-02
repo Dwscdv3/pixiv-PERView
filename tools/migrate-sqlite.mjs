@@ -16,7 +16,7 @@
  */
 
 /**
- * 把 data/ 里的收藏 JSON 导入 `data/dollery.db`。
+ * 把 data/ 里的收藏 JSON 导入 `data/perview.db`。
  *
  * 用法（**手动跑，不接在启动流程里**）：
  *
@@ -51,6 +51,7 @@ import {
   UNKNOWN_AUTHOR_ID,
   counts,
   createWriter,
+  DB_FORMAT,
   dbPath,
   inTransaction,
   loadRecords,
@@ -252,7 +253,7 @@ async function migrate({ rebuild, backup, force, log = console.log }) {
 
   const setMeta = db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)');
   inTransaction(db, () => {
-    setMeta.run('format', 'dollery/db/1');
+    setMeta.run('format', DB_FORMAT);
     setMeta.run('migrated_at', new Date().toISOString());
     setMeta.run('migrated_from', JSON.stringify(perAccount));
   });

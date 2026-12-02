@@ -30,5 +30,7 @@ node_modules/
 images/
 
 # 托盘启动器：编译产物与运行日志
+PERView.exe
+# 旧名留下的可执行文件，编出 PERView.exe 后可以删
 Dollery.exe
 logs/

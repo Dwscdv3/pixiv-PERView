@@ -2,7 +2,7 @@
 rem Keep this file ASCII-only. cmd.exe parses .cmd with the system ANSI code page,
 rem so any UTF-8 Chinese here turns into garbage. All Chinese output comes from Node.
 rem
-rem Dollery launcher: one entry point for the server and the front end.
+rem PERView launcher: one entry point for the server and the front end.
 rem Browser mode and port come from config.json ("launch" section):
 rem   edge-app / chrome-app  app window without address bar
 rem   default                system default browser
@@ -23,7 +23,7 @@ if errorlevel 1 (
 )
 
 echo ==========================================================
-echo   DOLLERY   COLLECTION VIEWER
+echo   PERVIEW   COLLECTION VIEWER
 echo ----------------------------------------------------------
 echo   Starts the local server and opens the front end.
 echo   Closing the console with Ctrl+C shuts down cleanly.
@@ -34,7 +34,7 @@ node viewer\server.mjs
 set "EXITCODE=%ERRORLEVEL%"
 
 echo.
-if not "%EXITCODE%"=="0" echo Dollery exited with code %EXITCODE%.
-echo Dollery stopped.
+if not "%EXITCODE%"=="0" echo PERView exited with code %EXITCODE%.
+echo PERView stopped.
 pause
 exit /b %EXITCODE%

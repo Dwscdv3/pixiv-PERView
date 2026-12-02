@@ -37,7 +37,10 @@ import path from 'node:path';
 
 import { decodeHtmlEntities } from './html-text.mjs';
 
-const CACHE_FORMAT = 'pixiv-export/tags/1';
+const CACHE_FORMAT = 'perview/tags/1';
+
+/** 旧名（pixiv-export、dollery）留下的签名，读的时候一并认，写的时候只写新值。 */
+const LEGACY_CACHE_FORMATS = new Set(['pixiv-export/tags/1', 'dollery/tags/1']);
 
 /**
  * Pixiv 会把「没打收藏标签」的作品自动归到「未分類」这个默认分类下。
@@ -61,7 +64,7 @@ async function loadCache(cachePath) {
   try {
     const text = await fs.readFile(cachePath, 'utf8');
     const data = JSON.parse(text);
-    if (data?.format !== CACHE_FORMAT) return null;
+    if (data?.format !== CACHE_FORMAT && !LEGACY_CACHE_FORMATS.has(data?.format)) return null;
     return data;
   } catch {
     return null;

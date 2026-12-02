@@ -16,7 +16,7 @@
  */
 
 /**
- * 把 `data/<uid>/tag-groups.json` 导入 `data/dollery.db` 的 `tag_groups` 表。
+ * 把 `data/<uid>/tag-groups.json` 导入 `data/perview.db` 的 `tag_groups` 表。
  *
  * 用法（手动跑一次）：
  *

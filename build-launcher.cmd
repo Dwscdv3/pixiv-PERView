@@ -2,7 +2,7 @@
 rem Keep this file ASCII-only. cmd.exe parses .cmd with the system ANSI code page,
 rem so any UTF-8 Chinese here turns into garbage. All Chinese output comes from Node.
 rem
-rem Builds launcher\Dollery.cs into Dollery.exe at the repo root.
+rem Builds launcher\PERView.cs into PERView.exe at the repo root.
 rem Uses the csc.exe that ships with .NET Framework 4.x (present on every Windows).
 setlocal
 cd /d "%~dp0"
@@ -18,9 +18,9 @@ if not exist "%CSC%" (
 )
 
 echo Compiling launcher...
-"%CSC%" /nologo /target:winexe /optimize+ /out:Dollery.exe ^
+"%CSC%" /nologo /target:winexe /optimize+ /out:PERView.exe ^
   /reference:System.Windows.Forms.dll /reference:System.Drawing.dll ^
-  launcher\Dollery.cs
+  launcher\PERView.cs
 
 if errorlevel 1 (
   echo.
@@ -30,7 +30,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Done: Dollery.exe
-echo Double-click it to run Dollery from the system tray.
+echo Done: PERView.exe
+echo Double-click it to run PERView from the system tray.
 pause
 exit /b 0

@@ -16,7 +16,7 @@
  */
 
 /*
- * Dollery 托盘启动器（PLAN 11.4）。
+ * PERView 托盘启动器（PLAN 11.4）。
  *
  * 职责卡死在四件事上，别往里加业务逻辑：
  *   1. 起 node（viewer/server.mjs），接管 stdout / stderr / stdin
@@ -41,7 +41,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-namespace Dollery
+namespace PERView
 {
     internal static class Program
     {
@@ -50,13 +50,13 @@ namespace Dollery
         {
             // 单实例：双击两次不该起两个服务
             bool createdNew;
-            using (var mutex = new Mutex(true, @"Local\DolleryLauncher", out createdNew))
+            using (var mutex = new Mutex(true, @"Local\PERViewLauncher", out createdNew))
             {
                 if (!createdNew)
                 {
                     MessageBox.Show(
-                        "Dollery 已经在运行了，看系统托盘。",
-                        "Dollery",
+                        "PERView 已经在运行了，看系统托盘。",
+                        "PERView",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Information);
                     return;
@@ -150,7 +150,7 @@ namespace Dollery
             tray = new NotifyIcon
             {
                 Icon = TrayIcons.Starting,
-                Text = "Dollery 启动中…",
+                Text = "PERView 启动中…",
                 ContextMenuStrip = menu,
                 Visible = true,
             };
@@ -272,8 +272,8 @@ namespace Dollery
                     openItem.Enabled = true;
                     restartItem.Enabled = true;
                     tray.Icon = TrayIcons.Running;
-                    tray.Text = "Dollery 运行中";
-                    tray.ShowBalloonTip(3000, "Dollery", "已就绪：" + url, ToolTipIcon.Info);
+                    tray.Text = "PERView 运行中";
+                    tray.ShowBalloonTip(3000, "PERView", "已就绪：" + url, ToolTipIcon.Info);
                 });
             }
         }
@@ -304,7 +304,7 @@ namespace Dollery
                     AppendLog("[launcher] 后端已退出（码 " + code + "），重新启动");
                     var old = node;
                     tray.Icon = TrayIcons.Starting;
-                    tray.Text = "Dollery 启动中…";
+                    tray.Text = "PERView 启动中…";
                     restartItem.Enabled = false;
                     RetireProcess(old);
                     StartNode(false);
@@ -407,7 +407,7 @@ namespace Dollery
             exitItem.Enabled = false;
             restartItem.Enabled = false;
             openItem.Enabled = false;
-            tray.Text = "Dollery 正在退出…";
+            tray.Text = "PERView 正在退出…";
             AppendLog("[launcher] 请求退出");
 
             if (node == null || node.HasExited)
@@ -435,7 +435,7 @@ namespace Dollery
                 openItem.Enabled = false;
                 restartItem.Enabled = false;
                 tray.Icon = TrayIcons.Starting;
-                tray.Text = "Dollery 启动中…";
+                tray.Text = "PERView 启动中…";
                 StartNode(false);
                 return;
             }
@@ -444,7 +444,7 @@ namespace Dollery
             openItem.Enabled = false;
             restartItem.Enabled = false;
             tray.Icon = TrayIcons.Starting;
-            tray.Text = "Dollery 正在重启…";
+            tray.Text = "PERView 正在重启…";
             AppendLog("[launcher] 请求重启后端");
             RequestNodeStop();
         }
@@ -488,10 +488,10 @@ namespace Dollery
         private void Fail(string message)
         {
             tray.Icon = TrayIcons.Failed;
-            tray.Text = "Dollery 异常";
+            tray.Text = "PERView 异常";
             // 后端挂了也要能点「重启后端」救回来，不用整个启动器重开
             restartItem.Enabled = true;
-            tray.ShowBalloonTip(5000, "Dollery", message, ToolTipIcon.Error);
+            tray.ShowBalloonTip(5000, "PERView", message, ToolTipIcon.Error);
         }
 
         private void DisposeTray()
@@ -540,7 +540,7 @@ namespace Dollery
 
         public LogForm()
         {
-            Text = "Dollery 标准输出";
+            Text = "PERView 标准输出";
             Width = 900;
             Height = 520;
             StartPosition = FormStartPosition.CenterScreen;

@@ -40,7 +40,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const FORMAT = 'pixiv-export/guard/1';
+const FORMAT = 'perview/guard/1';
+
+/** 旧名（pixiv-export、dollery）留下的签名，读的时候一并认，写的时候只写新值。 */
+const LEGACY_FORMATS = new Set(['pixiv-export/guard/1', 'dollery/guard/1']);
 
 /** 只认这段时间内收到的警告：更早的属于「历史记录」，不该拦今天的任务 */
 const WARN_WINDOW_MS = 3600 * 1000;
@@ -79,6 +82,11 @@ function localDate(now = new Date()) {
   const m = String(now.getMonth() + 1).padStart(2, '0');
   const d = String(now.getDate()).padStart(2, '0');
   return `${now.getFullYear()}-${m}-${d}`;
+}
+
+/** 新旧签名都算数：老账本接着用，下次落盘自然写成新值。 */
+function isKnownFormat(value) {
+  return value === FORMAT || LEGACY_FORMATS.has(value);
 }
 
 function blankState() {
@@ -143,7 +151,8 @@ export function createGuard({ client = null, statePath, thresholds = {}, log = (
     try {
       const text = await fs.readFile(statePath, 'utf8');
       const parsed = JSON.parse(text);
-      state = parsed?.format === FORMAT ? { ...blankState(), ...parsed } : blankState();
+      // format 固定成新值：老账本（pixiv-export/guard/1）读进来之后，下次落盘就换成新名。
+      state = isKnownFormat(parsed?.format) ? { ...blankState(), ...parsed, format: FORMAT } : blankState();
     } catch {
       state = blankState();
     }
@@ -366,9 +375,9 @@ export function createGuard({ client = null, statePath, thresholds = {}, log = (
 
       const text = await fs.readFile(statePath, 'utf8');
       const parsed = JSON.parse(text);
-      if (parsed?.format !== FORMAT) return;
+      if (!isKnownFormat(parsed?.format)) return;
 
-      state = { ...blankState(), ...parsed };
+      state = { ...blankState(), ...parsed, format: FORMAT };
       dirty = false;
       sinceSave = 0;
     } catch {

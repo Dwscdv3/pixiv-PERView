@@ -169,7 +169,7 @@ function makeFakeServer(ids) {
   };
 }
 
-const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dollery-test-'));
+const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'perview-test-'));
 const tempFile = path.join(tempRoot, 'bookmarks.json');
 
 const baseOptions = {

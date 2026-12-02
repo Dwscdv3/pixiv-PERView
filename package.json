@@ -1,18 +1,18 @@
 {
-  "name": "dollery",
+  "name": "perview",
   "version": "1.0.0",
   "private": true,
   "license": "GPL-3.0-or-later",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Dwscdv3/Dollery.git"
+    "url": "git+https://github.com/Dwscdv3/pixiv-PERView.git"
   },
   "author": "静瑶 (Dwscdv3)",
   "contributors": [
     "DeepSeek"
   ],
   "type": "module",
-  "description": "色廊 / Dollery —— Pixiv 收藏的本地浏览、同步与下载",
+  "description": "色廊 / PERView —— Pixiv 收藏的本地浏览、同步与下载",
   "scripts": {
     "selftest": "node src/selftest.mjs",
     "migrate:sqlite": "node tools/migrate-sqlite.mjs",

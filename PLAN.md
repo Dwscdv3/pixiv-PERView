@@ -39,9 +39,9 @@
     增量无法解决，只能靠定期全量。总账核对会在缺口大时提示。
 - ✅ **9** GPL 版权声明头 — `d6d1cb1`（版权行：静瑶 (Dwscdv3)）
 - ✅ **11** 启动改造：11.1 单一入口 / 11.2 launch 配置 / 11.3 设置搬服务端 / 11.4 托盘 / 11.5 优雅退出
-  —— `ff29d76` / `47eb9f1` / `4f41157` / `57aca56`。托盘 `Dollery.exe` 已实机验证
+  —— `ff29d76` / `47eb9f1` / `4f41157` / `57aca56`。托盘 `PERView.exe` 已实机验证
   （打开前端 / 查看输出 / 重启后端 / 退出），旧入口 `open-app.bat` + `open-app.mjs` 已删，
-  `dollery.cmd` 留作无托盘时的备用入口。`build-launcher.cmd` 编译产物落在仓库根的 `Dollery.exe`（已 ignore）。
+  `perview.cmd` 留作无托盘时的备用入口。`build-launcher.cmd` 编译产物落在仓库根的 `PERView.exe`（已 ignore）。
 - ✅ **13** 失效作品自动标记 + 四档细分 + 占位元数据修正 + D1 回归修复 — `48a3d9c` / `a20a4c3`
 - ✅ **17** 右键菜单：网格封面 / 作品页大图 / 详情面板三处共用一套，复制 PID、pixiv 链接、图片（位图转 PNG
   写剪贴板）、作品信息、本地文件路径，加「在文件夹中显示」— `ab82a56`
@@ -76,7 +76,7 @@
 - ✅ **22** 无筛选视图禁用「按收藏顺序排序」，回退发布日期倒序 + 记忆值恢复 —— 见第 22 条
 - ✅ **23** 作者行三点 / 右键菜单（立即更新 / 打开主页 / 复制 UID）+ 多行 tooltip —— 见第 23 条
 - ✅ **25** 抓取作者作品后列表不更新：内存池每抓完一位就增量吸收 —— 见第 25 条
-- 🔶 **8** 全量改名：显示文案已改完，**剩目录改名**（见第 8 条）
+- ✅ **8** 全量改名为 PERView、目录 / 库文件 / 格式签名统一（见第 8 条）
 - ⏳ **10** README 重写：未做
 - ✅ **18** 多账号切换：data/<uid> 分目录 + 账号库 + 右上角切换 + 首次启动自动迁移（见第 18 条）
 - ✅ **20** 并发写把收藏 JSON 写坏 — `b339ca0`（唯一临时文件名）
@@ -92,30 +92,33 @@
 
 ---
 
-## 8. 全量改名（剩余：目录改名）
+## 8. 全量改名（已定稿：PERView，2026-12-02 完成）
 
-**已改完**（历史见 git）：`package.json` 的 `bin` 键与 `name`、cli 横幅、启动脚本抬头（`dollery.cmd` /
-`build-launcher.cmd`）、`package.json` description、`index.html` 标题。
+**最终英文名：`PERView`（保留大小写）**，仓库地址 <https://github.com/Dwscdv3/pixiv-PERView>
+（加 `pixiv-` 前缀便于搜索）。此前用过的 `Dollery` / `dollery` 一律弃用。
 
-**剩余：目录改名 `pixiv-export/` → `dollery/`**
+**已改**
+- 程序名：`PERView.exe`（源文件 `launcher/PERView.cs`，命名空间 / 托盘文案 / 互斥体同名）、
+  备用入口 `perview.cmd`、`build-launcher.cmd`。
+- 包名与仓库：`package.json` / `package-lock.json` 的 `name` 为 `perview`，
+  `repository.url` 指向新仓库；`description` 为「色廊 / PERView」。
+- 界面：`index.html` 标题「色廊 · PERView」；`sessionStorage` 键改 `perview:watchPort`。
+- 目录：`pixiv-export/` → `pixiv-PERView/`（纯文件系统操作，git 仓库跟着走）。
+- 数据库文件：`data/dollery.db` → `data/perview.db`（含 WAL / SHM 一起搬）。
+- **格式签名全部统一成 `perview/*`**（2026-12-02 用户拍板）：`perview/db/1`、`perview/accounts/1`、
+  `perview/2`、`perview/tags/1`、`perview/guard/1`。
+  读取时新旧都认（`dollery/*`、`pixiv-export/*` 留了 legacy 集合），写入只写新值；
+  现存库 / 账号库 / 守卫状态已原地改成新值，标签缓存会在下次重建时换过来。
+- `.workbuddy/memory/*.md` 里的旧路径已一并更新。
 
-- 纯文件系统操作，不产生 commit；git 仓库跟着目录走。
-- 已确认工作区没有别的东西依赖绝对路径（bat 用 `%~dp0`；`config.json` 里是相对路径）。
-- `.workbuddy/memory/*.md` 里记的全是旧路径，改名后一起更新。
-- Windows 上先关掉查看器和编辑器，目录被占用会改不动。
-
-**不能改**（数据格式签名，改了等于一次数据迁移）：`store.mjs` 的 `pixiv-export/2`、
-`bookmark-tags.mjs` 的 `pixiv-export/tags/1`、`guard.mjs` 的 `pixiv-export/guard/1`。
-真要统一口径，做法是「读的时候新旧都认、写的时候写新值」，跑一段时间再删旧分支——
-**不要在改名这一轮顺手做**，单独立项。
-
-**不建议动**：`README.md` 里的 `pixiv-export`（用户自己维护，见第 10 条）、`data/` 内容、git 历史。
+**不动**：`README.md`（用户自己维护，见第 10 条）、`data/` 里的业务内容、git 历史。
+历史提交里出现的 `Dollery` 字样保留原样 —— 那是事实记录，不改写。
 
 ---
 
 ## 10. README 重写：免责声明 + 封号风险 + Credit
 
-**背景**：仓库已公开（<https://github.com/Dwscdv3/Dollery>）。抓取类工具公开后可能招来站点 ToS 层面的投诉；
+**背景**：仓库已公开（<https://github.com/Dwscdv3/pixiv-PERView>）。抓取类工具公开后可能招来站点 ToS 层面的投诉；
 而「封号」是这个项目最真实的风险，应该在显眼处讲清楚，而不是藏在配置说明里。
 
 **要写的内容**（草稿，措辞由用户定）
@@ -153,7 +156,7 @@
 **凭据仓库**：`.secrets/accounts.json`
 
 ```json
-{ "format": "dollery/accounts/1", "current": "<uid>", "legacyMigrated": true,
+{ "format": "perview/accounts/1", "current": "<uid>", "legacyMigrated": true,
   "accounts": [{ "uid": "...", "name": "...", "cookie": "..." }] }
 ```
 
@@ -264,7 +267,7 @@
 - 实测对比（15540 件作品）：JSON 11.6MB / 序列化 131ms / parse 32ms；
   SQLite 12.7MB / 全量导入 163ms / 全表读回 81ms —— **速度不是理由**，结构才是：
   一次开库、只写改动的行、事务原子性（12-01 那次文件尾巴多出一截的事故类型不再可能）。
-- 数据库是 **`data/dollery.db`**，跨账号共用；`node:sqlite`（Node 22 自带，不加依赖，
+- 数据库是 **`data/perview.db`**，跨账号共用；`node:sqlite`（Node 22 自带，不加依赖，
   代价是 22.x 还带 ExperimentalWarning，升大版本要复核 API）。
 - 四张表：`artworks`（作品固有字段 + 译文 + status，跨账号）、`bookmarks`（账号 × pid：
   收藏序号 seq / 私有标签 / 可见性 / first_seen / removed）、`artists`（作者名 / 游标 /
@@ -288,7 +291,7 @@
   写失败留脏标记并定时重试。写什么由调用方说清楚：`touch(key, { record })` 写一行，
   `touch(key)` / `replace()` 整份重写。
 - **JSON 从此只是历史快照**：迁移脚本加了闸门，库里有数据时默认拒绝再导入
-  （`--force` 才覆盖）。要回滚就把 `data/dollery.db` 删掉重新导一次。
+  （`--force` 才覆盖）。要回滚就把 `data/perview.db` 删掉重新导一次。
 - 遗留小尾巴：`config.output` 与 `buildChannels()` 里的 `file` 现在只当「这个通道存在」的
   开关用，路径已经没有意义了；下次动同步那块时顺手清掉，别留着误导。
 
@@ -576,13 +579,13 @@ state.records.concat(state.looseRecords)`，那份快照里没有新作品，所
 
 - **中文名：色廊**。取「画廊」之形，换「画」为「色」；「色」中文指颜色、日文兼「色气」，双重贴合。
 - **Logo：直接用汉字「廊」**，不做图形化。
-- **英文名：Dollery**。`doll`（人偶）+ `-llery`（场所后缀），读作 DAH-ler-ee。
-- **冲突已知情接受**（2026-11-27 查证）：npm 包名与 GitHub 均无冲突；`dollery.com` 是美国人偶店，
-  撞的是实体商号不是软件项目。真收到异议再改名，备选 `Dollerie`。
-- **中英分工**：界面标题「色廊」/ 副标题 `Dollery` / 目录名与包名 `dollery`。不做音译。
-- **开源范围**：已开源 —— <https://github.com/Dwscdv3/Dollery>，许可证 `GPL-3.0-or-later`。
+- **英文名：PERView（2026-12-02 最终定稿，保留大小写）**。此前用过的 `Dollery` 弃用，
+  原因是要一个更好搜、也更贴合「Pixiv 本地浏览」的名字；仓库加 `pixiv-` 前缀便于搜索。
+- **中英分工**：界面标题「色廊」/ 副标题 `PERView` / 目录名 `pixiv-PERView` / 包名 `perview`。不做音译。
+- **大小写**：显示名、托盘、窗口标题一律 `PERView`；包名照 npm 规矩用小写 `perview`。
+- **开源范围**：已开源 —— <https://github.com/Dwscdv3/pixiv-PERView>，许可证 `GPL-3.0-or-later`。
 - **注意**：`package.json` 的 `private: true` 保留，它只用来挡住误 `npm publish`，不表示「不公开」。
-- **未动**：仓库目录名（见第 8 条）。
+- **目录与签名**：目录已改为 `pixiv-PERView`，格式签名统一 `perview/*`（见第 8 条）。
 
 ---
 
@@ -615,5 +618,5 @@ state.records.concat(state.looseRecords)`，那份快照里没有新作品，所
 - **翻译走配置里的代理**：官方 SDK 的 `httpOptions.fetch` 换成了项目自己的 `httpsRequest`，
   否则 Node 自带 fetch 不认代理，在国内直接 fetch failed。
 - 改前端记得同步 `index.html` 里的 `app.js?v=` / `style.css?v=`。
-- 改 `viewer/server.mjs` 或 `src/*` 要重启查看器 —— 托盘菜单里有「重启后端」，不用重开 `Dollery.exe`。
+- 改 `viewer/server.mjs` 或 `src/*` 要重启查看器 —— 托盘菜单里有「重启后端」，不用重开 `PERView.exe`。
 - `config.example.json` 是给人抄的模板：`config.json` 结构有变动时要跟着更新。

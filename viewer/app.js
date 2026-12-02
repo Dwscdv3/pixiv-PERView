@@ -7914,7 +7914,7 @@ function watchServerMove(port) {
   const target = Number(port);
   if (!target || target === Number(location.port || 80)) return;
 
-  sessionStorage.setItem('dollery:watchPort', String(target));
+  sessionStorage.setItem('perview:watchPort', String(target));
   if (watchServerMove.timer) return; // 已经在看了
 
   const root = `http://127.0.0.1:${target}/`;
@@ -7932,14 +7932,14 @@ function watchServerMove(port) {
 
     clearInterval(watchServerMove.timer);
     watchServerMove.timer = null;
-    sessionStorage.removeItem('dollery:watchPort');
+    sessionStorage.removeItem('perview:watchPort');
     location.replace(`${root}${location.hash || ''}`);
   }, 2000);
 }
 
 (async function init() {
   // 上次保存过新端口：先接着等它起来，再走正常启动流程
-  const pendingPort = sessionStorage.getItem('dollery:watchPort');
+  const pendingPort = sessionStorage.getItem('perview:watchPort');
   if (pendingPort) watchServerMove(Number(pendingPort));
 
   // 设置先到手再渲染。本地请求通常几毫秒，超过 120ms 才显示加载态，免得闪一下

@@ -21,7 +21,7 @@
  * 账号库放在 `.secrets/accounts.json`（和 cookies.txt 同级的私密目录，已被 gitignore），
  * 形如：
  *   {
- *     "format": "dollery/accounts/1",
+ *     "format": "perview/accounts/1",
  *     "current": "1234567",
  *     "legacyMigrated": true,
  *     "accounts": [{ "uid": "1234567", "name": "静瑶", "cookie": "PHPSESSID=..." }]
@@ -37,7 +37,11 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
-export const ACCOUNTS_FORMAT = 'dollery/accounts/1';
+/**
+ * 账号库的格式签名。读取时不校验它（字段本身已经足够判断），写入一律写新值，
+ * 所以旧名（dollery/accounts/1 等）的文件在下次保存时自然换成新值。
+ */
+export const ACCOUNTS_FORMAT = 'perview/accounts/1';
 
 /** 账号库文件路径。 */
 export function accountsFilePath(root) {
