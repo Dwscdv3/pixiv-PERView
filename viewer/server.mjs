@@ -44,16 +44,21 @@ import {
   dbPath,
   artistWorkCount,
   artistWorks,
+  bookmarkedPids,
   ensureArtist,
   loadArtists,
+  loadPageOrigSizes,
   loadRatings,
   loadRecords as loadRecordsFromDb,
+  recordPageOrigSize,
+  UGOIRA_ORIG_PAGE,
   inTransaction,
   loadFollows,
   loadLooseArtworks,
   loadLooseByArtist,
   loadPrivateFollows,
-  maxArtistRating,
+  bestArtistRating,
+  publishedTimesOfArtist,
   pidsOfArtist,
   readMetaValue,
   replaceFollows,
@@ -74,18 +79,20 @@ import {
   setBookmarkRating,
   sourceKeyOf,
 } from '../src/bookmark-edit.mjs';
-import { RateLimiter, httpsGetWithRetry } from '../src/http.mjs';
+import { RateLimiter, httpsGetWithRetry, httpsRequest } from '../src/http.mjs';
 import { lastMagickProgress, stripMagickMonitor } from '../src/magick.mjs';
-import { compileQuery, matches as matchQuery } from './query.mjs';
+import { compileQuery, matches as matchQuery, haystackOf, invalidateHaystack } from './query.mjs';
+import { createTagIndex } from './tag-index.mjs';
 import { insertBatch, mergeHeadPages, spliceOut } from './queue-order.mjs';
 import { parseRatingTag } from '../src/rating.mjs';
 import { createTagGroupStore } from './tag-groups.mjs';
 import { planTagConversion } from '../src/tag-convert.mjs';
 import { createGuard, DEFAULT_GUARD } from '../src/guard.mjs';
+import { acquireInstanceLock, formatBusyMessage } from './instance-lock.mjs';
 import { RequestPacer, DEFAULT_PACER } from '../src/pacer.mjs';
 import { withDefaults } from '../src/config.mjs';
 import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
-import { dueArtists, nextCheckAt } from '../src/artist-schedule.mjs';
+import { dueArtists, nextCheckSchedule } from '../src/artist-schedule.mjs';
 import { fetchArtistWorks, resolveMode, shouldSkipArtist } from '../src/artist-fetch.mjs';
 import { localDateString, syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
@@ -114,6 +121,9 @@ const VIEWER_DIR = path.join(ROOT, 'viewer');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 
 const BASE_PORT = 7788;
+
+// 单实例锁的句柄。listen() 成功后把端口写回去，后来的进程才知道谁占着哪个端口。
+let instanceLock = null;
 
 /**
  * 判定「文件是否为可用图片」的快速门槛。
@@ -162,6 +172,9 @@ const state = {
   guard: null, // 防封号守卫，见 src/guard.mjs
   pacer: null, // 请求节奏（随机长休息），见 src/pacer.mjs
   tagGroups: null, // 标签组，见 viewer/tag-groups.mjs
+  // 标签倒排（tag: 语法用），见 viewer/tag-index.mjs。启动时按整个查询池建一次，
+  // 之后跟着增删 / 改收藏标签 / 同步做增量
+  tagIndex: createTagIndex(),
   media: null, // 原图 / 压缩版的索引，见 viewer/media.mjs
   convert: null, // 正在跑的「组内标签批量转换」任务
   // 本次运行里新标成失效的 pid：前端靠它把卡片就地改成「已失效」，不用整页重载
@@ -675,6 +688,12 @@ async function loadRecords() {
   }
 
   rebuildRecordIndex();
+  // 倒排跟着查询池整份重建：切账号后池子全换了，增量对不上。
+  // 22 万条约 0.5 秒，只在启动和切换账号时发生。
+  state.tagIndex.rebuild(state.pool ?? state.records);
+  // 预热搜索串：第一次查询就不用再补算 22 万条（约 0.3 秒）。多花一次启动时间，
+  // 换「打开就能搜」。
+  for (const record of state.pool ?? state.records) haystackOf(record);
 }
 
 /** 收藏成功：把它从「未收藏」那份里摘掉（它已经进了某个来源的数组）。 */
@@ -704,15 +723,25 @@ function absorbLooseForArtist(artistId) {
     const key = String(row.pid);
     if (have.has(key)) continue;
     (state.looseRecords ??= []).unshift(row);
+    state.tagIndex.add(row);
     have.add(key);
     added += 1;
   }
-  if (added > 0) rebuildRecordIndex();
+  if (added > 0) {
+    rebuildRecordIndex();
+    invalidateSelectCache();
+  }
   return added;
 }
 
 /** 取消收藏：记录回到「未收藏」那份里，用户层字段一并清掉（库里的行已经删了）。 */
 function restoreLoose(record) {
+  // 收藏标签要跟着摘掉：倒排里还留着的话，搜那个标签仍会命中它。
+  // 作品标签不受影响，留在索引里即可。
+  state.tagIndex.update(record.pid, record.bookmark_tags ?? [], []);
+  invalidateHaystack(record);
+  invalidateSelectCache();
+
   const copy = { ...record };
   delete copy.source;
   delete copy.id;
@@ -782,6 +811,38 @@ async function loadArtistsIntoState() {
     .all();
   for (const row of rows) state.artistWorks.set(String(row.author_id), row.c);
   console.log(`  作者索引：${state.artists.size} 位`);
+  rescheduleArtistsOnce();
+}
+
+/**
+ * 调度规则换过一次（2026-12-04：从按评分分档改成按作品更新节奏 + 低分惩罚）。
+ *
+ * 存量的 `next_check_at` 是旧规则算的，不重算的话最久要等三个月才轮到它们。
+ * 用 meta 记住版本，只在第一次启动新版本时重写一遍；之后排期照常跟着抓取走。
+ * 没抓过的作者不动 —— 他们本来就没有自动排期。
+ */
+const ARTIST_SCHEDULE_META = 'artist_schedule_version';
+const ARTIST_SCHEDULE_VERSION = '3';
+
+function rescheduleArtistsOnce() {
+  if (readMetaValue(state.db, ARTIST_SCHEDULE_META) === ARTIST_SCHEDULE_VERSION) return;
+  let changed = 0;
+  try {
+    inTransaction(state.db, () => {
+      for (const artist of state.artists.values()) {
+        if (!artist.last_sync) continue;
+        const next = scheduleNextCheck(artist.artist_id).next;
+        updateArtist(state.db, artist.artist_id, { next_check_at: next });
+        artist.next_check_at = next;
+        changed += 1;
+      }
+      writeMetaValue(state.db, ARTIST_SCHEDULE_META, ARTIST_SCHEDULE_VERSION);
+    });
+  } catch (err) {
+    console.warn(`  [作者排期] 重算失败，沿用旧排期：${err.message}`);
+    return;
+  }
+  if (changed > 0) console.log(`  作者排期：${changed} 位按作品更新节奏重算`);
 }
 
 /* ── 关注列表 ──────────────────────────────────────────────
@@ -917,6 +978,44 @@ async function refreshIndex() {
   state.imageIndex = await scanImages();
 }
 
+/**
+ * 把磁盘上还留着的原图尺寸灌进库。
+ *
+ * 两个来源：媒体索引里记着的 origBytes（老版本就有），以及动图 zip 的实际大小。
+ * 值只在「库里没有这一行」时写入 —— 已经有记录的不覆盖：原图删掉之后磁盘上就量不到了，
+ * 这时候再回填也只会是空，不如让库里那份听着。
+ * 幂等，每次启动跑一遍都没关系。
+ */
+function backfillPageOrigSizes() {
+  if (!state.db || !state.media) return;
+  const known = loadPageOrigSizes(state.db);
+  const rows = state.media.list().filter((entry) => Number(entry.origBytes) > 0);
+  try {
+    inTransaction(state.db, () => {
+      for (const entry of rows) {
+        const match = String(entry.key).match(/^(\d+)_p(\d+)$/);
+        if (!match) continue;
+        if (known.has(`${match[1]}_p${Number(match[2])}`)) continue;
+        recordPageOrigSize(state.db, match[1], Number(match[2]), entry.origBytes);
+      }
+
+      // 动图 zip：库里没有的，按磁盘上的实际大小补一行
+      for (const [pid, entry] of state.imageIndex) {
+        if (!entry.ugoira) continue;
+        if (known.has(`${pid}_ugoira`)) continue;
+        try {
+          const size = fs.statSync(ugoiraZipPath(pid)).size;
+          if (size > 0) recordPageOrigSize(state.db, pid, UGOIRA_ORIG_PAGE, size);
+        } catch {
+          /* 没有 zip 就算了：可能已经是「已清理原图」的那一批，尺寸靠补录接口补 */
+        }
+      }
+    });
+  } catch (err) {
+    console.warn(`  [数据库] 原图尺寸回填失败：${err.message}`);
+  }
+}
+
 /** 按 pid 找内存记录。给了 source 就按来源精确定位 —— 同一个 pid 两边都可能有。 */
 function findRecord(pid, source) {
   const key = String(pid);
@@ -968,8 +1067,23 @@ function kindOf(record) {
  * 只有公开↔私密这种跨文件搬移会让数组本身发生变化 —— 那时旧对象已经被摘掉，
  * 查询索引得重建，否则 state.records 里还指着一条哪儿都不在的记录。
  */
-function absorbEditResult(record, result) {
+function absorbEditResult(record, result, oldBookmarkTags = null) {
   const target = result.record;
+
+  // 收藏标签可能变了：haystack 缓存作废；倒排按新旧差集更新。
+  // 两个对象都失效 —— 跨来源搬移时 target 是新对象，旧对象的缓存也没用了。
+  invalidateHaystack(record);
+  if (target && target !== record) invalidateHaystack(target);
+  invalidateSelectCache();
+
+  if (oldBookmarkTags) {
+    state.tagIndex?.update(
+      target?.pid ?? record.pid,
+      oldBookmarkTags,
+      target?.bookmark_tags ?? record.bookmark_tags ?? [],
+    );
+  }
+
   if (target !== record) rebuildRecordIndex();
   return target;
 }
@@ -1042,6 +1156,8 @@ function startConversion({ source, target, group, items }) {
       }
 
       try {
+        // 旧标签要在写之前取：writeLocalBookmark 会就地改 record.bookmark_tags
+        const oldBookmarkTags = [...(record.bookmark_tags ?? [])];
         const result = await withBookmarkLock(() =>
           editBookmark({
             client: state.client,
@@ -1054,7 +1170,7 @@ function startConversion({ source, target, group, items }) {
             fast: false,
           }),
         );
-        absorbEditResult(record, result);
+        absorbEditResult(record, result, oldBookmarkTags);
         job.ok += 1;
         streak = 0;
       } catch (err) {
@@ -1451,6 +1567,18 @@ function deferPageEncode({ pid, page, srcFile, target, quality, totalPages, vers
 async function finishPageEncode({ pid, page, srcFile, target, quality, totalPages }) {
   const key = String(pid);
 
+  /* 默认路径就是「下原图 → 压成 AVIF → 删掉临时原图」：源文件马上就要被删，
+   * 它的大小只能在这之前量。这一行就是压缩率的分母，量不到就没有样本。 */
+  let srcBytes = 0;
+  if (srcFile) {
+    try {
+      srcBytes = (await fsp.stat(srcFile)).size;
+    } catch {
+      /* 已经被清掉（onFail / onDrop）就当没量到 */
+    }
+  }
+  recordPageOrigSize(state.db, pid, page, srcBytes);
+
   // 成品已经落盘，临时原图没用了（压缩失败时由 onFail 清）
   if (srcFile) {
     try {
@@ -1557,6 +1685,8 @@ async function downloadOriginalNow(pid, page, { fast = false, onBytes = null } =
   await fsp.writeFile(filePath, res.buffer);
 
   state.media?.setOriginal(pid, page, { ext, bytes: res.buffer.length });
+  // 原图尺寸进库：以后就算把这批原图清掉，压缩率还有分母可算
+  recordPageOrigSize(state.db, pid, page, res.buffer.length);
   mediaStatsCache.at = 0; // 下载管理里的统计要跟着变
 
   const key = String(pid);
@@ -1933,29 +2063,38 @@ function waitEncode(task) {
   });
 }
 
+/**
+ * 动图的账：按磁盘上的实际文件算，不按收藏层。
+ *
+ * 以前只数 `state.records`（当前账号的四个收藏来源），于是「抓作者抓回来、还没收藏」的
+ * 动图全落在外面 —— 存储空间那栏数的是文件，两边能差出几件来。
+ * `entry.ugoira` 为真但 `video` 为假，就是「有 zip、还没编」。
+ */
 function ugoiraSnapshot() {
   let total = 0;
   let encoded = 0;
   let pending = 0;
-  for (const record of state.records) {
-    if (record.type !== 'ugoira') continue;
+  for (const entry of state.imageIndex.values()) {
+    if (!entry.ugoira) continue;
     total += 1;
-    const entry = state.imageIndex.get(String(record.pid));
-    if (entry?.video) encoded += 1;
-    else if (entry?.ugoira) pending += 1;
+    if (entry.video) encoded += 1;
+    else pending += 1;
   }
   return { total, encoded, pending, job: encodeSnapshot() };
 }
 
-/** 把所有「有 zip、没视频」的动图排进编码队列。 */
+/**
+ * 把所有「有 zip、没视频」的动图排进编码队列。
+ *
+ * 目标同样来自磁盘索引，不查收藏 —— 抓回来没收藏的那些、以及记录已经不在但文件还留着的，
+ * 只要 zip 在就一起编。编码只读 zip 与帧时长 sidecar，不需要作品记录。
+ */
 function startUgoiraBatch(crf) {
-  const targets = state.records
-    .filter((record) => {
-      if (record.type !== 'ugoira') return false;
-      const entry = state.imageIndex.get(String(record.pid));
-      return Boolean(entry?.ugoira) && !entry?.video;
-    })
-    .map((record) => String(record.pid));
+  const targets = [];
+  for (const [pid, entry] of state.imageIndex) {
+    if (entry.ugoira && !entry.video) targets.push(pid);
+  }
+  targets.sort((a, b) => Number(a) - Number(b));
 
   // 手动「全部编码」算新的一批：计数归零，队列里已有自动任务继续排着
   encodeJob.done = 0;
@@ -2073,6 +2212,103 @@ function mediaEntriesOf(kind) {
 }
 
 /**
+ * 「补录原图尺寸」的目标：磁盘上还留着压缩版、但库里没有原始尺寸的页。
+ *
+ * 就是「下过原图、压完又清掉」的那批 —— 当初删得干净，比例也就没了分母。
+ * 查一遍不用下载：问 pixiv 要 Content-Length 就够。每量到一页立刻写库，
+ * 所以这个任务随时停、随时再点都能接着往下走，不用另存断点。
+ */
+function missingOrigSizeEntries() {
+  if (!state.db) return [];
+  const known = loadPageOrigSizes(state.db);
+  const out = [];
+  for (const [pid, entry] of state.imageIndex) {
+    if (entry.novel) continue;
+    for (const page of entry.pages) {
+      if (known.has(`${pid}_p${page}`)) continue;
+      out.push({ pid: String(pid), page: Number(page) });
+    }
+  }
+  // 稳定一点：一个作品几页挨着做，ajax 那份列表还能共用（见 runMediaJob 里的 urlCache）
+  out.sort((a, b) => (a.pid === b.pid ? a.page - b.page : a.pid < b.pid ? -1 : 1));
+  return out;
+}
+
+/**
+ * 问一次「这张原图多大」，不下载正文。
+ *
+ * 先 HEAD；有的 CDN 对 HEAD 不给 Content-Length，就退化成只取第 0 个字节的 Range 请求，
+ * 从 `Content-Range: bytes 0-0/<总长>` 里读总数。两条都走图片限速闸门。
+ */
+async function probeOriginalSize(url) {
+  const headers = {
+    Referer: 'https://www.pixiv.net/',
+    'User-Agent': state.client.userAgent,
+    Accept: 'image/*,*/*',
+  };
+  const base = { binary: true, proxy: state.config?.proxy, timeoutMs: 30000, headers };
+
+  const res = await state.imageLimiter.run(() => httpsRequest(url, { ...base, method: 'HEAD' }));
+  if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
+  const size = Number(res.headers?.['content-length']) || 0;
+  if (size > 0) return size;
+
+  const ranged = await state.imageLimiter.run(() =>
+    httpsRequest(url, { ...base, headers: { ...headers, Range: 'bytes=0-0' } }),
+  );
+  if (ranged.status >= 400) throw new Error(`HTTP ${ranged.status}`);
+  const total = String(ranged.headers?.['content-range'] ?? '').split('/')[1];
+  return Number(total) || 0;
+}
+
+/**
+ * 补一页的原始尺寸：先要这个作品的页列表（一个作品只要一次），再探那一页的大小。
+ * 拿不到就抛错，让上层的批量任务记成失败，不影响其余页。
+ */
+async function backfillOneOrigSize(target, urlCache) {
+  const pid = String(target.pid);
+  let urls = urlCache.get(pid);
+  if (!urls) {
+    const pages = await state.client.ajax(`/ajax/illust/${pid}/pages`, { lang: 'zh' }, {});
+    urls = Array.isArray(pages) ? pages.map((item) => item?.urls?.original ?? null) : [];
+    urlCache.set(pid, urls);
+  }
+
+  const url = urls[Number(target.page)];
+  if (!url) throw new Error(`第 ${Number(target.page) + 1} 页没有原图地址`);
+  const size = await probeOriginalSize(url);
+  if (!size) throw new Error('拿不到原图大小');
+  recordPageOrigSize(state.db, pid, target.page, size);
+  return size;
+}
+
+/**
+ * 「清理未收藏作品」的目标：磁盘上有东西、当前账号却没收藏的作品。
+ *
+ * 按作品整个删（原图 / 压缩版 / 缩略图 / 动图包与视频 / 小说文本），粒度到作品而不是页 ——
+ * 这些作品已经不打算留了，留半页没有意义。
+ *
+ * 正在下载或编码的作品跳过：那批文件正被别的流程读写，删了进去只会两头难看；
+ * 这一轮不删，下次点还有。
+ */
+function unbookmarkedWorkEntries() {
+  if (!state.uid || !state.db) return [];
+
+  const bookmarked = bookmarkedPids(state.db, state.uid);
+  const busy = new Set();
+  for (const task of queue.actives.values()) busy.add(String(task.pid));
+  if (encodeJob.current?.pid !== undefined) busy.add(String(encodeJob.current.pid));
+
+  const out = [];
+  for (const [pid, entry] of state.imageIndex) {
+    if (bookmarked.has(String(pid)) || busy.has(String(pid))) continue;
+    if (entry.pages.size === 0 && !entry.ugoira && !entry.video && !entry.novel) continue;
+    out.push({ pid: String(pid) });
+  }
+  return out;
+}
+
+/**
  * 「清理动图 zip」的目标：已经有视频的 zip。
  *
  * 只清编好的那些 —— 视频还在，作品照样能看；没编码的 zip 是唯一的源，删了就再也编不出来。
@@ -2152,6 +2388,9 @@ async function runMediaJob(kind, preset = null) {
 
   mediaJob.total = targets.length;
 
+  // 补原图尺寸按作品取页列表：一个作品几页连着做，这份列表可以共用
+  const urlCache = new Map();
+
   for (const target of targets) {
     if (mediaJob.stopRequested) break;
     mediaJob.current = nameOf(target);
@@ -2180,6 +2419,20 @@ async function runMediaJob(kind, preset = null) {
       } else if (kind === 'cleanup-ugoira') {
         mediaJob.bytes += await removeFile(ugoiraZipPath(target.pid));
         // 索引里的 ugoira 标记不动：有视频就算「有图可看」，和启动扫描的口径保持一致
+      } else if (kind === 'backfill-orig-sizes') {
+        // 只问大小、不下载：量到就写库，下一次点这个按钮自然跳过已经量过的页
+        mediaJob.bytes += await backfillOneOrigSize(target, urlCache);
+      } else if (kind === 'cleanup-unbookmarked') {
+        // 按作品整个删：两版、缩略图、动图包与视频都在 deleteWorkMedia 里，
+        // 小说文本不在它的范围内，单独补一刀，然后把索引里那条整个摘掉
+        const pid = String(target.pid);
+        mediaJob.bytes += await deleteWorkMedia(pid);
+        mediaJob.bytes += await removeFile(path.join(IMAGES_DIR, `${pid}.txt`));
+        const entry = state.imageIndex.get(pid);
+        if (entry) {
+          entry.novel = false;
+          if (entry.pages.size === 0 && !entry.ugoira && !entry.video) state.imageIndex.delete(pid);
+        }
       } else {
         mediaJob.bytes += await removeFile(target.origPath);
         // 索引里还留着 ext，但 resolve() 以文件是否存在为准，界面不会误报
@@ -2305,6 +2558,45 @@ async function computeMediaStats() {
     return out;
   }
 
+  /**
+   * 同上，但按作品汇总（缩略图一页两张、小说只有一份），并把「文件数」也记下来：
+   * 未收藏那一行是按文件数的，光有字节数不够。
+   */
+  async function scanByPid(dir, pidOf) {
+    const byPid = new Map(); // pid -> { bytes, files }
+    const result = { byPid, files: 0, bytes: 0 };
+    let names = [];
+    try {
+      names = await fsp.readdir(dir);
+    } catch {
+      return result;
+    }
+
+    const matched = [];
+    for (const name of names) {
+      const pid = pidOf(name);
+      if (pid) matched.push([pid, name]);
+    }
+
+    for (let i = 0; i < matched.length; i += 64) {
+      const slice = matched.slice(i, i + 64);
+      const stats = await Promise.all(
+        slice.map(([, name]) => fsp.stat(path.join(dir, name)).catch(() => null)),
+      );
+      slice.forEach(([pid], index) => {
+        const stat = stats[index];
+        if (!stat) return;
+        const entry = byPid.get(pid) ?? { bytes: 0, files: 0 };
+        entry.bytes += stat.size;
+        entry.files += 1;
+        byPid.set(pid, entry);
+        result.files += 1;
+        result.bytes += stat.size;
+      });
+    }
+    return result;
+  }
+
   // 页级：静态图的压缩版 / 原图，key 都是 pid_pN
   const pageKey = (pattern) => (name) => {
     const match = name.match(pattern);
@@ -2323,20 +2615,78 @@ async function computeMediaStats() {
     scanDir(IMAGES_DIR, pidKey(/^(\d+)_ugoira\.mp4$/)),
   ]);
 
+  /* 缩略图有三种命名并存：`pid_p0_256s.jpg`（现在的）、`pid_p0.jpg` / `pid_p0_256.jpg`
+   * （早期两版）、`ugoira-pid.jpg`（动图海报）。只认第一种会把老文件漏在统计外面，
+   * 而它们占了 2 GB 量级，漏掉这一块整根堆叠条都是错的。 */
+  const thumbPid = (name) => {
+    const match = name.match(/^(?:(\d+)_p\d+(?:_\d+s?)?|ugoira-(\d+))\.jpg$/);
+    return match ? match[1] ?? match[2] : null;
+  };
+  const novelPid = (name) => {
+    const match = name.match(/^(\d+)\.txt$/);
+    return match ? match[1] : null;
+  };
+
+  const [txt, thumbs] = await Promise.all([
+    scanByPid(IMAGES_DIR, novelPid),
+    scanByPid(THUMB_DIR, thumbPid),
+  ]);
+
   const sum = (map) => {
     let bytes = 0;
     for (const size of map.values()) bytes += size;
     return bytes;
   };
 
-  // 压缩比只统计「两版都在」的页，否则拿不同页的总体积比出来的数字没意义
-  let bothAvif = 0;
-  let bothOrig = 0;
+  /* 压缩率的分母来自库里记的原图尺寸，而不是磁盘上还剩几张原图 ——
+   * 清理过原图之后比例要照旧能用，否则「想算得准就得留着占地方的大文件」这件事永远解不开。
+   * 只算「这一页有压缩版、并且记过原图尺寸」的页，两边对不上就是没人量的页，跳过。 */
+  const origSizes = state.db ? loadPageOrigSizes(state.db) : new Map();
+  let sampleAvif = 0;
+  let sampleOrig = 0;
+  let samplePages = 0;
   for (const [key, size] of avif) {
-    const origSize = orig.get(key);
-    if (origSize === undefined) continue;
-    bothAvif += size;
-    bothOrig += origSize;
+    const recorded = origSizes.get(key);
+    if (recorded === undefined) continue;
+    sampleAvif += size;
+    sampleOrig += recorded;
+    samplePages += 1;
+  }
+  const ratio = sampleOrig > 0 ? sampleAvif / sampleOrig : null;
+
+  /* 已清理的原图：压缩版还在、磁盘上的原图已经没了
+   * （整件删掉的不算「清理原图」，那是删作品）。
+   *
+   * 精确大小只有量过的页才有（page_sizes）；还没量的页先用「已量样本的压缩率」反推，
+   * 让这一行的总量从一开始就接近最终值，而不是等补录跑完两万多页才跳出来。
+   * 估算的页数一并报给界面，它据此在数字前加 ~；全部量过之后 estimatedPages 归零。 */
+  let cleanedPages = 0;
+  let cleanedOrigBytes = 0;
+  let cleanedEstimatedPages = 0;
+  for (const [key, avifBytes] of avif) {
+    if (orig.has(key)) continue;
+    cleanedPages += 1;
+    const recorded = origSizes.get(key);
+    if (recorded !== undefined) {
+      cleanedOrigBytes += recorded;
+    } else if (ratio > 0) {
+      cleanedOrigBytes += avifBytes / ratio;
+      cleanedEstimatedPages += 1;
+    }
+  }
+  cleanedOrigBytes = Math.round(cleanedOrigBytes);
+
+  /* 动图压缩率：原图大小以库里的记录优先（zip 清掉之后磁盘上就量不到了），
+   * 没记录才回退到磁盘上的 zip。这样「清理动图包」之后这一格的比例照样在。 */
+  let bothZip = 0;
+  let bothVideo = 0;
+  let bothPairs = 0;
+  for (const [pid, videoSize] of video) {
+    const origSize = origSizes.get(`${pid}_ugoira`) ?? zip.get(pid);
+    if (!(origSize > 0)) continue;
+    bothZip += origSize;
+    bothVideo += videoSize;
+    bothPairs += 1;
   }
 
   let missingOriginals = 0;
@@ -2348,6 +2698,86 @@ async function computeMediaStats() {
   for (const key of orig.keys()) {
     if (!avif.has(key)) missingCompressed += 1;
   }
+  // 「补原图大小」按钮还差多少页：统计口径和它的目标列表完全一致，界面拿它写按钮 tooltip
+  const missingSizes = missingOrigSizeEntries().length;
+
+  /* 动图这边同理：zip 已经清了、视频还在的那些作品，当初那包 zip 有多大。
+   * 动图没有页码，库里用 pid_ugoira 这个键记一包；没记过的那一包按视频体积反推。 */
+  const ugoiraRatio = bothZip > 0 ? bothVideo / bothZip : null;
+  let cleanedUgoiraFiles = 0;
+  let cleanedUgoiraBytes = 0;
+  let cleanedUgoiraEstimated = 0;
+  for (const [pid, videoBytes] of video) {
+    if (zip.has(pid)) continue;
+    cleanedUgoiraFiles += 1;
+    const recorded = origSizes.get(`${pid}_ugoira`);
+    if (recorded !== undefined) {
+      cleanedUgoiraBytes += recorded;
+    } else if (ugoiraRatio > 0) {
+      cleanedUgoiraBytes += videoBytes / ugoiraRatio;
+      cleanedUgoiraEstimated += 1;
+    }
+  }
+  cleanedUgoiraBytes = Math.round(cleanedUgoiraBytes);
+
+  /* 未收藏作品：磁盘上有文件、当前账号却没收藏的那些。
+   *
+   * 抓作者会把整份作品拉下来（不写 bookmarks），她看完不想要的部分就一直是死重量。
+   * 这里按「件 / 页 / 能释放多少字节」算 —— 字节数包含清理会一并删掉的东西
+   * （缩略图、动图包与视频、小说文本），否则点完清理会发现释放的数字比统计大。
+   */
+  let unbookmarked = null;
+  if (state.uid && state.db) {
+    const bookmarked = bookmarkedPids(state.db, state.uid);
+    const works = new Set();
+    const pages = new Set();
+    let bytes = 0;
+    let files = 0;
+
+    // 页级 map 的 key 是 `pid_pN`，作品级（zip / 视频）的 key 就是 pid
+    for (const [key, size] of avif) {
+      const pid = key.slice(0, key.lastIndexOf('_p'));
+      if (bookmarked.has(pid)) continue;
+      works.add(pid);
+      pages.add(key);
+      bytes += size;
+      files += 1;
+    }
+    for (const [key, size] of orig) {
+      const pid = key.slice(0, key.lastIndexOf('_p'));
+      if (bookmarked.has(pid)) continue;
+      works.add(pid);
+      pages.add(key);
+      bytes += size;
+      files += 1;
+    }
+    for (const [pid, size] of zip) {
+      if (bookmarked.has(pid)) continue;
+      works.add(pid);
+      bytes += size;
+      files += 1;
+    }
+    for (const [pid, size] of video) {
+      if (bookmarked.has(pid)) continue;
+      works.add(pid);
+      bytes += size;
+      files += 1;
+    }
+    for (const [pid, entry] of txt.byPid) {
+      if (bookmarked.has(pid)) continue;
+      works.add(pid);
+      bytes += entry.bytes;
+      files += entry.files;
+    }
+    for (const [pid, entry] of thumbs.byPid) {
+      if (bookmarked.has(pid)) continue;
+      works.add(pid);
+      bytes += entry.bytes;
+      files += entry.files;
+    }
+
+    unbookmarked = { works: works.size, pages: pages.size, files, bytes };
+  }
 
   const data = {
     static: {
@@ -2355,16 +2785,60 @@ async function computeMediaStats() {
       compressed: { pages: avif.size, bytes: sum(avif) },
       missingOriginals,
       missingCompressed,
-      savings: bothOrig > 0 ? Math.max(0, Math.round((1 - bothAvif / bothOrig) * 100)) : null,
+      missingSizes,
+      // 压缩后 ÷ 原始（不是省下的比例）：界面直接乘 100 显示成百分比
+      ratio,
+      // 这个比例是拿多少页量出来的 —— 界面据此判断要不要在前面加 ~
+      ratioPages: samplePages,
+      savings: ratio === null ? null : Math.max(0, Math.round((1 - ratio) * 100)),
+      // 清掉的原图原本占多少：不进总占用（已经不占地方了），只单独列一行。
+      // estimatedPages > 0 表示总量里还有靠压缩率反推的页，界面会在数字前加 ~
+      cleanedOriginals: { pages: cleanedPages, bytes: cleanedOrigBytes, estimatedPages: cleanedEstimatedPages },
     },
+    // 缩略图是派生档，删了会在浏览时按需重建；2 GB 量级，必须单独报出来
+    thumbs: { files: thumbs.files, bytes: thumbs.bytes },
     ugoira: {
       zips: { files: zip.size, bytes: sum(zip) },
       videos: { files: video.size, bytes: sum(video) },
+      ratio: bothZip > 0 ? bothVideo / bothZip : null,
+      // 拿多少组「zip 与视频都在」的作品量出来的
+      ratioPages: bothPairs,
+      cleanedOriginals: { files: cleanedUgoiraFiles, bytes: cleanedUgoiraBytes, estimatedFiles: cleanedUgoiraEstimated },
     },
+    novels: { files: txt.files, bytes: txt.bytes },
+    database: await databaseSize(),
+    // 没有当前账号时给 null：界面据此不显示这一行，免得报一个「全都未收藏」的假数字
+    unbookmarked,
   };
 
   mediaStatsCache = { at: Date.now(), data };
   return data;
+}
+
+/**
+ * 数据库占了多大，以及 VACUUM 能回收多少。
+ *
+ * WAL 模式下一个库其实是三个文件，只看 .db 会少算正在等检查点的那些页。
+ * 空闲页数只用来写 tooltip —— 它是「删了东西之后 VACUUM 值不值得跑」的唯一依据。
+ */
+async function databaseSize() {
+  const file = dbPath(ROOT);
+  const parts = [file, `${file}-wal`, `${file}-shm`];
+  const stats = await Promise.all(parts.map((item) => fsp.stat(item).catch(() => null)));
+  const bytes = stats.reduce((total, stat) => total + (stat?.size ?? 0), 0);
+  // 表格里的「文件数」一列按真实文件个数报：WAL 模式下通常是 3 个（库 + -wal + -shm）
+  const files = stats.filter(Boolean).length;
+
+  let pages = 0;
+  let freePages = 0;
+  try {
+    pages = Number(state.db?.prepare('PRAGMA page_count').get()?.page_count) || 0;
+    freePages = Number(state.db?.prepare('PRAGMA freelist_count').get()?.freelist_count) || 0;
+  } catch {
+    // 读不到就只报体积，界面不会因此缺行
+  }
+
+  return { bytes, files, pages, freePages };
 }
 
 /** 记一页的进度：更新当前 worker 的页码，并累加「本次完成页数」。 */
@@ -2666,6 +3140,21 @@ function normalizeArtistWork(raw, kind, firstSeen) {
   return kind === 'novel' ? normalizeNovel(raw, null, firstSeen) : normalizeIllust(raw, null, firstSeen);
 }
 
+/**
+ * 重算一位作者的下次检查时间。
+ *
+ * 规则在 src/artist-schedule.mjs：以最新作品发布时间为起点，按作品间隔的
+ * 95% 分位排期，评分 ≤ 7 的再叠加亚指数惩罚。这里只负责把库里的
+ * 发布时间与跨账号最高分喂进去。
+ */
+function scheduleNextCheck(artistId, { now = Date.now(), score } = {}) {
+  return nextCheckSchedule({
+    published: publishedTimesOfArtist(state.db, artistId),
+    score: score === undefined ? bestArtistRating(state.db, artistId) : score,
+    now,
+  });
+}
+
 /** 按筛选范围汇总作者，作品多的排前面。 */
 function artistsInScope(scope) {
   const hits = new Map();
@@ -2735,7 +3224,7 @@ async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
           writer.artworksOnly(result.records);
           updateArtist(state.db, artistId, {
             last_sync: at,
-            next_check_at: nextCheckAt(maxArtistRating(state.db, artistId)),
+            next_check_at: scheduleNextCheck(artistId).next,
           });
         });
 
@@ -2801,8 +3290,8 @@ async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
  *   · 重启后不补跑，等常规扫描点（最多晚 5 分钟）；
  *   · 界面上给进度和暂停按钮，暂停状态存 viewer-settings.json，重启后保持。
  *
- * 「到期」只看 `artists.next_check_at`：它由评分（跨账号取最高）算出的周期 + 抖动决定，
- * 抓完一轮会重算。**从没抓过的作者不自动开跑** —— 首次是整份全量，几百上千件，
+ * 「到期」只看 `artists.next_check_at`：它由作品发布节奏的 95% 分位（低分作者再叠加
+ * 惩罚）+ 抖动算出，抓完一轮会重算。**从没抓过的作者不自动开跑** —— 首次是整份全量，几百上千件，
  * 该由用户自己在抓取对话框里决定，不该在开机 5 分钟后偷偷跑起来。
  */
 const AUTO_FETCH_INTERVAL_MS = 5 * 60 * 1000;
@@ -2992,6 +3481,10 @@ async function runSyncJob(channels, { full, dryRun }) {
         visibility: entry.visibility,
         label: entry.label,
         records: state.docs.recordsOf(sourceKey),
+        // 账本里记的「本地已确认覆盖到哪一条」。只在这条通道真的追平过之后才有值；
+        // 没有就退回「连续两页全已知」的旧判据。不按通道取值的话，另一条通道的
+        // 新 bid 会让这条通道当场判追平（bid 是全站共用的 id 空间）。
+        priorMaxBid: Number(state.docs.metaOf(sourceKey)?.maxBid) || 0,
         // 合并结果整份替换这份文件的记录：新增/移除都在这时候生效。
         // dryRun 不会走到这里（syncKind 内部判断）。
         commit: (records, meta) => {
@@ -3080,6 +3573,9 @@ async function runSyncJob(channels, { full, dryRun }) {
     if (!dryRun) {
       try {
         await refreshIndex();
+        // 同步会整批改标签，说不清改了哪几条：倒排直接按当前查询池重建一次
+        state.tagIndex.rebuild(state.pool ?? state.records);
+        invalidateSelectCache();
         // 批量任务结束就把这次的结果写下去，不等到下一个落盘周期
         await state.docs.flushAll();
         syncLog(`同步完成，共 ${state.records.length} 条记录`);
@@ -3672,6 +4168,12 @@ async function downloadUgoiraZip(pid, onBytes = null) {
   state.imageIndex.set(key, entry);
   mediaStatsCache.at = 0;
 
+  // zip 就是动图的原图：大小记一份，清了包之后压缩率还有分母
+  if (entry.ugoira) {
+    const stat = await fsp.stat(ugoiraZipPath(key)).catch(() => null);
+    if (stat?.size) recordPageOrigSize(state.db, key, UGOIRA_ORIG_PAGE, stat.size);
+  }
+
   // 帧时长是编码的唯一依据；下载层没写成时这里再补一次
   void ensureUgoiraMeta(key).catch(() => {});
   noteTouched(key);
@@ -3910,13 +4412,81 @@ async function pickThumb(pid, page, wantWidth) {
 
 // ---- HTTP ----
 
+/* ── 查询计时（排查慢搜索用） ──────────────────────────────────
+ * 只对列表类接口生效：/api/records、/api/pagescope、/api/tags、/api/authors。
+ * 默认只在总耗时超过 200ms 时打一行日志；`PERVIEW_TIMING=1`（环境变量）或
+ * 请求带 `?timing=1` 时全量打印。响应头里的 X-Server-Time / X-Server-Timing
+ * 让 DevTools 不用翻日志也能看到分段。
+ *
+ * 这段逻辑只读时钟，不参与筛选、排序或返回结果 —— 加它前后数据必须完全一致。
+ */
+const TIMED_PATHS = new Set(['/api/records', '/api/pagescope', '/api/tags', '/api/authors']);
+const TIMING_ALWAYS = process.env.PERVIEW_TIMING === '1';
+const TIMING_SLOW_MS = Number(process.env.PERVIEW_TIMING_SLOW_MS) || 200;
+
+/**
+ * 建一个请求级计时器。路径不在名单里返回 null，调用点统一用 `timing?.mark(...)`。
+ *
+ * mark 记录的是「距离上一次 mark」的时间，所以调用顺序就是分段顺序。
+ */
+function beginTiming(url, params) {
+  const path = String(url).split('?')[0];
+  if (!TIMED_PATHS.has(path)) return null;
+
+  const startedAt = performance.now();
+  let last = startedAt;
+  const marks = [];
+
+  return {
+    path,
+    params,
+    startedAt,
+    marks,
+    full: TIMING_ALWAYS || params.has('timing'),
+    mark(label, detail = '') {
+      const now = performance.now();
+      marks.push({ label, ms: now - last, detail });
+      last = now;
+    },
+    /** 响应头用的紧凑格式：scope=5,removed=7,query=402 */
+    header() {
+      return marks.map((item) => `${item.label}=${item.ms.toFixed(0)}`).join(',');
+    },
+  };
+}
+
+function logTiming(timing, total) {
+  const terms = ['q', 'f', 'r', 'special']
+    .map((key) => String(timing.params.get(key) ?? '').trim())
+    .filter(Boolean)
+    .map((text) => JSON.stringify(text.length > 40 ? `${text.slice(0, 40)}…` : text));
+
+  const head = `[timing] ${timing.path} ${total.toFixed(0)}ms${terms.length ? ` ${terms.join(' ')}` : ''}`;
+  const body = timing.marks
+    .map((item) => `${item.label}=${item.ms.toFixed(0)}ms${item.detail ? `(${item.detail})` : ''}`)
+    .join(' | ');
+
+  console.log(`${head}\n  ${body}`);
+}
+
 function sendJson(res, status, payload) {
+  const timing = res._timing;
   const body = JSON.stringify(payload);
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Content-Length': Buffer.byteLength(body),
-  });
+  };
+
+  if (timing) {
+    timing.mark('json', `${(headers['Content-Length'] / 1024).toFixed(0)}KB`);
+    const total = performance.now() - timing.startedAt;
+    headers['X-Server-Time'] = total.toFixed(0);
+    headers['X-Server-Timing'] = timing.header();
+    if (timing.full || total >= TIMING_SLOW_MS) logTiming(timing, total);
+  }
+
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -3997,6 +4567,9 @@ const CONTENT_TYPES = {
   '.svg': 'image/svg+xml',
   '.jpg': 'image/jpeg',
   '.avif': 'image/avif',
+  // favicon：16/32 的 PNG 与 ICO 兜底（serveStatic 只认这张表）
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
 };
 
 /** 解析查询串。 */
@@ -4317,6 +4890,33 @@ function parseList(value) {
  *
  * `source`（单数）是 2026-12-01 之前的老参数，前端已经不用了，留着给旧书签兜底。
  */
+/**
+ * 标签归一化的记忆表。
+ *
+ * `String(tag).trim().toLowerCase()` 是**纯函数**：同一个原串永远得到同一个结果。
+ * 这是少数可以放心长期缓存的场合 —— 不存在失效问题，记录删了、标签改了都不影响
+ * 已经算过的映射，最多多占一点内存。所以它不需要 invalidate，也不需要 TTL。
+ *
+ * 为什么值得：/api/tags 要遍历整个池子，35 万作品 × 平均 7 个标签 = 250 万次调用，
+ * 而唯一标签只有 12 万个左右 —— 99% 都是在重复算同一个字符串。
+ * 实测统计阶段 1.7 秒 → 0.7 秒。
+ *
+ * 上限纯粹是防极端情况：超过就整表丢掉重来，下一次统计会慢一点，结果不受影响。
+ */
+const TAG_NORM_CACHE_LIMIT = 400000;
+const tagNormCache = new Map();
+
+function normTag(tag) {
+  const raw = String(tag ?? '');
+  let value = tagNormCache.get(raw);
+  if (value === undefined) {
+    if (tagNormCache.size >= TAG_NORM_CACHE_LIMIT) tagNormCache.clear();
+    value = raw.trim().toLowerCase();
+    tagNormCache.set(raw, value);
+  }
+  return value;
+}
+
 function scopeOf(params) {
   const sources = parseList(params.get('sources'));
   const legacy = String(params.get('source') ?? '').trim();
@@ -4331,7 +4931,41 @@ function inScope(record, scope) {
   return true;
 }
 
-function selectRecords(params) {
+/**
+ * 上一次的筛选结果。
+ *
+ * 前端每次搜索会同时发 /api/records 和 /api/pagescope，两者筛选参数完全一样；
+ * 连续翻页也是同一套参数。只留上一次结果就够挡住这些重复计算 ——
+ * 不设 TTL：过期时间会让「刚好翻页时重算」变成随机行为，不如只在
+ * 记录 / 标签组真的变了时显式清掉（见 invalidateSelectCache 的调用点）。
+ *
+ * 含 is:dead-* / is:lost / missing 的查询不进缓存：它们依赖磁盘上的 imageIndex，
+ * 变化比记录本身频繁，缓存住容易显示旧数字。
+ */
+const selectCache = { key: '', list: null };
+
+/**
+ * 让筛选缓存立刻失效。
+ *
+ * 记录增删、改标签、标签组编辑、同步、切账号之后都要调 ——
+ * 缓存不再自动过期，漏掉一处就会一直返回旧结果。
+ */
+function invalidateSelectCache() {
+  selectCache.key = '';
+  selectCache.list = null;
+}
+
+function selectParamsKey(params) {
+  // uid 必须算进 key：切账号后参数可能完全一样，不带上就会把上一个账号的
+  // 筛选结果直接端给新账号（2 秒窗口内）。
+  const parts = [state.uid];
+  for (const key of ['sources', 'types', 'q', 'f', 'r', 'special', 'tag', 'author_id', 'removed', 'missing']) {
+    parts.push(params.get(key) ?? '');
+  }
+  return parts.join('\u0000');
+}
+
+function selectRecords(params, timing = null) {
   const scope = scopeOf(params);
   const queryText = (params.get('q') ?? '').trim();
   // 默认过滤器（f）：与 q 各自编译后 AND，避免 `a OR b` 被外层 AND 改掉优先级
@@ -4345,25 +4979,86 @@ function selectRecords(params) {
   const missingOnly = params.get('missing') === '1';
   const showRemoved = params.get('removed') === '1';
 
-  let list = poolFor(scope).filter((r) => inScope(r, scope));
+  // 同参数的 records / pagescope 共用一次筛选结果（不设 TTL，只留上一次）
+  const cacheKey = selectParamsKey(params);
+  const cacheable = !missingOnly && !/\bis:(dead|lost|unavailable)\b/i.test(`${queryText} ${filterText}`);
+  if (cacheable && selectCache.list && selectCache.key === cacheKey) {
+    timing?.mark('cache', 'hit');
+    return { list: selectCache.list, scope };
+  }
+
+  // 池子只取一次：后面还要用同一个长度做计时对照
+  const pool = poolFor(scope);
+  timing?.mark('pool', `${pool.length}`);
+  let list = pool.filter((r) => inScope(r, scope));
+  timing?.mark('scope', `${pool.length}->${list.length}`);
   if (!showRemoved) list = list.filter((r) => r.removed !== 'yes');
+  timing?.mark('removed', `${list.length}`);
 
   // 标签组：搜索词命中组员时展开成同义词的 OR
   const groups = state.tagGroups ? state.tagGroups.list() : [];
+  // 倒排召回结果按「标签词」缓存：`tag:a AND tag:b` 里每个词只搜一次，
+  // 之后每条记录只是 Set.has。一次请求里同一个词被多个条件用到也不会重复扫。
+  const tagSets = new Map();
+  // 召回本身（扫标签字典）的累计耗时。标签组展开后会有十几个词，
+  // 分开计才知道 query 段里有多少是召回、多少是逐条过滤。
+  let recallMs = 0;
+  let recallCount = 0;
+  const recall = (task) => {
+    const started = performance.now();
+    const set = task();
+    recallMs += performance.now() - started;
+    recallCount += 1;
+    return set;
+  };
   // is:dead-* 需要知道「本地有没有可看的文件」「还有没有真的元数据」，查询层不猜，由这里给
-  const matchCtx = { hasMedia, hasMeta: hasUsableMeta };
+  const matchCtx = {
+    hasMedia,
+    hasMeta: hasUsableMeta,
+    tagSet: (text) => {
+      let set = tagSets.get(text);
+      if (set === undefined) {
+        set = recall(() => state.tagIndex.search(text));
+        tagSets.set(text, set);
+      }
+      return set;
+    },
+    tagGroup: (id, members) => recall(() => state.tagIndex.groupSet(id, members)),
+  };
 
-  for (const text of [queryText, filterText, ratingText, specialText]) {
+  // 四个条件各自编译后 AND。分开打点：搜索慢的时候要能看出是哪个词扫得久，
+  // 以及每个词过滤之后还剩多少（命中率低 = 后面的词还要扫满整个池子）。
+  for (const [label, text] of [['query', queryText], ['filter', filterText], ['rating', ratingText], ['special', specialText]]) {
     if (!text) continue;
     const ast = compileQuery(text, { groups });
-    if (ast) list = list.filter((r) => matchQuery(ast, r, matchCtx));
+    if (!ast) continue;
+    const before = list.length;
+    list = list.filter((r) => matchQuery(ast, r, matchCtx));
+    timing?.mark(label, `${before}->${list.length}${recallCount ? ` recall=${recallMs.toFixed(0)}ms×${recallCount}` : ''}`);
   }
 
-  if (tag) list = list.filter((r) => (r.bookmark_tags ?? []).includes(tag));
-  if (authorId) list = list.filter((r) => String(r.author_id ?? '') === authorId);
+  if (tag) {
+    const before = list.length;
+    list = list.filter((r) => (r.bookmark_tags ?? []).includes(tag));
+    timing?.mark('tag', `${before}->${list.length}`);
+  }
+  if (authorId) {
+    const before = list.length;
+    list = list.filter((r) => String(r.author_id ?? '') === authorId);
+    timing?.mark('author', `${before}->${list.length}`);
+  }
 
   // 按页判断：多页作品只下了首张也算「未下载完」
-  if (missingOnly) list = list.filter((r) => !isComplete(r));
+  if (missingOnly) {
+    const before = list.length;
+    list = list.filter((r) => !isComplete(r));
+    timing?.mark('missing', `${before}->${list.length}`);
+  }
+
+  if (cacheable) {
+    selectCache.key = cacheKey;
+    selectCache.list = list;
+  }
 
   return { list, scope };
 }
@@ -4422,6 +5117,9 @@ function decorate(record) {
 
 async function handleApi(req, res, url) {
   const params = searchParams(url);
+  // 列表类接口挂一个计时器；其他接口返回 null，后续调用点全部走 `timing?.`
+  const timing = beginTiming(url, params);
+  if (timing) res._timing = timing;
 
   // 作者头像
   if (url.startsWith('/api/avatar/')) {
@@ -4477,15 +5175,17 @@ async function handleApi(req, res, url) {
 
   // 列表：支持按来源、布尔查询、标签、作者、缺图筛选，以及三种排序
   if (url.startsWith('/api/records')) {
-    const { list } = selectRecords(params);
+    const { list } = selectRecords(params, timing);
     const sort = params.get('sort') ?? 'asc';
     const seed = Number(params.get('seed') ?? 1) || 1;
     const offset = Number(params.get('offset') ?? 0);
     const limit = Math.min(Number(params.get('limit') ?? 120), 500);
 
     const ordered = orderRecords(list, sort, seed);
+    timing?.mark('sort', sort);
     const total = ordered.length;
     const page = ordered.slice(offset, offset + limit).map(decorate);
+    timing?.mark('page', `${page.length}/${total} offset=${offset}`);
     return sendJson(res, 200, { total, offset, limit, items: page });
   }
 
@@ -4496,12 +5196,14 @@ async function handleApi(req, res, url) {
    * 和「右栏统计多少」永远对得上。整条收藏就是不带筛选的同一件事。
    */
   if (url.startsWith('/api/pagescope')) {
-    const { list, scope } = selectRecords(params);
+    const { list, scope } = selectRecords(params, timing);
 
     let works = 0;
     let total = 0;
     let done = 0;
     let dead = 0;
+    // 首张缺口：「只下首页」能不能点，按当前筛选这一批算，不按整个收藏算
+    let firstMissing = 0;
 
     for (const record of list) {
       works += 1;
@@ -4513,13 +5215,17 @@ async function handleApi(req, res, url) {
       const stats = pageStats(record);
       total += stats.total;
       done += stats.have;
+      // 小说没有图片，和 /api/enqueue-all?mode=first 的口径保持一致
+      if (record.type !== 'novel' && stats.have === 0) firstMissing += 1;
     }
 
+    timing?.mark('stats', `${list.length} 条`);
     return sendJson(res, 200, {
       sources: scope.sources,
       types: scope.types,
       works,
       dead,
+      firstMissing,
       pages: { total, done, missing: total - done },
     });
   }
@@ -4527,6 +5233,7 @@ async function handleApi(req, res, url) {
   // 作者聚合：默认按收藏作品数降序
   if (url.startsWith('/api/authors')) {
     const scope = scopeOf(params);
+    timing?.mark('start');
     const queryText = (params.get('q') ?? '').trim();
     const ast = queryText ? compileQuery(queryText) : null;
     const followedOnly = params.get('followed') === '1';
@@ -4580,13 +5287,14 @@ async function handleApi(req, res, url) {
         score: scores.get(item.author_id)?.score ?? 0,
         // 最后抓取时间：为空 = 从没完整抓过（界面显示红点，抓取时按全量）
         last_sync: state.artists.get(item.author_id)?.last_sync ?? '',
-        // 下次计划：按评分算出来的调度时间，悬停提示里要看，也方便判断「怎么还没轮到我」
+        // 下次计划：按作品更新节奏（低分再叠加惩罚）算出来的调度时间，悬停提示里要看
         next_check_at: state.artists.get(item.author_id)?.next_check_at ?? '',
         followed: state.follows.has(item.author_id),
         // 悄悄关注：只对当前账号成立，不写进作者索引
         followPrivate: state.privateFollows.has(item.author_id),
       }));
 
+    timing?.mark('authors', `${authors.length} 位`);
     return sendJson(res, 200, { total: authors.length, authors });
   }
 
@@ -4612,9 +5320,9 @@ async function handleApi(req, res, url) {
         else state.dbWriter.rating(state.uid, artistId, score, at);
       });
 
-      // 频率按所有账号的最高分算
-      const best = maxArtistRating(state.db, artistId);
-      const next = nextCheckAt(best);
+      // 频率按所有账号的最高分算；起算点与间隔来自作品发布时间
+      const best = bestArtistRating(state.db, artistId);
+      const next = scheduleNextCheck(artistId, { score: best }).next;
       ensureArtist(state.db, artistId, body.name ?? null);
       updateArtist(state.db, artistId, { next_check_at: next });
       const cached = state.artists.get(artistId);
@@ -5045,7 +5753,13 @@ async function handleApi(req, res, url) {
   //   · 两个统计都跟随 include 开关，和单个标签的计数口径一致。
   if (url.startsWith('/api/tags')) {
     const scope = scopeOf(params);
+    timing?.mark('start');
     const includeWork = params.get('include') === '1';
+    // 作品标签的显示门槛（前端「冷门作品标签」那一项）。默认 5，传 0 表示不过滤。
+    // 注意它只挡「纯作品标签」：收藏标签（own > 0）和标签组成员永远保留 ——
+    // 那两类是用户自己维护的，被次数门槛筛掉会莫名其妙少东西。
+    const minWorkRaw = params.get('minWork');
+    const minWork = minWorkRaw === null ? 5 : Math.max(0, Math.floor(Number(minWorkRaw)) || 0);
     const counter = new Map(); // 原始标签 -> { count, own }
     const byNorm = new Map(); // 归一化标签 -> 次数（处理大小写不一致）
     const groupDocs = state.tagGroups ? state.tagGroups.list() : [];
@@ -5056,7 +5770,8 @@ async function handleApi(req, res, url) {
     let unrated = 0;
     let untagged = 0;
 
-    const norm = (tag) => String(tag ?? '').trim().toLowerCase();
+    // 走进程级记忆表：这个循环是 250 万次调用，每次重新 trim + toLowerCase 太贵
+    const norm = normTag;
 
     const groupOfTag = new Map();
     for (const group of groupDocs) {
@@ -5144,6 +5859,15 @@ async function handleApi(req, res, url) {
     const summaryOf = new Map(groups.map((group) => [group.id, group]));
 
     const list = [...counter.entries()]
+      // 冷门作品标签挡在列表外：它们占了标签总数的绝大部分（35 万作品时有 78% 只出现 1–4 次），
+      // 却几乎不会有人从列表里点。挡掉之后响应体从 10MB 降到 2MB 出头。
+      // 收藏标签和组员不受这个门槛约束 —— 那两样是用户自己建立、自己找得到的。
+      .filter(([tag, item]) => {
+        if (minWork <= 0) return true;
+        if (item.own > 0) return true;
+        if (groupOfTag.has(norm(tag))) return true;
+        return item.count >= minWork;
+      })
       .map(([tag, item]) => {
         const group = groupOfTag.get(norm(tag));
         const summary = group ? summaryOf.get(group.id) : null;
@@ -5184,7 +5908,8 @@ async function handleApi(req, res, url) {
       ratings: Object.fromEntries(ratingCounts),
     };
 
-    return sendJson(res, 200, { tags: list, includeWork, groups, special });
+    timing?.mark('aggregate', `${list.length}/${counter.size} 个标签${includeWork ? ' +作品标签' : ''}${minWork > 0 ? ` · 门槛 ${minWork}` : ''}`);
+    return sendJson(res, 200, { tags: list, includeWork, minWork, groups, special });
   }
 
   /* ── 标签组 ────────────────────────────────────────────────
@@ -5198,6 +5923,9 @@ async function handleApi(req, res, url) {
       const body = await readBody(req);
       try {
         const result = await state.tagGroups.replace(body.groups ?? []);
+        // 组的成员变了：组并集缓存（tag-index 里按 groupId 存）和筛选缓存都要作废
+        state.tagIndex.clearGroups();
+        invalidateSelectCache();
         return sendJson(res, 200, { ok: true, ...result });
       } catch (err) {
         return sendJson(res, 400, { error: err.message });
@@ -5447,7 +6175,7 @@ async function handleApi(req, res, url) {
     }
   }
 
-  /* ── 媒体维护：补原图 / 补压缩 / 清理原图 / 清理动图 zip / 删除 ──
+  /* ── 媒体维护：补原图 / 补压缩 / 清理原图 / 清理动图 zip / 清理未收藏 / 删除 ──
    * 批量任务同一时间只允许一个，进度靠 /api/media/job 轮询。
    */
   if (url === '/api/media/job' && req.method === 'GET') {
@@ -5523,6 +6251,28 @@ async function handleApi(req, res, url) {
     try {
       const targets = await ugoiraZipEntries();
       const job = startMediaJob('cleanup-ugoira', targets);
+      return sendJson(res, 200, { ok: true, queued: targets.length, job });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  // 补录原图尺寸：只问「多大」，不下载。随时可停，再点一次接着量剩下的
+  if (url === '/api/media/backfill-orig-sizes' && req.method === 'POST') {
+    try {
+      const targets = missingOrigSizeEntries();
+      const job = startMediaJob('backfill-orig-sizes', targets);
+      return sendJson(res, 200, { ok: true, queued: targets.length, job });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  // 清理未收藏作品：按作品整个删掉（两版 + 缩略图 + 动图包与视频 + 小说文本）
+  if (url === '/api/media/cleanup-unbookmarked' && req.method === 'POST') {
+    try {
+      const targets = unbookmarkedWorkEntries();
+      const job = startMediaJob('cleanup-unbookmarked', targets);
       return sendJson(res, 200, { ok: true, queued: targets.length, job });
     } catch (err) {
       return sendJson(res, 409, { error: err.message });
@@ -5814,6 +6564,8 @@ async function handleApi(req, res, url) {
     const seed = record.source ? undefined : record;
 
     try {
+      // 旧标签要在写之前取：writeLocalBookmark 会就地改 record.bookmark_tags
+      const oldBookmarkTags = [...(record.bookmark_tags ?? [])];
       const result = await withBookmarkLock(() =>
         editBookmark({
           client: state.client,
@@ -5831,7 +6583,7 @@ async function handleApi(req, res, url) {
       if (result.created) dropLoose(pid);
 
       // 内存同步成刚写入磁盘的样子，界面不必重新拉一整页
-      const merged = absorbEditResult(record, result);
+      const merged = absorbEditResult(record, result, oldBookmarkTags);
 
       return sendJson(res, 200, {
         ok: true,
@@ -5910,6 +6662,8 @@ async function handleApi(req, res, url) {
     const kind = kindOf(record);
 
     try {
+      // 旧标签要在写之前取：评分也是收藏标签，setBookmarkRating 会就地改它
+      const oldBookmarkTags = [...(record.bookmark_tags ?? [])];
       const result = await withBookmarkLock(() =>
         setBookmarkRating({
           client: state.client,
@@ -5922,7 +6676,7 @@ async function handleApi(req, res, url) {
         }),
       );
 
-      const merged = absorbEditResult(record, result);
+      const merged = absorbEditResult(record, result, oldBookmarkTags);
 
       return sendJson(res, 200, {
         ok: true,
@@ -6508,6 +7262,7 @@ function listen(port, attempt = 0) {
   server.listen(port, '127.0.0.1', () => {
     const url = `http://127.0.0.1:${port}`;
     console.log(`服务已启动: ${url}`);
+    instanceLock?.setPort(port);
     // 机器可读的握手行：端口可能因占用自动 +1，launcher（PLAN 11.4）不许自己拼 URL，
     // 只认这一行。改格式就等于改契约，两边要一起改。
     console.log(`[launch] url=${url}`);
@@ -6979,6 +7734,9 @@ async function switchAccount(uid) {
   queue.donePages.splice(0);
   // 内存里的文档整批换掉：新账号少一份文件时，不能把旧账号那份留着顶上
   state.docs.clear();
+  // 换账号后：筛选缓存、组并集缓存都不能再用了（组 id 可能同名不同人）
+  invalidateSelectCache();
+  state.tagIndex.clearGroups();
 
   await loadRecords();
   // 关注是账号维度的：换人之后必须换一份，否则「只看关注」会把上个账号的人算进来
@@ -6997,6 +7755,15 @@ async function switchAccount(uid) {
 }
 
 async function main() {
+  // 单实例：必须在碰数据库和 images/ 之前。两个进程同时写同一份
+  // data/PERView.db 和同一批文件，会真的把数据写乱。
+  const lock = await acquireInstanceLock();
+  if (!lock.ok) {
+    console.error(formatBusyMessage(lock.info));
+    process.exit(3);
+  }
+  instanceLock = lock;
+
   await fsp.mkdir(THUMB_DIR, { recursive: true });
   await fsp.mkdir(TMP_DIR, { recursive: true });
   await fsp.mkdir(ORIG_DIR, { recursive: true });
@@ -7073,6 +7840,11 @@ async function main() {
   await loadArtistsIntoState();
   await loadFollowsIntoState();
   await refreshIndex();
+
+  // 索引里记着每一页原图的字节数（老版本就有），把它们灌进库。
+  // 幂等，每次启动跑一遍：库被重建、或者某几行漏了，都能自己补回来。
+  // 必须放在 openDb 之后 —— 它在上面几步之前还没开。
+  backfillPageOrigSizes();
 
   // 标签组跟着账号走，但存在共用的库里（tag_groups.account），不再有单独的文件
   state.tagGroups = createTagGroupStore({

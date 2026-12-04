@@ -23,6 +23,11 @@ const DEFAULT_SETTINGS = {
   onlyGroups: false, // 标签面板是否只列标签组
   tagSettingsOpen: false, // 标签面板的设置项（含作品标签 / 只看标签组 / 隐藏流行度）是否展开
   hidePopularTags: false, // 隐藏 100users入り、1000users入り 这类流行度标签
+  // 作品标签的显示门槛：出现次数少于它的作品标签不再列出。
+  // 只作用于「来自作品的标签」——自己打的收藏标签和标签组里的成员一律保留。
+  // 0 = 不过滤。作品标签的分布极度长尾，35 万条作品时 12.3 万个标签里有 78% 只出现过 1–4 次，
+  // 把它们挡在列表外能让响应体从 10MB 降到 2MB 出头。
+  tagMinWork: 5,
   ratingFilter: [], // 评分筛选：选中的分值（1~10），多选按 OR 处理
   // 特殊筛选：'unrated'（未评分）/ 'untagged'（未打标签），两个可以同时开，按 AND 处理。
   // 未评分和上面那排评分按钮互斥，点一边会清掉另一边（见两处 click 处理）。
@@ -200,11 +205,12 @@ const FILTER_SOURCES = [
   { v: 'private', label: '私密收藏', keys: ['illustPrivate', 'novelPrivate'] },
 ];
 
-/** 类型按钮和原始 type 值的对应：动图是独立的 type，但和插画同一批来源。 */
+/** 类型按钮和原始 type 值的对应：动图是独立的 type，但和插画同一批来源。
+ *  顺序跟着存储空间那几段走（插画·漫画 → 动图 → 小说），两处看着是同一套分类。 */
 const FILTER_TYPES = [
   { v: 'illust', label: '插画·漫画', types: ['illust', 'manga'] },
-  { v: 'novel', label: '小说', types: ['novel'] },
   { v: 'ugoira', label: '动图', types: ['ugoira'] },
+  { v: 'novel', label: '小说', types: ['novel'] },
 ];
 
 const state = {
@@ -216,10 +222,11 @@ const state = {
     sources: new Set(),
     types: new Set(FILTER_TYPES.map((item) => item.v)),
   },
-  records: [],
+  // 网格数据按页稀疏缓存：只装看过的页，视口在哪就直接拉哪一页，
+  // 不再要求「从 0 开始连续」。页码 = 绝对下标 / PAGE_SIZE。
+  pages: new Map(),
+  pagesInflight: new Set(),
   total: 0,
-  offset: 0,
-  loading: false,
   query: '',
   tag: '',
   authorId: '',
@@ -303,9 +310,9 @@ const els = {};
 for (const id of [
   'search', 'sortMode', 'btnReshuffle', 'btnView', 'btnConfig', 'queueState', 'counter',
   'cfgModal', 'cfgTabs', 'cfgBody', 'cfgClose', 'cfgReload', 'cfgSave', 'cfgStatus',
-  'syncStart', 'syncStop', 'syncMeta', 'syncBar', 'syncFill',
+  'syncStart', 'syncMeta', 'syncBar', 'syncFill',
   'syncModal', 'syncClose', 'syncCancel', 'syncGo', 'syncDryRun', 'syncNovels', 'syncPrivate',
-  'artistFetchStart', 'artistFetchStop', 'artistFetchMeta', 'artistFetchBar', 'artistFetchFill',
+  'artistFetchStart', 'artistFetchMeta', 'artistFetchBar', 'artistFetchFill',
   'artistFetchModal', 'afClose', 'afCancel', 'afGo', 'afSkip', 'afCountFiltered', 'afCountAll',
   'reload', 'sideLeft', 'sideTabs', 'scopeBar', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
   'authorFilter', 'followedOnly', 'followedCount', 'followsRefresh', 'authorSort',
@@ -313,6 +320,7 @@ for (const id of [
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
   'onlyGroupsWrap', 'onlyGroups', 'sideMenu', 'ctxMenu',
   'tagSettingsToggle', 'tagSettings', 'ratingFilter', 'specialFilter', 'hidePopularWrap', 'hidePopularTags',
+  'tagMinWorkWrap', 'tagMinWork',
   'convertBanner', 'convertText', 'convertFill', 'convertStop', 'pacerFill',
   'tgModal', 'tgTitle', 'tgSub', 'tgClose', 'tgCount', 'tgMembers', 'tgHint',
   'tgSearch', 'tgCandidates', 'tgDissolve', 'tgCancel', 'tgSave',
@@ -320,11 +328,12 @@ for (const id of [
   'btnFilter', 'filterPill', 'filterEnabled', 'filterBox', 'defaultFilter', 'filterSuggest',
   'grid', 'sentinel', 'guardBanner', 'guardText', 'guardResume',
   'pacerBanner', 'pacerText', 'pacerSkip',
-  'dlSummary', 'dlBarDone', 'dlBarMiss', 'dlScope', 'dlQueueRows', 'dlQueueStats', 'dlMedia',
+  'dlSummary', 'dlBarDone', 'dlBarMiss', 'dlScope', 'dlQueueRows', 'dlQueueStats', 'dlMedia', 'dlMediaTotal',
   'dlAll', 'dlFirst', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
-  'dlBackfill', 'dlCompressAll', 'dlCleanup', 'dlCleanupUgoira', 'dlMaintStatus', 'dlMaintActions', 'dlMaintStop',
+  'dlBackfill', 'dlCompressAll', 'dlOrigSizes', 'dlOrigSizesWrap', 'dlMaintStatus', 'dlMaintActions', 'dlMaintStop',
+  'dlVerifyStatus',
   'dlEncodeRows', 'dlEncodeStats', 'dlEncodeActions', 'dlEncodeStop',
-  'dlUgoira', 'dlUgoiraMeta', 'dlUgoiraAll',
+  'dlUgoiraAll',
   'viewPopover', 'optRatio', 'optWidth', 'optWidthVal', 'optShowOwnTags', 'optShowTags',
   'optShowRating', 'optAutoDownload', 'optOverlayInfo', 'optReset',
   'lightbox', 'lbStage', 'lbImage', 'lbVideo', 'lbEmpty', 'lbPages', 'lbPanel', 'lbPanelBody',
@@ -332,6 +341,7 @@ for (const id of [
   'reader', 'rdCover', 'rdCoverBox', 'rdTitle', 'rdAuthor', 'rdTags', 'rdLink', 'rdBody', 'rdClose', 'rdEdit',
   'bmModal', 'bmClose', 'bmSub', 'bmThumb', 'bmWorkTitle', 'bmWorkAuthor', 'bmTagInput', 'bmTagEntry',
   'bmCount', 'bmHint', 'bmWorkTags', 'bmTagSearch', 'bmMineTags', 'bmMineCount', 'bmFetch', 'bmRestrict',
+  'bmRating',
   'bmSave', 'bmCancel', 'bmStatus', 'bmRemove',
   'bmPick', 'bmPickClose', 'bmPickLead', 'bmPickList', 'bmPickStatus',
   'toast',
@@ -340,9 +350,38 @@ for (const id of [
   els[id] = document.getElementById(id);
 }
 
+/* ── 慢接口诊断 ──────────────────────────────────────────────
+ * 只在列表类接口上记端到端耗时（含网络 + 服务端 + 解析 JSON），用来区分
+ * 「服务端慢」还是「浏览器渲染慢」。默认超过 200ms 才打，地址栏带 ?timing=1
+ * 时全部打印。服务端会把分段放在 X-Server-Timing 里，这里一并带出来。
+ */
+const TIMING_PATHS = /^\/api\/(records|pagescope|tags|authors)(\?|$)/;
+const TIMING_SLOW_MS = 200;
+const TIMING_ALWAYS = new URLSearchParams(location.search).has('timing');
+
+function reportApiTiming(path, res, startedAt, data) {
+  if (!TIMING_PATHS.test(path)) return;
+
+  const ms = performance.now() - startedAt;
+  if (!TIMING_ALWAYS && ms < TIMING_SLOW_MS) return;
+
+  const server = res.headers.get('X-Server-Time');
+  const timing = res.headers.get('X-Server-Timing');
+  const count = data?.total ?? data?.works ?? data?.authors?.length ?? data?.tags?.length ?? '';
+
+  console.log(
+    `[慢接口] ${path.split('?')[0]} ${ms.toFixed(0)}ms` +
+      (server ? `（服务端 ${server}ms）` : '') +
+      (count === '' ? '' : ` → ${count} 条`) +
+      (timing ? `\n  ${timing.replace(/,/g, ' | ')}` : ''),
+  );
+}
+
 async function api(path, options) {
+  const startedAt = performance.now();
   const res = await fetch(path, options);
   const data = await res.json().catch(() => ({}));
+  reportApiTiming(path, res, startedAt, data);
   if (!res.ok) {
     const error = new Error(data.error || `HTTP ${res.status}`);
     // 业务错误码要能传到调用方（例如 TAGS_FULL 需要弹「挑一个删」的窗）
@@ -577,18 +616,133 @@ const COPY_ICON =
   '<path d="M9.8 6.2a2.4 2.4 0 0 0-3.4 0L3.8 8.8a2.4 2.4 0 0 0 3.4 3.4l1-1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
   '</svg>';
 
-let toastTimer = null;
+// ---------- 底部提示 ----------
 
-function toast(message, tone = 'ok', duration = 1900) {
-  const el = els.toast;
-  if (!el) return;
-  el.textContent = message;
-  el.className = `toast ${tone}`;
-  el.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    el.hidden = true;
-  }, duration);
+/**
+ * 一条提示至少留 5 秒，长句再按字数往上加 —— 之前固定 1.9 秒，
+ * 稍微长一点的句子根本读不完。多条同时来就往上叠，最多留 4 条。
+ */
+const TOAST_MIN_MS = 5000;
+const TOAST_MAX_MS = 20000;
+const TOAST_FREE_UNITS = 12;   // 前 12 个字不额外加时
+const TOAST_MS_PER_UNIT = 110; // 超出部分每字 110ms
+const TOAST_MAX_STACK = 4;
+
+/** 汉字/全角按 1 个字记，西文数字按半个 —— 两者阅读速度不一样。 */
+function toastWeight(text) {
+  let units = 0;
+  for (const ch of String(text)) {
+    units += /[\u3000-\u303f\u2e80-\u9fff\uf900-\ufaff\uff00-\uff60]/.test(ch) ? 1 : 0.5;
+  }
+  return units;
+}
+
+function toastDuration(message, explicit) {
+  const extra = Math.max(0, toastWeight(message) - TOAST_FREE_UNITS);
+  const byLength = TOAST_MIN_MS + extra * TOAST_MS_PER_UNIT;
+  const wanted = Math.max(TOAST_MIN_MS, Number(explicit) || 0, byLength);
+  return Math.min(TOAST_MAX_MS, wanted);
+}
+
+/** 计时归零：淡出再摘掉。悬停暂停中的那条不会走到这里。 */
+function dismissToast(el) {
+  el._toastTimer = null;
+  if (!el.isConnected || el.classList.contains('out')) return;
+  el.classList.add('out');
+  el._toastRemove = setTimeout(() => el.remove(), 200);
+}
+
+/** 进度条重新从头走：改时长要重启动画，光改变量浏览器不会买账。 */
+function restartToastFill(el, ttl) {
+  el.style.setProperty('--toast-ttl', `${ttl}ms`);
+  const fill = el.querySelector('.toast-fill');
+  if (!fill) return;
+  fill.style.animation = 'none';
+  void fill.offsetWidth;
+  fill.style.animation = '';
+}
+
+/**
+ * 排一次倒计时。`keepHold` 是给重复提示用的：鼠标正压在这条上时只换进度条，
+ * 不要重新上闹钟。新插入的那条不走这一步 —— 元素刚落进 DOM 时 :hover 还没算准，
+ * 万一把自己判成悬停又收不到 mouseenter，就再也消失不了了。
+ */
+function armToast(el, ttl, keepHold = false) {
+  clearTimeout(el._toastTimer);
+  clearTimeout(el._toastRemove);
+  el.classList.remove('out');
+  el._ttl = ttl;
+  el._remaining = ttl;
+  el._deadline = Date.now() + ttl;
+
+  const hovering = keepHold && el.matches(':hover');
+  el.classList.toggle('hold', hovering);
+  restartToastFill(el, ttl);
+  if (hovering) return;
+
+  el._toastTimer = setTimeout(() => dismissToast(el), ttl);
+}
+
+function holdToast(el) {
+  if (!el._toastTimer) return;
+  clearTimeout(el._toastTimer);
+  el._toastTimer = null;
+  el._remaining = Math.max(600, el._deadline - Date.now());
+  el.classList.add('hold');
+}
+
+/** 松开悬停。文字还被选着就先别恢复 —— 正在复制的人手一抖就白选了。 */
+function releaseToast(el, delay = 0) {
+  clearTimeout(el._leaveTimer);
+  el._leaveTimer = setTimeout(() => {
+    if (!el.isConnected || el.matches(':hover')) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && el.contains(sel.anchorNode)) return;
+    resumeToast(el);
+  }, delay);
+}
+
+function resumeToast(el) {
+  if (el._toastTimer || !el.classList.contains('hold')) return;
+  el.classList.remove('hold');
+  el._deadline = Date.now() + el._remaining;
+  el._toastTimer = setTimeout(() => dismissToast(el), el._remaining);
+}
+
+// 点别处清掉选区后，被选中的那条要能自己接着走完
+document.addEventListener('selectionchange', () => {
+  for (const el of els.toast?.children ?? []) {
+    if (el.classList.contains('hold') && !el.matches(':hover')) releaseToast(el, 400);
+  }
+});
+
+function toast(message, tone = 'ok', duration) {
+  const stack = els.toast;
+  if (!stack) return;
+  const text = String(message ?? '');
+  const ttl = toastDuration(text, duration);
+
+  // 同一句话还在屏上：不再叠一条，只把它的倒计时重新算一遍。
+  const dup = [...stack.children].find(
+    (node) => node.dataset.text === text && node.dataset.tone === tone,
+  );
+  if (dup) {
+    armToast(dup, ttl, true);
+    return;
+  }
+
+  const el = document.createElement('div');
+  el.className = `toast ${tone}`.trim();
+  el.dataset.text = text;
+  el.dataset.tone = tone;
+  el.innerHTML = '<i class="toast-fill"></i><span class="toast-text"></span>';
+  el.querySelector('.toast-text').textContent = text;
+  el.addEventListener('mouseenter', () => holdToast(el));
+  el.addEventListener('mouseleave', () => releaseToast(el, 260));
+  stack.append(el);
+
+  while (stack.children.length > TOAST_MAX_STACK) stack.firstElementChild.remove();
+  armToast(el, ttl);
 }
 
 /**
@@ -1043,9 +1197,13 @@ function toggleFilter(dim, value) {
   }
   renderFilters();
   syncSortUI(); // 来源变了可能进出「无筛选视图」，收藏顺序档位的可用性与生效值要跟着换
-  loadSidePanel();
+  // 列表先发、面板后发：两路并发，但服务端单线程，先发的那一路先算，
+  // 别让左栏的标签聚合把网格挤到后面去。
+  // 左栏收起时根本没有人在看这份列表，就别去算那一次全池聚合了 ——
+  // 展开时统一补刷（见 btnLeft 的点击处理）。
+  // reloadAll → loadPage(true) 里已经强制重算页数账，这里不用再补一次
   reloadAll();
-  void refreshScopeStats(true);
+  if (settings.leftOpen) loadSidePanel();
 }
 
 els.followedOnly.addEventListener('click', () => {
@@ -1099,7 +1257,14 @@ function renderSideTabs() {
 // 换类别 / 换面板时可能有多个请求同时在飞，只让最后一次的结果落地
 let sidePanelSeq = 0;
 
-async function loadSidePanel() {
+/**
+ * 拉左栏数据（标签或作者）。
+ *
+ * `silent` 用于「列表已经有一份、只是补刷」的场合（展开左栏时）：不清空、
+ * 不跳回顶部，请求回来直接换数据重画。左栏收起期间我们不再跟着筛选去拉，
+ * 所以展开时的那一次刷新用得上这个模式。
+ */
+async function loadSidePanel({ silent = false } = {}) {
   const seq = ++sidePanelSeq;
   const panel = state.sidePanel;
 
@@ -1114,15 +1279,20 @@ async function loadSidePanel() {
   els.tagIncludeWork.checked = settings.tagIncludeWork;
   els.onlyGroups.checked = settings.onlyGroups;
   els.hidePopularTags.checked = settings.hidePopularTags;
+  els.tagMinWork.value = String(Number(settings.tagMinWork) || 0);
+  // 门槛只管「作品标签」；不含作品标签时整个列表都是自己打的标签，这一项没有意义
+  els.tagMinWork.disabled = !settings.tagIncludeWork;
   renderRatingFilter();
   renderSpecialFilter();
   applyTagPanelVisibility();
 
   // 换面板 / 换来源时回到顶部，旧的高度缓存保留（按 key 命中，不会串行）
-  sidebarView.items = [];
-  sidebarView.lastRange = '';
-  els.sideList.scrollTop = 0;
-  els.sideList.innerHTML = '<div class="side-empty">加载中…</div>';
+  if (!silent) {
+    sidebarView.items = [];
+    sidebarView.lastRange = '';
+    els.sideList.scrollTop = 0;
+    els.sideList.innerHTML = '<div class="side-empty">加载中…</div>';
+  }
 
   try {
     if (panel === 'authors') {
@@ -1133,7 +1303,9 @@ async function loadSidePanel() {
       renderAuthors();
     } else {
       const include = settings.tagIncludeWork ? '&include=1' : '';
-      const data = await api(`/api/tags?${scopeParams().toString()}${include}`);
+      // 冷门作品标签的门槛交给服务端过滤：传过去比自己拿回来再筛省一整段传输和解析
+      const minWork = `&minWork=${Number(settings.tagMinWork) || 0}`;
+      const data = await api(`/api/tags?${scopeParams().toString()}${include}${minWork}`);
       if (seq !== sidePanelSeq) return;
       state.tags = data.tags;
       state.groupSummaries = data.groups ?? [];
@@ -1147,6 +1319,8 @@ async function loadSidePanel() {
     }
   } catch (err) {
     if (seq !== sidePanelSeq) return;
+    // 静默刷新失败就留着旧列表，别把能看的东西换成一句报错
+    if (silent) return;
     sidebarView.items = [];
     els.sideList.innerHTML = `<div class="side-empty">加载失败：${escapeHtml(err.message)}</div>`;
   }
@@ -1325,6 +1499,35 @@ function setSidebarItems(items, emptyText) {
 }
 
 /**
+ * 把左栏滚到某位作者那一行，位置居中。
+ *
+ * 列表是虚拟的，DOM 里只有视口附近那几项，所以不能 scrollIntoView ——
+ * 只能拿「前面所有项的高度之和」自己算 scrollTop。没量过的项用 estimate，
+ * 落地后 paintSidebar 会实测并把偏差补回去，视觉上不会跳。
+ */
+function scrollSidebarToAuthor(authorId) {
+  const key = `a:${authorId}`;
+  const items = sidebarView.items;
+  const index = items.findIndex((item) => item.key === key);
+  if (index < 0) return false;
+
+  const box = els.sideList;
+  if (!box.clientHeight) return false; // 左栏收起着，等展开后位置还在
+
+  const heightAt = (i) => sidebarView.heights.get(items[i].key) ?? items[i].estimate;
+  let offset = 0;
+  for (let i = 0; i < index; i += 1) offset += heightAt(i);
+  const rowHeight = heightAt(index);
+
+  const centered = offset - (box.clientHeight - rowHeight) / 2;
+  // 头尾自然贴边：滚过头会被浏览器 clamp，但总高度这里自己算更稳（两端留白不同）
+  const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
+  box.scrollTop = Math.max(0, Math.min(centered, maxTop));
+  paintSidebar(); // 立刻按新位置画一帧，不等滚动事件那一趟
+  return true;
+}
+
+/**
  * 评分分组：一分一组，从 10 往下排，未评分的单独放最后（用户 2026-12-01 定的口径）。
  * 不按「9~10 / 7~8」这种档位合并 —— 相邻两分之间的差别正是打分时想区分的东西。
  */
@@ -1372,6 +1575,34 @@ function renderAuthors() {
   }
 
   setSidebarItems(items, '没有匹配的作者');
+}
+
+/**
+ * 从卡片上点作者名进来时用：左栏切到作者页，并定位到这位作者。
+ *
+ * 搜索框里正打着字的话会把他筛掉（列表里根本没有那一行），所以先清空；
+ * 「只看关注」是另一回事 —— 没关注的人不在列表里，此时只切面板不滚动，
+ * 不去动她的筛选开关。
+ */
+async function focusAuthorInSidebar(authorId) {
+  const target = String(authorId);
+
+  if (state.sideQuery) {
+    state.sideQuery = '';
+    els.sideQuery.value = '';
+  }
+
+  if (state.sidePanel === 'authors') {
+    renderAuthors(); // 面板已经开着：不重拉，只重画（顺带把 active 挪过去）
+  } else {
+    state.sidePanel = 'authors';
+    // 左栏收起着就别拉了，展开时统一补刷一次
+    if (settings.leftOpen) await loadSidePanel();
+    // 等请求期间又点了别的作者，这次就不用管了
+    if (state.sidePanel !== 'authors' || String(state.authorId) !== target) return;
+  }
+
+  scrollSidebarToAuthor(target);
 }
 
 /** 顶栏那个排序按钮：当前是否按评分分组。 */
@@ -1495,6 +1726,7 @@ function applyTagPanelVisibility() {
   els.tagIncludeWrap.hidden = !isTags || !open;
   els.onlyGroupsWrap.hidden = !isTags || !open;
   els.hidePopularWrap.hidden = !isTags || !open;
+  els.tagMinWorkWrap.hidden = !isTags || !open;
 }
 
 function renderTags() {
@@ -1652,6 +1884,14 @@ els.tagIncludeWork.addEventListener('change', () => {
   loadSidePanel();
 });
 
+// 冷门作品标签的门槛：改完要重新问服务端，过滤是在那边做的。
+// 列表条数会明显变化（12 万 → 2 万多），所以和切来源一样回到顶部。
+els.tagMinWork.addEventListener('change', () => {
+  settings.tagMinWork = Math.max(0, Number(els.tagMinWork.value) || 0);
+  saveSettings();
+  loadSidePanel();
+});
+
 els.onlyGroups.addEventListener('change', () => {
   settings.onlyGroups = els.onlyGroups.checked;
   saveSettings();
@@ -1745,6 +1985,7 @@ async function rateArtist(artistId, value) {
       body: JSON.stringify({ artist_id: String(artistId), score: next, name: author?.name ?? '' }),
     });
     if (author) author.score = data.score;
+    if (author && data.next_check_at) author.next_check_at = data.next_check_at;
     renderAuthors();
   } catch (err) {
     // 写失败就把分数退回上一次的值，别让界面显示一个没存上的分数
@@ -1844,9 +2085,19 @@ els.sideList.addEventListener('contextmenu', (event) => {
   else openAuthorMenu(authorRow.dataset.author, null, event.clientX, event.clientY);
 });
 
-/** 点标签不是立即筛选，而是把它拼进顶部搜索框（用引号包住，标签里可能有空格）。 */
+/**
+ * 点标签不是立即筛选，而是把它拼进顶部搜索框。
+ *
+ * 用 `tag:` 而不是裸词：裸词会连标题、作者一起搜，点「白 タイツ」时
+ * 标题里恰好有这几个字的作品也会被带进来。标签里有空格 / 括号 / 引号时
+ * 用引号包住，解析器会把 `tag:"..."` 当成一个词项（见 query.mjs 的 tokenize）。
+ */
 function addTagToSearch(tag) {
-  const term = `"${tag}"`;
+  const text = String(tag ?? '').trim();
+  if (!text) return;
+
+  const quoted = /[\s()"]/.test(text) ? `"${text.replace(/"/g, '')}"` : text;
+  const term = `tag:${quoted}`;
   const current = els.search.value.trim();
   const next = current ? `${current} AND ${term}` : term;
   els.search.value = next;
@@ -2026,9 +2277,10 @@ async function saveTagGroups(nextGroups) {
     toast(`有 ${data.conflicts.length} 个标签同时出现在两组，已保留在前一组`, 'err');
   }
 
-  await loadSidePanel();
-  // 组变了，搜索展开的结果也变了
+  // 组变了，搜索展开的结果也变了。列表先发，面板并发跟上 —— 两路互不依赖。
+  // 左栏收起时跳过面板请求，展开时补刷。
   reloadAll();
+  if (settings.leftOpen) await loadSidePanel();
   return data;
 }
 
@@ -2251,8 +2503,8 @@ function finishConvert(job) {
   if (job.aborted === 'error') parts.push('任务异常结束');
 
   toast(parts.join('，'), job.aborted ? 'err' : '');
-  loadSidePanel();
   reloadAll();
+  if (settings.leftOpen) loadSidePanel();
 }
 
 els.tgMembers.addEventListener('click', (event) => {
@@ -2424,42 +2676,78 @@ function buildQuery(offset) {
   return `/api/records?${params}`;
 }
 
-// 切类别时可能有旧请求还在飞：用序号作废旧结果，重置也不能被 loading 吞掉
+// 切类别时可能有旧请求还在飞：用序号作废旧结果，重置也不能被旧请求吞掉
 let gridLoadSeq = 0;
 
-async function loadPage(reset) {
-  if (state.loading && !reset) return;
+const GRID_MAX_PAGE = () => Math.max(0, Math.ceil(state.total / PAGE_SIZE) - 1);
 
+/** 绝对下标取一条记录：所在页没加载就是 null（界面先摆占位卡）。 */
+function recordAt(index) {
+  if (index < 0 || index >= state.total) return null;
+  const items = state.pages.get(Math.floor(index / PAGE_SIZE));
+  return items ? items[index % PAGE_SIZE] ?? null : null;
+}
+
+/** 已经在手里的记录（状态轮询、失效标记这些只改看得见的部分）。 */
+function* loadedRecords() {
+  for (const items of state.pages.values()) yield* items;
+}
+
+function recordByPid(pid) {
+  const key = String(pid);
+  for (const items of state.pages.values()) {
+    const hit = items.find((item) => String(item.pid) === key);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function loadGridPage(page) {
+  if (page < 0 || page > GRID_MAX_PAGE()) return;
+  if (state.pages.has(page) || state.pagesInflight.has(page)) return;
+  state.pagesInflight.add(page);
+  const seq = gridLoadSeq;
+
+  try {
+    const data = await api(buildQuery(page * PAGE_SIZE));
+    if (seq !== gridLoadSeq) return; // 期间换了筛选，这一页作废
+    state.total = data.total;
+    for (const [k, item] of data.items.entries()) item._idx = page * PAGE_SIZE + k;
+    state.pages.set(page, data.items);
+    updateCounter();
+    scheduleGridPaint(true);
+  } catch {
+    // 失败留一次自动重试：停在空白处时没有滚动事件，不重试就再也起不来了
+    setTimeout(() => {
+      if (seq === gridLoadSeq) scheduleGridPaint(true);
+    }, 1500);
+  } finally {
+    if (seq === gridLoadSeq) state.pagesInflight.delete(page);
+  }
+}
+
+/** 视口覆盖到哪几页就补哪几页，前后各多要一页当缓冲。 */
+function ensureGridPages(first, last) {
+  const from = Math.max(0, Math.floor(first / PAGE_SIZE) - 1);
+  const to = Math.min(GRID_MAX_PAGE(), Math.floor(Math.max(first, last) / PAGE_SIZE) + 1);
+  for (let page = from; page <= to; page += 1) void loadGridPage(page);
+}
+
+/** 重置整个网格：清掉缓存的页，回到第一页。 */
+async function loadPage(reset) {
   if (reset) {
-    gridLoadSeq += 1; // 让在飞的那次作废
+    gridLoadSeq += 1; // 让在飞的请求全部作废
     resetGridRender();
-    state.offset = 0;
+    state.pages.clear();
+    state.pagesInflight.clear();
     state.total = 0;
-    state.records = [];
     hoveredRecord = null; // 旧卡片已经没了，别让 L / C 指到不存在的作品
     document.querySelector('.grid-wrap').scrollTop = 0;
     // 换了筛选 / 分类，右栏那 4 个数字的口径也跟着换，立刻重算一次
     void refreshScopeStats(true);
   }
 
-  const seq = ++gridLoadSeq;
-  state.loading = true;
-
-  try {
-    const data = await api(buildQuery(state.offset));
-    if (seq !== gridLoadSeq) return; // 期间又切了类别，这页已经过期
-
-    state.total = data.total;
-    state.records.push(...data.items);
-    state.offset += data.items.length;
-
-    updateCounter();
-    scheduleGridPaint(true);
-  } catch {
-    // 加载失败保持现状：滚动到底会自动重试，不必打断已渲染的内容
-  } finally {
-    if (seq === gridLoadSeq) state.loading = false;
-  }
+  await loadGridPage(0);
 }
 
 function updateCounter() {
@@ -2475,6 +2763,10 @@ function reloadAll() {
  * 只渲染视口附近的行，用绝对定位把行摆到算好的位置上；滚动条高度按
  * 「总行数 × 每行高度」一开始就撑满，不会随着滚动一截截变长。
  *
+ * 数据是**按页稀疏缓存**的（state.pages）：视口滚到哪就直接请求那一页，
+ * 不再要求从第 0 条连续加载。所以拖到列表深处的等待只取决于「那一页的往返」，
+ * 而不是「把前面几万条全部搬完」。页还没到时先摆占位卡。
+ *
  * 行高先估后测：固定比例时估得基本准，原图比例时用已测行的均值，随着滚动
  * 逐步修正 —— 原图模式下滚动条轻微跳动是预期行为。
  *
@@ -2489,6 +2781,7 @@ const gridView = {
   layout: null,
   lastRange: '',
   frame: 0,
+  forceNext: false, // rAF 期间又来了一次「必须重画」（例如某页刚回来）
   // 换布局时记下的滚动百分比；只在新布局的第一次重画里换算成位置
   heldRatio: null,
   ratioApplied: false,
@@ -2563,12 +2856,25 @@ function makeGridRow(index) {
 
   const start = index * cols;
   for (let k = 0; k < cols; k += 1) {
-    const record = state.records[start + k];
-    if (!record) break;
-    el.appendChild(createCard(record, { eager: true }));
+    const at = start + k;
+    if (at >= state.total) break;
+    const record = recordAt(at);
+    el.appendChild(record ? createCard(record, { eager: true }) : makeSkeletonCard());
   }
 
   return el;
+}
+
+/** 还没拿到的记录先摆一张灰卡占位，数据到了由 syncGridRow 换成真卡。 */
+function makeSkeletonCard() {
+  const box = document.createElement('div');
+  box.className = 'card card-skel';
+  const [a, b] = settings.ratio === 'auto' ? [3, 4] : settings.ratio.split(':').map(Number);
+  const info = settings.overlayInfo
+    ? ''
+    : '<div class="info"><div class="bar"></div><div class="bar sub"></div></div>';
+  box.innerHTML = `<div class="frame" style="padding-top:${((b / a) * 100).toFixed(2)}%"></div>${info}`;
+  return box;
 }
 
 /** 复用的行里，记录对象可能已经因为编辑被替换过，逐张对一下。 */
@@ -2576,23 +2882,36 @@ function syncGridRow(el, index) {
   const { cols } = gridView.layout;
   const cards = [...el.children];
 
-  // 记录是分页追加的，最后一行的卡片数会变多，缺的要补上
   for (let k = 0; k < cols; k += 1) {
-    const record = state.records[index * cols + k];
-    if (!record) break;
-    if (k < cards.length) {
-      if (cards[k]._sig !== cardSignature(record)) refreshCard(cards[k], record);
-    } else {
+    const at = index * cols + k;
+    if (at >= state.total) break;
+    const record = recordAt(at);
+    const card = cards[k];
+
+    if (!record) {
+      // 页还没到：占位卡顶住位置
+      if (!card) el.appendChild(makeSkeletonCard());
+      else if (!card.classList.contains('card-skel')) el.replaceChild(makeSkeletonCard(), card);
+      continue;
+    }
+    if (!card) {
       el.appendChild(createCard(record, { eager: true }));
+    } else if (card.classList.contains('card-skel')) {
+      el.replaceChild(createCard(record, { eager: true }), card);
+    } else if (card._sig !== cardSignature(record)) {
+      refreshCard(card, record);
     }
   }
 }
 
 function scheduleGridPaint(force = false) {
+  if (force) gridView.forceNext = true;
   if (gridView.frame) return;
   gridView.frame = requestAnimationFrame(() => {
     gridView.frame = 0;
-    paintGrid(force);
+    const runForce = gridView.forceNext;
+    gridView.forceNext = false;
+    paintGrid(runForce);
   });
 }
 
@@ -2623,14 +2942,14 @@ function paintGrid(force = false) {
     gridView.skipAnchor = 3; // 含视口上方两行的实测轮次，一起跳过
   }
 
-  if (state.total === 0 && state.records.length === 0) {
+  if (state.total === 0) {
     els.grid.innerHTML = '<div class="empty">这个筛选条件下没有作品。</div>';
     els.grid.style.height = 'auto';
     return;
   }
 
   const { cols, gap, pad } = gridView.layout;
-  const rowCount = Math.max(1, Math.ceil(Math.max(state.total, state.records.length) / cols));
+  const rowCount = Math.max(1, Math.ceil(state.total / cols));
 
   // 上一次可能是空结果，占位提示要清掉
   els.grid.querySelector('.empty')?.remove();
@@ -2662,17 +2981,15 @@ function paintGrid(force = false) {
   const start = Math.max(0, first - 2);
   const end = Math.min(rowCount, last + 3);
 
-  const loadedRows = Math.ceil(state.records.length / cols);
-  const sig = `${start}:${end}:${loadedRows}:${rowCount}`;
+  const sig = `${start}:${end}:${rowCount}`;
 
-  if (!force && sig === gridView.lastRange) {
-    // 范围没变也要看看要不要继续加载
-    if (state.offset < state.total && !state.loading && end >= loadedRows - 1) loadPage(false);
-    return;
-  }
+  if (!force && sig === gridView.lastRange) return;
   gridView.lastRange = sig;
 
-  for (let i = start; i < end && i < loadedRows; i += 1) {
+  // 视口覆盖到的页就地拉，前后各一页缓冲；不用等前面的页全部搬完
+  ensureGridPages(start * cols, Math.min(state.total, end * cols) - 1);
+
+  for (let i = start; i < end; i += 1) {
     let el = gridView.rows.get(i);
     if (!el) {
       el = makeGridRow(i);
@@ -2689,7 +3006,7 @@ function paintGrid(force = false) {
     if (i >= start && i < end) continue;
     el.remove();
     if (i < start - 10 || i >= end + 10) {
-      for (const card of el.querySelectorAll('.card')) forgetCard(card);
+      for (const card of el.querySelectorAll('.card:not(.card-skel)')) forgetCard(card);
       gridView.rows.delete(i);
     }
   }
@@ -2697,12 +3014,12 @@ function paintGrid(force = false) {
   els.grid.style.height = `${pad * 2 + prefix[rowCount] - gap}px`;
   wrap.dispatchEvent(new Event('scroll'));
 
-  // 新挂上来的行量一下真实高度
+  // 新挂上来的行量一下真实高度；还挂着占位卡的行先不量，免得把估值带歪
   let measured = false;
-  for (let i = start; i < end && i < loadedRows; i += 1) {
+  for (let i = start; i < end; i += 1) {
     if (gridView.heights.has(i)) continue;
     const el = gridView.rows.get(i);
-    if (!el) continue;
+    if (!el || el.querySelector('.card-skel')) continue;
     const height = el.offsetHeight;
     if (height > 0) {
       gridView.heights.set(i, height);
@@ -2739,8 +3056,6 @@ function paintGrid(force = false) {
   }
 
   settleHeldRatio(wrap);
-
-  if (state.offset < state.total && !state.loading && end >= loadedRows - 1) loadPage(false);
 }
 
 /**
@@ -3457,7 +3772,8 @@ function renderCardInner(card, record) {
     authorEl.addEventListener('click', (event) => {
       event.stopPropagation(); // 别顺带打开大图
       state.authorId = record.author_id;
-      renderAuthors();
+      // 左栏跟着切到作者页，并把这一位滚到可视区中间（用户 2026-12-04 要求）
+      void focusAuthorInSidebar(record.author_id);
       reloadAll();
     });
   }
@@ -3563,6 +3879,9 @@ let pollTimer = null;
 let fastTimer = null;
 let fastBusy = false;
 let idleTicks = 0;
+// 上一次轮询看到的在飞任务数。页数账靠「从有到无」这一次跳变触发重算，
+// 不再跟着 1 秒轮询每秒扫一遍全库。
+let queueInFlightLast = 0;
 // 后端重启期间轮询会失败，这里退避重试，服务回来后自动接上（不用重开窗口）
 let pollRetry = 0;
 let pollRetryTimer = null;
@@ -3621,7 +3940,7 @@ function applyUnavailable(pids) {
   if (!Array.isArray(pids) || pids.length === 0) return;
 
   for (const pid of pids) {
-    const record = state.records.find((item) => String(item.pid) === String(pid));
+    const record = recordByPid(pid);
     if (!record || record.status === 'unavailable') continue;
 
     record.status = 'unavailable';
@@ -3631,8 +3950,13 @@ function applyUnavailable(pids) {
   }
 }
 
-/** 静态图 / 动图的整体占用（下载管理里那几行）。统计要 stat 上万个文件，服务端有 30 秒缓存。 */
+/** 静态图 / 动图的整体占用（存储空间里那几行）。统计要 stat 上万个文件，服务端有 30 秒缓存。 */
 let mediaStatsAt = 0;
+let lastMediaStats = null;
+
+/** 行尾那枚清除图标：垃圾桶，和详情页删媒体的图标一致。 */
+const TRASH_ICON =
+  '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M6.2 1.5h3.6l.6 1.3H13v1.4H3V2.8h2.6l.6-1.3zM4.2 4.8h7.6l-.5 8.3a1.2 1.2 0 0 1-1.2 1.1H5.9a1.2 1.2 0 0 1-1.2-1.1l-.5-8.3zM6.4 6.3v6.2h1V6.3h-1zm2.2 0v6.2h1V6.3h-1z"/></svg>';
 
 async function refreshMediaStats(force = false) {
   if (!force && Date.now() - mediaStatsAt < 30000) return;
@@ -3640,35 +3964,215 @@ async function refreshMediaStats(force = false) {
 
   try {
     const stats = await api('/api/media/stats');
+    lastMediaStats = stats;
     els.dlMedia.hidden = false;
 
-    // 静态图（按页）和动图（按作品：zip + 视频）分开列，合在一起算平均体积没有意义
     const still = stats.static ?? {};
     const animated = stats.ugoira ?? {};
-    const savings = still.savings === null || still.savings === undefined ? '' : ` · 省 ${still.savings}%`;
-    const row = (label, value, warn = false) =>
-      `<div class="dl-media-row${warn ? ' warn' : ''}"><span>${label}</span><b>${value}</b></div>`;
+
+    const ugoiraBytes = animated.zips?.bytes ?? 0;
+    const videoBytes = animated.videos?.bytes ?? 0;
+    const thumbBytes = stats.thumbs?.bytes ?? 0;
+    const novelBytes = stats.novels?.bytes ?? 0;
+    const db = stats.database ?? {};
+
+    /* 堆叠条：分段顺序和下面的行完全一致，颜色在各行行首再点一次。
+     * 段宽用 flex 按字节数分，几十 MB 的小说会细成一条缝 —— 给个 2px 下限别让它消失。 */
+    const segs = [
+      { name: '插画原图', bytes: still.originals?.bytes ?? 0, color: 'var(--seg-orig)' },
+      { name: '插画压缩', bytes: still.compressed?.bytes ?? 0, color: 'var(--seg-avif)' },
+      { name: '动图原图', bytes: ugoiraBytes, color: 'var(--seg-ugoira)' },
+      { name: '动图压缩', bytes: videoBytes, color: 'var(--seg-video)' },
+      { name: '小说', bytes: novelBytes, color: 'var(--seg-novel)' },
+      { name: '缩略图', bytes: thumbBytes, color: 'var(--seg-thumb)' },
+      { name: '数据库', bytes: db.bytes ?? 0, color: 'var(--seg-db)' },
+    ];
+    const total = segs.reduce((acc, seg) => acc + seg.bytes, 0);
+    els.dlMediaTotal.textContent = total > 0 ? `共 ${formatBytes(total)}` : '';
+
+    const bar =
+      total > 0
+        ? '<div class="dl-media-bar">' +
+          segs
+            .filter((seg) => seg.bytes > 0)
+            .map(
+              (seg) =>
+                `<i style="flex:${seg.bytes} 0 0;background:${seg.color}" title="${seg.name} ${formatBytes(seg.bytes)}"></i>`,
+            )
+            .join('') +
+          '</div>'
+        : '';
+
+    /* 表格样的一行：色点 / 名称 / 文件数 / 压缩率 / 总大小 / 操作。
+     * 列宽写在 CSS 的 grid-template-columns 里，所有行共用同一套 —— 这是「对齐」的唯一来源；
+     * 列标题不显示，靠名字自己说明。 */
+    const num = (value) => Number(value || 0).toLocaleString('zh-CN');
+
+    /* 压缩率：压缩后 ÷ 原始，一位小数。样本没覆盖到全部压缩档就加 ~ ——
+     * 原图那行的数字是「磁盘上还剩几张」，清完原图会掉到 0，拿它当判据就不准了，
+     * 所以按「量过的样本」和「压缩档总数」比。 */
+    const ratioOf = (ratio, sample, total) => {
+      if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return '';
+      return `${sample === total ? '' : '~'}${(ratio * 100).toFixed(1)}%`;
+    };
+
+    const row = ({ name, files, ratio = '', size, act = '', color = '', title = '', dim = false }) =>
+      `<div class="dl-media-row${dim ? ' dim' : ''}"${title ? ` title="${title}"` : ''}>` +
+      (color
+        ? `<i class="dl-media-dot" style="background:${color}"></i>`
+        : '<i class="dl-media-dot blank"></i>') +
+      `<span class="dl-name">${name}</span>` +
+      `<span class="dl-num dl-ratio">${ratio}</span>` +
+      `<span class="dl-num">${files}</span>` +
+      `<span class="dl-num">${size}</span>` +
+      `<span class="dl-media-act">${act}</span></div>`;
+    const clean = (kind, title, enabled) =>
+      `<button class="dl-media-clean" data-clean="${kind}" title="${title}"${enabled ? '' : ' disabled'}>${TRASH_ICON}</button>`;
+    // 分区标题；split 在标题上方画分隔线（第一个分区不需要）
+    const sub = (name, split = false) =>
+      `<div class="dl-media-sub${split ? ' split' : ''}">${name}</div>`;
+
+    const origPages = still.originals?.pages ?? 0;
+    const compressedPages = still.compressed?.pages ?? 0;
+    const zipFiles = animated.zips?.files ?? 0;
+    const videoFiles = animated.videos?.files ?? 0;
+    const cleanedStill = still.cleanedOriginals ?? { pages: 0, bytes: 0 };
+    const cleanedAnimated = animated.cleanedOriginals ?? { files: 0, bytes: 0 };
+    const cleanedStillEst = Number(cleanedStill.estimatedPages) > 0;
+    const cleanedAnimatedEst = Number(cleanedAnimated.estimatedFiles) > 0;
+    const dbTitle =
+      `data/PERView.db（含 WAL / SHM 三个文件）` +
+      (db.pages
+        ? `；共 ${db.pages} 页，空闲页 ${db.freePages ?? 0}` +
+          (db.freePages ? '，VACUUM 能把这些空页还回来' : '，VACUUM 现在回收不到东西')
+        : '');
 
     const lines = [
-      '<div class="dl-media-sub">静态图</div>',
-      row('原图', `${still.originals?.pages ?? 0} 页 · ${formatBytes(still.originals?.bytes ?? 0)}`),
-      row(
-        '压缩',
-        `${still.compressed?.pages ?? 0} 页 · ${formatBytes(still.compressed?.bytes ?? 0)}${savings}`,
-      ),
-      row('缺原图', `${still.missingOriginals ?? 0} 页`, Boolean(still.missingOriginals)),
-      row('缺压缩', `${still.missingCompressed ?? 0} 页`, Boolean(still.missingCompressed)),
-      '<div class="dl-media-sub">动图</div>',
-      row('zip', `${animated.zips?.files ?? 0} 个 · ${formatBytes(animated.zips?.bytes ?? 0)}`),
-      row('视频', `${animated.videos?.files ?? 0} 个 · ${formatBytes(animated.videos?.bytes ?? 0)}`),
+      bar,
+      sub('插画·漫画'),
+      // 原始档在前、派生档在后：动图那组也照这个顺序、也用同一组名字
+      row({
+        name: '原图',
+        files: num(origPages),
+        size: formatBytes(still.originals?.bytes ?? 0),
+        color: 'var(--seg-orig)',
+        act: clean('cleanup', '删除「已有压缩版」的页的原图，压缩版保留，无法撤销', origPages > 0),
+        title: '磁盘上现存的原图。压缩率用的是下载时记进库的大小，清掉也不会让比例失真',
+      }),
+      // 已清理的那批：没有色点（它不占地方、也不进堆叠条），只说明当初扔掉了多少。
+      // 数字压暗一档：它已经不是现存占用，别和上面那行抢注意力。
+      // 还没全部量过精确大小时，总量按已量样本的压缩率反推，前面加 ~ 说明是估算
+      row({
+        name: '已清理的原图',
+        files: num(cleanedStill.pages ?? 0),
+        size: `${cleanedStillEst ? '~' : ''}${formatBytes(cleanedStill.bytes ?? 0)}`,
+        dim: true,
+        title:
+          '这些页的原图下载过、压缩后清掉了；体积是当初扔掉的量' +
+          (cleanedStillEst
+            ? `。其中 ${num(cleanedStill.estimatedPages)} 页还没量过精确大小，按已量过的平均压缩率估算 —— 跑完「补原图大小」后会变成精确值`
+            : ''),
+      }),
+      row({
+        name: '压缩',
+        files: num(compressedPages),
+        ratio: ratioOf(still.ratio, still.ratioPages ?? 0, compressedPages),
+        size: formatBytes(still.compressed?.bytes ?? 0),
+        color: 'var(--seg-avif)',
+        title:
+          still.ratio === null || still.ratio === undefined
+            ? ''
+            : `压缩后占原图的 ${(still.ratio * 100).toFixed(1)}%，基于 ${still.ratioPages ?? 0} 页记录下来的原图大小`,
+      }),
+      sub('动图', true),
+      row({
+        name: '原图',
+        files: num(zipFiles),
+        size: formatBytes(ugoiraBytes),
+        color: 'var(--seg-ugoira)',
+        act: clean('cleanup-ugoira', '删除「已经有视频」的动图 zip，视频保留、照样能看，无法撤销', zipFiles > 0),
+      }),
+      row({
+        name: '已清理的原图',
+        files: num(cleanedAnimated.files ?? 0),
+        size: `${cleanedAnimatedEst ? '~' : ''}${formatBytes(cleanedAnimated.bytes ?? 0)}`,
+        dim: true,
+        title:
+          '这些作品的 zip 已经清掉了；体积是当初那包 zip 的大小' +
+          (cleanedAnimatedEst
+            ? `。其中 ${num(cleanedAnimated.estimatedFiles)} 包还没记过大小，按已有 zip 与视频的比例估算`
+            : ''),
+      }),
+      row({
+        name: '压缩',
+        files: num(videoFiles),
+        ratio: ratioOf(animated.ratio, animated.ratioPages ?? 0, videoFiles),
+        size: formatBytes(videoBytes),
+        color: 'var(--seg-video)',
+        title:
+          animated.ratio === null || animated.ratio === undefined
+            ? ''
+            : `压缩后占原图的 ${(animated.ratio * 100).toFixed(1)}%，基于 ${animated.ratioPages ?? 0} 组已编码的动图`,
+      }),
+      sub('小说', true),
+      row({
+        name: '文本',
+        files: num(stats.novels?.files ?? 0),
+        size: formatBytes(novelBytes),
+        color: 'var(--seg-novel)',
+      }),
+      // 缩略图与数据库不归上面任何一类：缩略图是跨分类的派生档，库是元数据本身
+      sub('其他', true),
+      row({
+        name: '缩略图',
+        files: num(stats.thumbs?.files ?? 0),
+        size: formatBytes(thumbBytes),
+        color: 'var(--seg-thumb)',
+        title: '作品缩略图与动图海报，删掉会在浏览时按需重建；作者头像缓存不算在这里',
+      }),
+      row({
+        name: '数据库',
+        // files 是后加的字段：老后端没这个值就先留空，别在格子里写个 0
+        files: db.files ? num(db.files) : '',
+        size: formatBytes(db.bytes ?? 0),
+        color: 'var(--seg-db)',
+        title: dbTitle,
+      }),
     ];
+
+    /* 未收藏作品：抓作者带回来、后来没收藏的那些，整件作品的本地文件都可以清掉。
+     * 它是上面几行的子集，所以不进堆叠条、也不带色点，单独成「可清理项」一节。 */
+    const orphan = stats.unbookmarked;
+    if (orphan) {
+      lines.push(
+        sub('可清理项', true),
+        row({
+          name: '未收藏的作品',
+          // files 是后加的字段：老后端没这个值就先留空，别在格子里写个 0
+          files: orphan.files ? num(orphan.files) : '',
+          size: formatBytes(orphan.bytes ?? 0),
+          act: clean(
+            'cleanup-unbookmarked',
+            '删除这些作品的本地文件：原图、压缩版、缩略图、动图包与视频、小说文本，无法撤销',
+            (orphan.works ?? 0) > 0,
+          ),
+          title: `${orphan.works ?? 0} 件作品 / ${orphan.pages ?? 0} 页，按作品整件删（含缩略图、动图包与视频、小说文本）`,
+        }),
+      );
+    }
+
     els.dlMedia.innerHTML = lines.join('');
+
+    // 缺口数字跟着「补齐」按钮走：它们才是那颗按钮要处理的对象
+    els.dlBackfill.textContent = `补齐原图 ${still.missingOriginals ?? 0}`;
+    els.dlCompressAll.textContent = `补齐压缩 ${still.missingCompressed ?? 0}`;
+    updateOrigSizesTitle();
   } catch {
     // 统计失败不影响下载面板本身
   }
 }
 
-/** 右栏的动图区块：多少已编码、还有多少等着编。进度在「编码队列」里看。 */
+/** 右栏的动图区块：一件都没有时按钮藏掉，剩下多少待编码写在 tooltip 里。 */
 let lastUgoiraJob = null;
 
 function renderUgoiraPanel(info) {
@@ -3676,19 +4180,86 @@ function renderUgoiraPanel(info) {
   const job = info.job ?? {};
   lastUgoiraJob = job;
 
-  els.dlUgoira.hidden = info.total === 0;
-  els.dlUgoiraMeta.textContent =
-    `${info.encoded} / ${info.total} 已编码` + (info.pending > 0 ? ` · 待编码 ${info.pending}` : '');
+  // 一件动图都没有时这颗按钮也没意义，跟着藏掉（grid 会自动把后面的往前顶）
+  els.dlUgoiraAll.hidden = info.total === 0;
   els.dlUgoiraAll.disabled = Boolean(job.running) || info.pending === 0;
+  els.dlUgoiraAll.title =
+    info.pending > 0
+      ? `把还没编码的 ${info.pending} 个动图包（zip）逐个转成 AV1/MP4`
+      : '动图都已经编码过了';
 }
 
-/** 右栏的媒体维护区块：补原图 / 补压缩 / 清原图 / 清 zip 共用一条进度。 */
+// 上一轮轮询看到的校验状态：点按钮时用它区分「刚开始」和「本来就在跑」
+let verifyRunning = false;
+
+/**
+ * 媒体维护里的「校验文件」（原在下载按钮那排）。
+ *
+ * 一轮要跑半个多小时，所以按钮一直锁着、进度写在下方的状态行里；
+ * 跑完保留一行结果，坏文件数不清零，看一眼就知道上一轮有没有揪出东西。
+ */
+function renderVerifyState(v) {
+  const running = Boolean(v?.running);
+  const checked = Number(v?.checked) || 0;
+  const total = Number(v?.total) || 0;
+  const broken = Array.isArray(v?.broken) ? v.broken.length : 0;
+
+  verifyRunning = running;
+  els.dlVerify.disabled = running;
+
+  let text = '';
+  if (running) {
+    const percent = total > 0 ? Math.round((checked / total) * 100) : 0;
+    text = `校验中 ${checked}/${total}（${percent}%）` + (broken > 0 ? ` · 已发现 ${broken} 个坏文件` : '');
+  } else if (v?.finishedAt) {
+    text = `上次校验：检查 ${checked} 个文件，坏 ${broken} 个`;
+  }
+
+  els.dlVerifyStatus.hidden = !text;
+  els.dlVerifyStatus.textContent = text;
+  els.dlVerifyStatus.classList.toggle('bad', !running && broken > 0);
+}
+
+/** 右栏的媒体维护区块：补原图 / 补压缩 / 清原图 / 清动图包 / 清未收藏共用一条进度。 */
 const MAINT_LABELS = {
   backfill: '补齐原图',
   compress: '补齐压缩',
   cleanup: '清理原图',
-  'cleanup-ugoira': '清理 zip',
+  'cleanup-ugoira': '清理动图包',
+  'cleanup-unbookmarked': '清理未收藏',
+  'backfill-orig-sizes': '补原图大小',
 };
+
+/**
+ * 「补原图大小」按钮的 tooltip：进度写在这里，因为按钮跑着的时候是锁住的，
+ * 而 disabled 的按钮在 Chrome 里不弹鼠标事件、自带 title 也不会显示 ——
+ * 所以 title 挂在外面那层 wrapper 上，锁着也能看到进度。
+ */
+let lastOrigSizesJob = null;
+
+function updateOrigSizesTitle() {
+  const base = '给「下过原图、压完又清掉」的页补录原图大小：只问大小不下载，随时可停、停了再点接着来';
+  const lines = [];
+  const job = lastOrigSizesJob;
+  if (job && (job.running || Number(job.total) > 0)) {
+    const done = Number(job.done) || 0;
+    const failed = Number(job.failed) || 0;
+    const total = Number(job.total) || 0;
+    if (job.running) {
+      const percent = total > 0 ? Math.round(((done + failed) / total) * 100) : 0;
+      lines.push(`进行中 ${done + failed}/${total}（${percent}%）`);
+    } else {
+      lines.push(`上次：完成 ${done}，失败 ${failed}`);
+    }
+    if (job.current) lines.push(job.current);
+  }
+  // 还差多少页没量过 —— 服务端按「有文件、库里没大小」现算，和按钮的目标一致
+  const missing = Number(lastMediaStats?.static?.missingSizes);
+  if (Number.isFinite(missing) && missing > 0) {
+    lines.push(`还剩 ${missing.toLocaleString('zh-CN')} 页没量过大小`);
+  }
+  els.dlOrigSizesWrap.title = lines.length > 0 ? `${lines.join('；')}。\n${base}` : base;
+}
 
 function renderMaintPanel(job) {
   if (!job) return;
@@ -3697,14 +4268,26 @@ function renderMaintPanel(job) {
 
   els.dlBackfill.disabled = busy;
   els.dlCompressAll.disabled = busy;
-  els.dlCleanup.disabled = busy;
-  els.dlCleanupUgoira.disabled = busy;
+  els.dlOrigSizes.disabled = busy;
+  // 别的维护任务在跑时也保留这一颗的上次进度，不要被它们的进度覆盖掉
+  if (job.kind === 'backfill-orig-sizes') lastOrigSizesJob = job;
+  updateOrigSizesTitle();
+  // 存储空间里那几枚清除按钮也归这条任务管：跑着的时候整块压暗、点不动。
+  // 用类名而不是逐个 disabled —— 行是 refreshMediaStats 重画的，逐个数会把状态记住
+  els.dlMedia.classList.toggle('busy', busy);
   els.dlMaintActions.hidden = !busy;
   els.dlMaintStatus.hidden = !busy && !Number(job.total);
   if (els.dlMaintStatus.hidden) return;
 
-  // 字节数的含义按任务不同：补原图是下载、补压缩是产出、清理是省出来的空间
-  const bytesLabel = job.kind === 'backfill' ? '下载 ' : job.kind === 'compress' ? '输出 ' : '省出 ';
+  // 字节数的含义按任务不同：补原图是下载、补压缩是产出、补大小是量到、清理是省出来的空间
+  const bytesLabel =
+    job.kind === 'backfill'
+      ? '下载 '
+      : job.kind === 'compress'
+        ? '输出 '
+        : job.kind === 'backfill-orig-sizes'
+          ? '量到 '
+          : '省出 ';
   const bytes = job.bytes ? ` · ${bytesLabel}${formatBytes(job.bytes)}` : '';
 
   if (busy) {
@@ -3797,7 +4380,7 @@ function handleEncodeDone(list) {
 }
 
 function hotUpdateEncodedCard({ kind, pid }) {
-  const record = state.records.find((item) => String(item.pid) === String(pid));
+  const record = recordByPid(pid);
   if (!record) return;
 
   if (kind === 'ugoira') {
@@ -3825,15 +4408,22 @@ async function pollQueue() {
       loadState()
         .then(() => {
           reloadAll();
-          loadSidePanel();
+          if (settings.leftOpen) loadSidePanel();
         })
         .catch(() => {});
     }
 
     applyQueueState(snapshot.queue);
     renderDownloadPanel(snapshot);
-    // 顶上 4 个数字的口径跟当前筛选走：跟着慢轮询一秒一算，下载时能看着数字往下减
-    void refreshScopeStats();
+    /* 页数账（/api/pagescope）不跟轮询走。
+     * 它只在「下载从忙转闲」这一刻重算一次：数字本来也只在有页落盘时才会变，
+     * 每秒扫一遍 22 万条换来的只是提前一秒跳动，代价是整条事件循环被占住。
+     * 其余时机的刷新都在事件里：筛选取变化走 loadPage(true)，同步/重载走 reloadAll，
+     * 轮询停下之前在 idleTicks 那段里再补一次。
+     */
+    const inFlight = inFlightCount(snapshot.queue);
+    if (queueInFlightLast > 0 && inFlight === 0) void refreshScopeStats(true);
+    queueInFlightLast = inFlight;
     renderUgoiraPanel(snapshot.ugoira);
     renderMaintPanel(snapshot.mediaJob);
     renderEncodePanel(snapshot.encode);
@@ -3853,12 +4443,19 @@ async function pollQueue() {
     const ugoiraBusy = Boolean(snapshot.ugoira?.job?.running);
     const encodeBusy = Boolean(snapshot.encode?.running);
     const maintBusy = Boolean(snapshot.mediaJob?.running);
-    if (converting || syncing || ugoiraBusy || encodeBusy || maintBusy) startPolling();
+    // 校验一轮半小时，也得让轮询陪着走，否则进度和按钮状态都停在开始那一刻
+    const verifyBusy = Boolean(snapshot.verify?.running);
+    if (converting || syncing || ugoiraBusy || encodeBusy || maintBusy || verifyBusy) startPolling();
 
     // 编码完成的卡片就地热刷新（快轮询里也调，这里兜一道）
     handleEncodeDone(snapshot.encode?.doneList);
     // 批量维护改了磁盘，统计缓存要强制刷一次
-    if (maintWasRunning && !maintBusy) void refreshMediaStats(true);
+    if (maintWasRunning && !maintBusy) {
+      void refreshMediaStats(true);
+      // 清理未收藏是整件作品删掉的：网格里那些封面已经没有文件了，
+      // 重拉一遍让它们回到「未下载」的占位，别留一堆破图
+      if (snapshot.mediaJob?.kind === 'cleanup-unbookmarked') reloadAll();
+    }
     maintWasRunning = maintBusy;
 
     // 同步刚结束：服务端已经把记录重载过，前端跟着拉一遍，别让界面停在旧数据上
@@ -3866,7 +4463,7 @@ async function pollQueue() {
       if (!snapshot.sync?.error && !snapshot.sync?.dryRun) {
         loadState().then(() => {
           reloadAll();
-          loadSidePanel();
+          if (settings.leftOpen) loadSidePanel();
         });
       }
     }
@@ -3882,7 +4479,8 @@ async function pollQueue() {
       !syncing &&
       !ugoiraBusy &&
       !encodeBusy &&
-      !maintBusy
+      !maintBusy &&
+      !verifyBusy
     ) {
       idleTicks += 1;
       if (idleTicks >= 3) {
@@ -3915,7 +4513,7 @@ function applyQueueState(snapshot) {
   const failed = new Map(snapshot.failedList ?? []);
   const activeSet = new Set((snapshot.activeList ?? (snapshot.active ? [snapshot.active] : [])).map(String));
 
-  for (const record of state.records) {
+  for (const record of loadedRecords()) {
     const pid = String(record.pid);
     const card = state.cardMap.get(pid);
     let changed = false;
@@ -3962,7 +4560,7 @@ function applyDonePages(list) {
     if (donePageSeen.has(key)) continue;
     if (donePageSeen.size > 2000) donePageSeen.clear();
 
-    const record = state.records.find((entry) => String(entry.pid) === pid);
+    const record = recordByPid(pid);
     if (!record) continue;
     // 这一页本地早就有（重下一遍、或者删了又下）：不用动界面，但得记住处理过
     if ((record.localPages ?? []).includes(page)) {
@@ -4182,7 +4780,8 @@ function queueTaskText(task) {
 /**
  * 右栏顶上那 4 个数和底下那条进度。
  *
- * 口径是「**当前筛选下**的所有作品页」—— 没加筛选时就是这个分类的全部（不是整个收藏）。
+ * 口径是「**当前筛选下**的所有作品页」—— 没加筛选时连作者抓回来、还没收藏的作品一起算，
+ * 所以那里写「全部已知作品」，不是「全部收藏」。
  * 失效 / 取消按作品记，而且是 0 页可算的，所以不掺进这条：
  * 两种单位混在一根条上，长度就不再代表任何东西了。
  */
@@ -4204,11 +4803,13 @@ function renderSummary(data, filtered) {
   els.dlBarMiss.style.width = `${total > 0 ? (missing / total) * 100 : 0}%`;
 
   const works = Number(data?.works) || 0;
-  // 不带额外筛选时口径就是这个分类（而不是「整个收藏」），名字直接写出来
-  const label = filtered
-    ? '当前筛选'
-    : '全部收藏';
+  // 不带额外筛选时口径是「库里所有作品」—— 来源都不选时池子里就有没收藏的那些
+  const label = filtered ? '当前筛选' : '全部已知作品';
   els.dlScope.textContent = `${label} · ${works} 个作品`;
+
+  // 「只下第一页」能不能点跟着这批作品走：当前筛选下都已有首张就没什么可补的
+  scopeFirstMissing = Number(data?.firstMissing) || 0;
+  updateBatchButtons();
 }
 
 /**
@@ -4238,6 +4839,26 @@ async function refreshScopeStats(force = false) {
   }
 }
 
+/**
+ * 「全部下载 / 只下第一页 / 清空」三个按钮的状态由两路数据共同决定：
+ * 一路是筛选口径（/api/pagescope 的 firstMissing），一路是队列实况（慢轮询的 queue）。
+ * 两路回来得先后不一，所以都写进变量再统一刷，避免互相把对方算的数盖掉。
+ */
+let scopeFirstMissing = 0;
+let lastQueueSnapshot = null;
+
+function updateBatchButtons() {
+  const q = lastQueueSnapshot;
+  const inFlight = q ? inFlightCount(q) : 0;
+
+  els.dlAll.disabled = inFlight > 0;
+  els.dlFirst.disabled = inFlight > 0 || scopeFirstMissing === 0;
+  els.dlFirst.title = scopeFirstMissing > 0
+    ? `当前筛选下有 ${scopeFirstMissing} 个作品还缺首张，各下第一页`
+    : '当前筛选下的作品都已有首张，暂时不用补';
+  els.dlClear.disabled = !q || (q.pending === 0 && !q.active);
+}
+
 function renderDownloadPanel(data) {
   renderGuardBanner(data.guard);
   renderPacerBanner(data.queue?.pacer);
@@ -4247,15 +4868,9 @@ function renderDownloadPanel(data) {
   const q = data.queue;
   renderQueueRows(q);
 
-  const inFlight = inFlightCount(q);
-
-  els.dlAll.disabled = inFlight > 0;
-  const anyFirstMissing = data.sources.some((s) => (s.firstMissing ?? 0) > 0);
-  els.dlFirst.disabled = inFlight > 0 || !anyFirstMissing;
-  els.dlFirst.title = anyFirstMissing
-    ? '每个作品只下载第一页，已有任意一页的作品跳过'
-    : '所有作品都已有首张，暂时不用补';
-  els.dlClear.disabled = q.pending === 0 && !q.active;
+  lastQueueSnapshot = q;
+  updateBatchButtons();
+  renderVerifyState(data.verify);
 
   els.dlSources.innerHTML = data.sources
     .map((s) => {
@@ -4263,7 +4878,7 @@ function renderDownloadPanel(data) {
       const missingPages = s.pages?.missing ?? s.missing;
       const title = `${s.label}：${s.pages?.done ?? 0}/${s.pages?.total ?? 0} 页 · ${s.done}/${s.total} 个作品`;
       const empty = missingPages === 0;
-      // 首张缺口：一个作品都没有首图时，右边那个「首页」按钮就没必要点亮
+      // 首张缺口：一个作品都没有首图时，右边那个「第一页」按钮就没必要点亮
       const noFirst = s.firstMissing ?? 0;
       return `
       <div class="dl-source-row">
@@ -4271,7 +4886,7 @@ function renderDownloadPanel(data) {
           <span>${escapeHtml(s.label)}</span>
           <span class="n">${empty ? '✓' : missingPages}</span>
         </button>
-        <button class="dl-source-first" data-source-first="${s.key}" ${noFirst === 0 ? 'disabled' : ''} title="只下载「${escapeHtml(s.label)}」里每个作品的第一页（${noFirst} 个作品还缺首张）">首页</button>
+        <button class="dl-source-first" data-source-first="${s.key}" ${noFirst === 0 ? 'disabled' : ''} title="只下载「${escapeHtml(s.label)}」里每个作品的第一页（${noFirst} 个作品还缺首张）">第一页<span class="n">${noFirst}</span></button>
       </div>`;
     })
     .join('');
@@ -4298,7 +4913,7 @@ els.dlAll.addEventListener('click', async () => {
 });
 
 /**
- * 批量「只下首页」：source 为空表示所有来源。
+ * 批量「只下第一页」：source 为空表示所有来源。
  *
  * 服务端按 mode=first 只给「一张图都还没有」的作品排队，已经下过首张的直接跳过，
  * 所以重复点也不会白跑。
@@ -4324,9 +4939,10 @@ async function enqueueFirstPages(source, btn) {
 els.dlFirst.addEventListener('click', () => enqueueFirstPages(null, els.dlFirst));
 
 /**
- * 媒体维护：补齐原图 / 补齐压缩 / 清理原图 / 清理动图 zip。
+ * 媒体维护任务：补齐原图 / 补齐压缩（按钮在「媒体维护」），
+ * 清理原图 / 清理动图包 / 清理未收藏（按钮是「存储空间」每行行尾那枚图标）。
  *
- * 跑着的时候四个按钮全锁住，停止走下面那个「停止维护」——
+ * 同一时间只跑一个，跑着的时候按钮全锁住，停止走「媒体维护」下面的「停止维护」——
  * 批量任务可能几千页，没有停止入口等于绑架。
  */
 const MAINT_ENDPOINTS = {
@@ -4334,16 +4950,32 @@ const MAINT_ENDPOINTS = {
   compress: '/api/media/compress-all',
   cleanup: '/api/media/cleanup',
   'cleanup-ugoira': '/api/media/cleanup-ugoira',
+  'cleanup-unbookmarked': '/api/media/cleanup-unbookmarked',
+  'backfill-orig-sizes': '/api/media/backfill-orig-sizes',
 };
 
 const MAINT_CONFIRMS = {
   cleanup: '将删除所有「已有压缩版」的页的原图（压缩版保留），无法撤销。确定继续？',
   compress: '把所有「有原图、没压缩」的页按配置画质压成 AVIF？压缩要占一段 CPU。',
   'cleanup-ugoira': '将删除所有「已经有视频」的动图 zip（视频保留，作品照样能看），无法撤销。确定继续？',
+  'backfill-orig-sizes':
+    '去 pixiv 逐页问「这张原图多大」？只发 HEAD 请求、不下载正文，按图片限速的节奏走，两万多页要跑很久。\n随时可以停，量到的会写进库，下次再点接着量剩下的。',
 };
 
+/** 清理未收藏是唯一一个「按作品整个删」的动作，确认框里得把件数和体积说清楚。 */
+function unbookmarkedConfirm() {
+  const orphan = lastMediaStats?.unbookmarked;
+  if (!orphan || !orphan.works) return '没有可清理的未收藏作品。';
+  return (
+    `将删除 ${orphan.works} 件未收藏作品的本地文件：` +
+    `${orphan.pages} 页原图与压缩版、缩略图、动图包与视频、小说文本，共 ${formatBytes(orphan.bytes)}。\n` +
+    '这些作品在画廊里会变回「未下载」，需要时重新下载即可。无法撤销，确定继续？'
+  );
+}
+
 async function startMaintenance(kind) {
-  const confirmText = MAINT_CONFIRMS[kind];
+  const confirmText =
+    kind === 'cleanup-unbookmarked' ? unbookmarkedConfirm() : MAINT_CONFIRMS[kind];
   if (confirmText && !window.confirm(confirmText)) return;
 
   try {
@@ -4362,8 +4994,15 @@ async function startMaintenance(kind) {
 
 els.dlBackfill.addEventListener('click', () => void startMaintenance('backfill'));
 els.dlCompressAll.addEventListener('click', () => void startMaintenance('compress'));
-els.dlCleanup.addEventListener('click', () => void startMaintenance('cleanup'));
-els.dlCleanupUgoira.addEventListener('click', () => void startMaintenance('cleanup-ugoira'));
+els.dlOrigSizes.addEventListener('click', () => void startMaintenance('backfill-orig-sizes'));
+
+// 存储空间每行那枚清除按钮：动作写在按钮自己的 data-clean 上，
+// 行会随统计重画，所以用委托而不是逐颗绑
+els.dlMedia.addEventListener('click', (event) => {
+  const btn = event.target.closest('.dl-media-clean');
+  if (!btn || btn.disabled) return;
+  void startMaintenance(btn.dataset.clean);
+});
 
 els.dlMaintStop.addEventListener('click', async () => {
   // 补齐原图跑在下载队列里，其余三种在媒体任务里；两个都发，谁在跑谁停
@@ -4418,9 +5057,12 @@ els.dlClear.addEventListener('click', async () => {
 });
 
 els.dlVerify.addEventListener('click', async () => {
+  const already = verifyRunning;
+  // 锁按钮只是防连点，真正的进度与解锁由 renderVerifyState 按轮询结果写
   els.dlVerify.disabled = true;
   try {
     await api('/api/verify', { method: 'POST' });
+    toast(already ? '校验正在进行中' : '开始校验文件，这一轮可能要跑半小时');
     startPolling();
   } catch (err) {
     els.dlVerify.disabled = false;
@@ -4428,7 +5070,7 @@ els.dlVerify.addEventListener('click', async () => {
 });
 
 els.dlSources.addEventListener('click', async (event) => {
-  // 每行右边那个「首页」小按钮：只补这个来源的首张
+  // 每行右边那个「第一页」小按钮：只补这个来源的首张
   const firstBtn = event.target.closest('button[data-source-first]');
   if (firstBtn) {
     await enqueueFirstPages(firstBtn.dataset.sourceFirst, firstBtn);
@@ -4866,7 +5508,9 @@ function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  // 存储空间那一列一张就是几个 G，只报到 MB 会变成「3463.6 MB」这种数字，读起来比对齐还费劲
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
 
 async function renderMediaBox(record, page) {
@@ -5589,12 +6233,16 @@ function stopStageVideo() {
  * 所以翻页时直接跳过它们。
  */
 function neighborRecord(delta) {
-  const start = state.records.indexOf(lb.record);
-  if (start < 0) return null;
+  const start = Number(lb.record?._idx);
+  if (!Number.isInteger(start)) return null;
 
-  for (let i = start + delta; i >= 0 && i < state.records.length; i += delta) {
-    const candidate = state.records[i];
-    if (!candidate) continue;
+  for (let i = start + delta; i >= 0 && i < state.total; i += delta) {
+    const candidate = recordAt(i);
+    if (!candidate) {
+      // 相邻页还没拉：先把这一页要过来，按钮这一轮先按「没有」处理
+      ensureGridPages(i, i);
+      return null;
+    }
     if (candidate.status === 'unavailable') continue;
     return candidate;
   }
@@ -5920,7 +6568,49 @@ function renderBmChips() {
   els.bmTagEntry.placeholder =
     bm.tags.length >= bm.limit ? '已达上限' : '输入标签后回车';
   syncBmClouds();
+  syncBmRating();
   updateBmSaveState();
+}
+
+/** 弹窗里当前的评分；收藏标签里没有 `n/10` 就是 0 分。 */
+function bmRatingValue() {
+  for (const tag of bm.tags) {
+    const value = ratingValueOfTag(tag);
+    if (value) return value;
+  }
+  return 0;
+}
+
+/**
+ * 头部那排星星：评分依旧是收藏标签里的 `n/10`，这里只是换了输入方式 ——
+ * 点星只改 bm.tags，等按「保存」才写 pixiv。加新分会顶掉旧的，清除就是删掉那条标签。
+ */
+function setBmRating(value) {
+  const rest = bm.tags.filter((item) => !isRatingTag(item));
+  if (value > 0) {
+    if (rest.length >= bm.limit) {
+      showBmHint(`收藏标签最多 ${bm.limit} 个`, true);
+      return;
+    }
+    bm.tags = [...rest, `${value}/10`];
+  } else {
+    bm.tags = rest;
+  }
+  renderBmChips();
+}
+
+/** 只重画星星（不重建 DOM，免得正点着的时候元素被换掉）。 */
+function syncBmRating() {
+  const stars = els.bmRating?.querySelector('.stars');
+  if (stars) paintStars(stars, bmRatingValue());
+}
+
+function renderBmRating() {
+  if (!els.bmRating) return;
+  els.bmRating.innerHTML =
+    '<span class="bm-rating-label">评分</span>' +
+    starsHtml(bmRatingValue(), { pid: bm.record?.pid ?? '' });
+  bindStars(els.bmRating.querySelector('.stars'), bmRatingValue, setBmRating);
 }
 
 /** 只切换云里标签的选中样式，不重建 DOM（否则点到一半会闪）。 */
@@ -5948,27 +6638,28 @@ function renderBmWorkTags() {
 }
 
 function renderBmMine() {
+  // 评分不在这里列：头部那排星星就是它的入口，列表里再放一枚 `8/10` 只是重复。
+  // 「收藏标签」区里的评分胶囊照旧保留，那是当前分值所在。
+  const pool = bm.myTags.filter((item) => !isRatingTag(item.tag));
   const keyword = bm.filter.trim().toLowerCase();
   const list = keyword
-    ? bm.myTags.filter((item) => item.tag.toLowerCase().includes(keyword))
-    : bm.myTags;
+    ? pool.filter((item) => item.tag.toLowerCase().includes(keyword))
+    : pool;
 
   // 标签可能有几百个，先只铺前 300 个；搜索框能把范围缩小
   const shown = list.slice(0, 300);
   els.bmMineTags.innerHTML = shown
-    .map((item) => {
-      const style = ratingTagInline(ratingValueOfTag(item.tag));
-      return `<button type="button" class="bm-tag${style ? ' rating' : ''}" data-tag="${escapeHtml(
-        item.tag,
-      )}" title="${escapeHtml(item.tag)} · ${item.count} 个作品"${
-        style ? ` style="${style}"` : ''
-      }>${escapeHtml(item.tag)}<i class="bm-tag-count">${item.count}</i></button>`;
-    })
+    .map(
+      (item) =>
+        `<button type="button" class="bm-tag" data-tag="${escapeHtml(item.tag)}"` +
+        ` title="${escapeHtml(item.tag)} · ${item.count} 个作品">${escapeHtml(item.tag)}` +
+        `<i class="bm-tag-count">${item.count}</i></button>`,
+    )
     .join('');
 
   els.bmMineCount.textContent = keyword
-    ? `${list.length} / ${bm.myTags.length}`
-    : `共 ${bm.myTags.length} 个${list.length > shown.length ? ` · 显示前 ${shown.length}` : ''}`;
+    ? `${list.length} / ${pool.length}`
+    : `共 ${pool.length} 个${list.length > shown.length ? ` · 显示前 ${shown.length}` : ''}`;
   syncBmClouds();
 }
 
@@ -6081,6 +6772,7 @@ async function openBookmarkEditor(record) {
   els.bmMineCount.textContent = '读取中…';
 
   renderBmChips();
+  renderBmRating();
   renderBmWorkTags();
   els.bmMineTags.innerHTML = '';
   syncBmRestrict();
@@ -6142,8 +6834,9 @@ async function afterBookmarkSaved(record, moved) {
     // 记录已经不在当前来源里了，留在原网格上没有意义
     closeLightbox();
     closeReader();
-    await loadSidePanel();
+    // 列表先发，面板并发；两路互不依赖，没必要排队
     reloadAll();
+    if (settings.leftOpen) await loadSidePanel();
     return;
   }
 
@@ -6151,7 +6844,8 @@ async function afterBookmarkSaved(record, moved) {
   if (card) refreshCard(card, record);
   if (lb.record === record) renderInfoPanel(record);
   if (!els.reader.hidden && readerRecord === record) renderReaderTags(record);
-  await loadSidePanel();
+  // 标签计数变了，左栏跟着刷新；静默模式免得刚编辑完就跳回列表顶部
+  if (settings.leftOpen) await loadSidePanel({ silent: true });
 }
 
 async function saveBookmarkEdit() {
@@ -6635,6 +7329,14 @@ const FIELD_GROUPS = [
     ],
   },
   {
+    group: '标签',
+    items: [
+      ['tag:原神', '只在标签里找（作品标签 + 收藏标签）'],
+      ['tag:"白 タイツ"', '标签含空格时用引号'],
+      ['-tag:原神', '排除标签里含这个词的作品'],
+    ],
+  },
+  {
     group: '属性',
     items: [
       ['is:ai', 'AI 生成（aiType=2）'],
@@ -6880,8 +7582,11 @@ els.btnLeft.addEventListener('click', () => {
   // 侧栏只是改变了网格宽度，列数和行位置交给 ResizeObserver 里的 paintGrid 处理；
   // 这里不要整块重置，否则会先清空行、滚动范围短暂消失，滚动位置就回顶部了。
   applySettings({ rerender: false });
-  // 栏刚打开且还没加载过，才去拉作者/标签（连带头像）
-  if (settings.leftOpen && state.authors.length === 0 && state.tags.length === 0) loadSidePanel();
+  // 左栏收起期间不跟着筛选去拉标签 / 作者，所以展开时补一次。
+  // 手里已经有列表就走静默刷新：先照着旧的画，请求回来再换，不白屏也不跳顶。
+  if (settings.leftOpen) {
+    loadSidePanel({ silent: state.tags.length > 0 || state.authors.length > 0 });
+  }
 });
 
 els.btnRight.addEventListener('click', () => {
@@ -6893,8 +7598,9 @@ els.btnRight.addEventListener('click', () => {
 els.reload.addEventListener('click', async () => {
   state.authorId = '';
   await loadState();
-  await loadSidePanel();
+  // 列表先发、面板并发，理由同 toggleFilter；左栏收起时跳过面板
   reloadAll();
+  if (settings.leftOpen) await loadSidePanel();
 });
 
 window.addEventListener('keydown', (event) => {
@@ -7412,12 +8118,21 @@ async function loadState() {
  */
 let syncWasRunning = false;
 
+/** 同步按钮跑起来就地变「停止同步」，点它走的就是 /api/sync/stop。 */
+let syncRunning = false;
+
 function renderSync(sync, pacer) {
   if (!sync) return;
 
   const running = Boolean(sync.running);
-  els.syncStart.disabled = running;
-  els.syncStop.disabled = !running;
+  syncRunning = running;
+  // 这颗按钮不再锁死：空闲时是「同步收藏」，跑着时就是「停止同步」
+  els.syncStart.disabled = false;
+  els.syncStart.textContent = running ? '停止同步' : '同步收藏';
+  els.syncStart.classList.toggle('stop', running);
+  els.syncStart.title = running
+    ? '停下还没翻的页，当前这一页走完就停'
+    : '从 pixiv 同步收藏（增量或全量）';
   els.syncMeta.hidden = !running && !sync.finishedAt;
   els.syncBar.hidden = !running;
 
@@ -7499,7 +8214,17 @@ async function startSync() {
   }
 }
 
-els.syncStart.addEventListener('click', () => {
+els.syncStart.addEventListener('click', async () => {
+  // 跑着时这颗按钮是停止：不再弹参数窗，直接请求停下
+  if (syncRunning) {
+    try {
+      await api('/api/sync/stop', { method: 'POST' });
+      toast('已请求停止，等这一页走完');
+    } catch {
+      /* 停止失败也不必打断界面 */
+    }
+    return;
+  }
   els.syncModal.hidden = false;
 });
 
@@ -7513,15 +8238,6 @@ els.syncCancel.addEventListener('click', () => {
 
 els.syncGo.addEventListener('click', () => {
   startSync();
-});
-
-els.syncStop.addEventListener('click', async () => {
-  try {
-    await api('/api/sync/stop', { method: 'POST' });
-    toast('已请求停止，等这一页走完');
-  } catch {
-    /* 停止失败也不必打断界面 */
-  }
 });
 
 els.syncModal.addEventListener('click', (event) => {
@@ -7543,12 +8259,20 @@ document.addEventListener('keydown', (event) => {
 let artistPollTimer = null;
 let artistSettledAt = 0;
 
+/** 抓取按钮同样就地变「停止抓取」。 */
+let artistRunning = false;
+
 function renderArtistFetch(snap) {
   if (!snap) return;
   const running = Boolean(snap.running);
+  artistRunning = running;
 
-  els.artistFetchStart.disabled = running;
-  els.artistFetchStop.disabled = !running;
+  els.artistFetchStart.disabled = false;
+  els.artistFetchStart.textContent = running ? '停止抓取' : '抓取作者作品';
+  els.artistFetchStart.classList.toggle('stop', running);
+  els.artistFetchStart.title = running
+    ? '停下后面还没抓的作者，当前这位抓完就停'
+    : '抓取作者名下的全部作品（增量或全量）';
   els.artistFetchMeta.hidden = !running && !snap.finishedAt;
   els.artistFetchBar.hidden = !running;
 
@@ -7593,10 +8317,10 @@ async function pollArtistFetch() {
       clearInterval(artistPollTimer);
       artistPollTimer = null;
     }
-    // 刚结束：作者行的「库里几件」变了，重新拉一次左栏
+    // 刚结束：作者行的「库里几件」变了，重新拉一次左栏（收起时展开再补）
     if (snap.finishedAt && snap.finishedAt !== artistSettledAt) {
       artistSettledAt = snap.finishedAt;
-      if (snap.artistsDone > 0) loadSidePanel();
+      if (snap.artistsDone > 0 && settings.leftOpen) loadSidePanel({ silent: true });
     }
   }
 }
@@ -7648,7 +8372,19 @@ async function startArtistFetch() {
   }
 }
 
-els.artistFetchStart.addEventListener('click', () => void openArtistFetchDialog());
+els.artistFetchStart.addEventListener('click', async () => {
+  // 抓取中这颗按钮就是停止键
+  if (artistRunning) {
+    try {
+      await api('/api/artist-fetch/stop', { method: 'POST' });
+      toast('已请求停止，当前作者抓完这批就停');
+    } catch {
+      /* 停止失败不打断界面 */
+    }
+    return;
+  }
+  void openArtistFetchDialog();
+});
 els.afClose.addEventListener('click', () => {
   els.artistFetchModal.hidden = true;
 });
@@ -7658,15 +8394,6 @@ els.afCancel.addEventListener('click', () => {
 els.afGo.addEventListener('click', () => void startArtistFetch());
 els.artistFetchModal.addEventListener('click', (event) => {
   if (event.target === els.artistFetchModal) els.artistFetchModal.hidden = true;
-});
-
-els.artistFetchStop.addEventListener('click', async () => {
-  try {
-    await api('/api/artist-fetch/stop', { method: 'POST' });
-    toast('已请求停止，当前作者抓完这批就停');
-  } catch {
-    /* 停止失败不打断界面 */
-  }
 });
 
 document.addEventListener('keydown', (event) => {
@@ -7722,7 +8449,7 @@ function renderAutoFetch(data = {}) {
   // 自动调度跑完一轮：作者行的「库里几件」变了，重新拉一次左栏
   if (fetch && !fetch.running && fetch.finishedAt && fetch.finishedAt !== autoFetchSettledAt) {
     autoFetchSettledAt = fetch.finishedAt;
-    if (fetch.auto && fetch.artistsDone > 0) loadSidePanel();
+    if (fetch.auto && fetch.artistsDone > 0 && settings.leftOpen) loadSidePanel({ silent: true });
   }
 }
 
@@ -8049,8 +8776,12 @@ function watchServerMove(port) {
     await loadAccounts();
     // 卡片标签位要按使用次数排序，先把这个表拿到再渲染第一屏
     await loadTagUsage();
-    if (settings.leftOpen) await loadSidePanel();
-    await loadPage(true);
+    // 两路并发，而且**作品列表先发**：服务端是单线程，谁先到就先算谁。
+    // 原来的写法是「左栏开着的就等它加载完再拉列表」，首屏会白等一次标签聚合。
+    const gridBoot = loadPage(true);
+    const panelBoot = settings.leftOpen ? loadSidePanel() : null;
+    await gridBoot;
+    if (panelBoot) await panelBoot;
     await pollQueue();
     // 刷新页面时抓取可能还在跑：接上进度，别让人以为任务丢了
     void pollArtistFetch();

@@ -284,8 +284,9 @@ function compareRecord(jsonRecord, dbRecord, sourceKey) {
   const problems = [];
   const fields = new Set([...ARTWORK_FIELDS, ...BOOKMARK_FIELDS, 'id']);
   for (const field of fields) {
-    // seq 是库里的列名，内存里叫 id
-    if (field === 'seq') continue;
+    // bid 是 pixiv 的收藏记录 id —— 老 JSON 里根本没有，导入时按 record.id 兜底写入
+    // （等价于当时那条迁移的 bid = seq），所以这里没有可比对的值。
+    if (field === 'bid') continue;
     const sourceValue = field === 'id' ? jsonRecord.id : jsonRecord[field];
     const a = JSON.stringify(normalize(sourceValue));
     const b = JSON.stringify(normalize(dbRecord?.[field]));

@@ -30,6 +30,9 @@
  * 所有词项对「标题 / 作者 / pid / 作品标签 / 收藏标签」做统一的不区分大小写包含匹配。
  * 中文没有空格分词，所以一个 WORD 常常就是一整个中文短语，直接 includes 即可。
  *
+ * `tag:xxx` 是例外：只在作品标签与收藏标签里找，不碰标题 / 作者 / pid。
+ * 点左侧标签列表时生成的正是这种写法，避免标题里恰好有同名词就被带进来。
+ *
  * 标签组：词项与某个组员完全相等时，自动展开成 (a OR b OR c)，
  * 组员内部仍按上面的全文口径匹配。
  *
@@ -43,8 +46,9 @@ const KEYWORDS = new Set(['AND', 'OR', 'NOT']);
 /**
  * matchField 认识的字段名。展开标签组时要跳过这些词：
  * `type:novel` 不是标签，不该被同义词表影响。
+ * `tag` 也在这里：它自带「只查标签」的语义，组展开走另一套（见 wordNode）。
  */
-const FIELD_KEYS = new Set(['type', 'ai', 'r18', 'pages', 'ratio', 'date', 'is']);
+const FIELD_KEYS = new Set(['type', 'ai', 'r18', 'pages', 'ratio', 'date', 'is', 'tag']);
 
 /**
  * 归一化标签 → 该组全部成员。组只有 1 个成员时没有意义，直接忽略。
@@ -68,10 +72,29 @@ function buildExpander(groups) {
     }
 
     if (members.length < 2) continue;
-    for (const key of seen) map.set(key, members);
+    for (const key of seen) map.set(key, { id: group.id, members });
   }
 
   return map;
+}
+
+/**
+ * 建一个词叶子节点。
+ *
+ * 字段限定（`tag:xxx`）的 key 和值在这里就拆好存进节点。求值阶段每条记录
+ * 都会跑一遍，如果在那里再 slice / toLowerCase，就是「28 万条 × 每个词」
+ * 次无谓的字符串分配 —— 实测能把一次三词 tag 查询从几十毫秒拖到几百毫秒。
+ */
+function wordLeaf(value) {
+  const colon = value.indexOf(':');
+  if (colon > 0) {
+    const field = value.slice(0, colon);
+    if (FIELD_KEYS.has(field)) {
+      // arg 已经是 tokenize 时统一过的小写、去空格形式，求值时直接用
+      return { op: 'word', value, field, arg: value.slice(colon + 1) };
+    }
+  }
+  return { op: 'word', value, field: '', arg: '' };
 }
 
 /**
@@ -81,18 +104,38 @@ function buildExpander(groups) {
  * 「東方Project」那一组也牵进来，搜索范围会莫名其妙地变大。
  */
 function wordNode(value, expand) {
-  const leaf = { op: 'word', value };
+  const leaf = wordLeaf(value);
   if (!expand || expand.size === 0) return leaf;
 
-  const colon = value.indexOf(':');
-  if (colon > 0 && FIELD_KEYS.has(value.slice(0, colon))) return leaf;
+  // 字段限定的词默认不展开（`type:novel` 不是标签）。
+  // 例外是 `tag:`：它的值本来就是标签，命中组员时应该展开成整组，
+  // 否则点组标题生成 `tag:"代表标签"` 时只能命中代表那一个。
+  const field = leaf.field;
+  let term = value;
+  if (field) {
+    if (field !== 'tag') return leaf;
+    term = leaf.arg;
+  }
 
-  const members = expand.get(value.trim().toLowerCase());
-  if (!members) return leaf;
+  if (!term.trim()) return leaf;
+  const hit = expand.get(term.trim().toLowerCase());
+  if (!hit) return leaf;
+
+  // 标签组的 `tag:` 词不展开成十几个词 —— 那会让每个组员各扫一遍标签字典
+  // （实测三词查询从 3 个词暴涨到 18 个词，耗时翻四倍）。保留组 id，
+  // 查询时由 tag-index 给整组的 pid 并集，只算一次。
+  if (field === 'tag') {
+    return { op: 'word', value, field, arg: term, groupId: hit.id, groupTags: hit.members };
+  }
+
+  const members = hit.members;
+
+  // tag: 展开后每个成员仍要带 tag: 前缀，否则会退化成全文匹配
+  const prefix = field === 'tag' ? 'tag:' : '';
 
   let node = null;
   for (const member of members) {
-    const child = { op: 'word', value: member.toLowerCase() };
+    const child = wordLeaf(`${prefix}${member.toLowerCase()}`);
     node = node ? { op: 'or', left: node, right: child } : child;
   }
   return node;
@@ -131,7 +174,21 @@ function tokenize(text) {
 
     let j = i;
     while (j < text.length && !/[\s()"]/.test(text[j])) j += 1;
-    const raw = text.slice(i, j);
+    let raw = text.slice(i, j);
+
+    // 字段限定后面紧跟引号短语：`tag:"白 タイツ"` 必须当成**一个**词项，
+    // 否则会被拆成 `tag:` 和 `白 タイツ`，前者的值是空的，永远不匹配。
+    if (raw.endsWith(':') && text[j] === '"') {
+      let k = j + 1;
+      let buffer = '';
+      while (k < text.length && text[k] !== '"') {
+        buffer += text[k];
+        k += 1;
+      }
+      raw += buffer.trim();
+      j = k + 1;
+    }
+
     const upper = raw.toUpperCase();
 
     // 前缀减号 = 排除。注意只认词首：R-18 这种标签里的连字符不受影响。
@@ -341,6 +398,7 @@ function matchRatio(record, expr) {
  *   pages:>10 / pages:<5 / pages:2
  *   ratio:landscape|portrait|square|>1.5|<0.7
  *   date:2023 / date:2023-05 / date:>2023-01-01 / date:2020..2022
+ *   tag:xxx        只查作品标签与收藏标签（子串包含，不区分大小写）
  *   is:ai|r18|ugoira|manga|illust|novel|removed|unavailable|bookmarked
  *   is:dead|dead-image|dead-meta|dead-bare|lost（失效作品的四个细分档）
  *   is:unrated|untagged（没评分 / 没打收藏标签，左栏那两个特殊筛选就是这两条）
@@ -400,6 +458,30 @@ function matchField(key, value, record, ctx) {
     case 'date':
       return matchDate(record.published, value);
 
+    case 'tag': {
+      // 只查标签：作品标签 + 收藏标签，子串包含、不区分大小写。
+      // value 在 tokenize 时已经小写、去空格，这里不要再 String/trim/toLowerCase ——
+      // 这个分支每条记录都会走，转换一次就是「条数 × 词数」次分配。
+      const needle = value;
+      if (!needle) return false;
+
+      // 服务端有倒排索引时走索引：ctx.tagSet 返回「包含这段文字的标签」下的 pid 集合
+      // （一次请求内缓存，见 selectRecords）。每条记录只剩一次 Set.has。
+      if (typeof ctx?.tagSet === 'function') {
+        const hit = ctx.tagSet(needle);
+        if (hit) return hit.has(Number(record.pid));
+      }
+
+      // 没有索引时（自测、迁移工具）退回逐条比较
+      for (const tag of Array.isArray(record.tags) ? record.tags : []) {
+        if (String(tag ?? '').toLowerCase().includes(needle)) return true;
+      }
+      for (const tag of Array.isArray(record.bookmark_tags) ? record.bookmark_tags : []) {
+        if (String(tag ?? '').toLowerCase().includes(needle)) return true;
+      }
+      return false;
+    }
+
     case 'is':
       switch (value) {
         case 'ai':
@@ -452,28 +534,83 @@ function matchField(key, value, record, ctx) {
   }
 }
 
-function matchWord(word, record, ctx) {
-  if (!word) return true;
+function matchWord(node, record, ctx) {
+  const value = node.value;
+  if (!value) return true;
 
-  // 先尝试字段语法，再退回全文匹配
-  const colon = word.indexOf(':');
-  if (colon > 0) {
-    const handled = matchField(word.slice(0, colon), word.slice(colon + 1), record, ctx);
+  // 标签组：一次拿到整组的 pid 并集，不必逐个成员匹配
+  if (node.groupId) {
+    if (typeof ctx?.tagGroup === 'function') {
+      const set = ctx.tagGroup(node.groupId, node.groupTags);
+      if (set) return set.has(Number(record.pid));
+    }
+    // 没有组索引（自测 / 迁移工具）时退回逐个成员
+    if (Array.isArray(node.groupTags)) {
+      for (const member of node.groupTags) {
+        if (matchField('tag', String(member).toLowerCase(), record, ctx) === true) return true;
+      }
+      return false;
+    }
+  }
+
+  // 字段语法：key / value 在解析阶段就拆好了，这里不再 slice
+  if (node.field) {
+    const handled = matchField(node.field, node.arg, record, ctx);
     if (handled !== null) return handled;
   }
 
-  const fields = [
-    record.title,
-    record.author,
-    record.pid,
-    ...(Array.isArray(record.tags) ? record.tags : []),
-    ...(Array.isArray(record.bookmark_tags) ? record.bookmark_tags : []),
-  ];
+  return haystackOf(record).includes(value);
+}
 
-  for (const field of fields) {
-    if (String(field ?? '').toLowerCase().includes(word)) return true;
+/* ── 全文搜索串（haystack） ────────────────────────────────────
+ * 每条记录一份，把「标题 / 作者 / pid / 作品标签 / 收藏标签」拼成一个
+ * 已小写的串，用 \0 隔开 —— 分隔符保证词不会跨字段误匹配。
+ *
+ * 以前每次过滤都对 8 个字段各做一次 toLowerCase，20 万条就是 160 万次
+ * 字符串分配；预计算之后只剩一次 includes，实测快 4–6 倍。
+ *
+ * 用 WeakMap 而不是挂在记录对象上：
+ *   · 不污染记录，落盘 / JSON / decorate 都不用管它；
+ *   · `{ ...record }` 复制出来的新对象天然没有缓存，会自动重算（取消收藏就是这样）；
+ *   · 记录被替换或删除后自动回收。
+ *
+ * 唯一要小心的是「改了字段但对象还是同一个」：改完必须调 invalidateHaystack。
+ * 目前只有收藏标签编辑会这样（见 server.mjs 的 absorbEditResult）。
+ */
+const haystacks = new WeakMap();
+
+function buildHaystack(record) {
+  let out = '';
+
+  const push = (part) => {
+    if (part === undefined || part === null || part === '') return;
+    const text = typeof part === 'string' ? part : String(part);
+    if (!text) return;
+    out = out ? `${out}\u0000${text}` : text;
+  };
+
+  push(record.title);
+  push(record.author);
+  push(record.pid);
+  if (Array.isArray(record.tags)) for (const tag of record.tags) push(tag);
+  if (Array.isArray(record.bookmark_tags)) for (const tag of record.bookmark_tags) push(tag);
+
+  return out.toLowerCase();
+}
+
+/** 取这条记录的搜索串；没有就现算并缓存。 */
+export function haystackOf(record) {
+  let hay = haystacks.get(record);
+  if (hay === undefined) {
+    hay = buildHaystack(record);
+    haystacks.set(record, hay);
   }
-  return false;
+  return hay;
+}
+
+/** 字段改过之后调它（目前只有收藏标签编辑需要）。 */
+export function invalidateHaystack(record) {
+  haystacks.delete(record);
 }
 
 function evaluate(node, record, ctx) {
@@ -485,7 +622,7 @@ function evaluate(node, record, ctx) {
     case 'not':
       return !evaluate(node.expr, record, ctx);
     case 'word':
-      return matchWord(node.value, record, ctx);
+      return matchWord(node, record, ctx);
     default:
       return true;
   }

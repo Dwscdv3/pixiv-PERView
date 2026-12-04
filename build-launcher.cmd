@@ -17,8 +17,11 @@ if not exist "%CSC%" (
   exit /b 1
 )
 
+rem The exe icon (Explorer, taskbar, window top-left corner) is baked in at
+rem compile time: after changing brand\icon.ico you must re-run this script.
 echo Compiling launcher...
 "%CSC%" /nologo /target:winexe /optimize+ /out:PERView.exe ^
+  /win32icon:brand\icon.ico ^
   /reference:System.Windows.Forms.dll /reference:System.Drawing.dll ^
   launcher\PERView.cs
 

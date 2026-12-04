@@ -11,6 +11,16 @@
   --danger: #e06c75;
   --radius: 10px;
 
+  /* 存储空间堆叠条的分段色：一段一类文件，顺序与下面各行一致。
+     都压得比较低饱和 —— 这是背景信息，不该比图片本身还扎眼。 */
+  --seg-orig: #e0a458;
+  --seg-avif: #6aa9ff;
+  --seg-thumb: #9b8cf0;
+  --seg-ugoira: #4fb6a5;
+  --seg-video: #8fd5c8;
+  --seg-novel: #d98ac0;
+  --seg-db: #8b93a1;
+
   --side-left: 250px;
   --side-right: 286px;
   --card-w: 210px;
@@ -1253,22 +1263,114 @@ body {
 
 .dl-media[hidden] { display: none; }
 
-.dl-media-row {
+/* 标题行：左边「存储空间」，右边总量。基线对齐，数字用等宽 */
+.dl-media-head {
   display: flex;
+  align-items: baseline;
   justify-content: space-between;
   gap: 8px;
 }
 
-.dl-media-row b {
-  color: var(--text);
-  font-weight: 600;
+.dl-media-head > b {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
-.dl-media-row.warn b { color: #e0a100; }
+/* 堆叠条：一段一类文件，宽度按字节数分。段与段之间留 1px 缝，
+   否则相邻两段颜色接近时会糊成一块。太小的段给 2px 下限，别让它细到看不见 */
+.dl-media-bar {
+  display: flex;
+  gap: 1px;
+  height: 8px;
+  margin: 4px 0 6px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
 
-/* 静态图 / 动图分两段显示：区块标题统一 12px / 600，不再压成小字 */
+.dl-media-bar > i {
+  display: block;
+  min-width: 2px;
+}
+
+/* 表格样的一行：色点 / 名称 / 压缩率 / 文件数 / 总大小 / 操作。
+   列宽只在这一处定义，所有行共用同一套 grid —— 数字右边缘能对齐，全靠它。
+   三列数据都不写列标题，名字自己说明；数值一律 400 常规，只有大小用正文色。 */
+.dl-media-row {
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr) 38px 44px 54px 22px;
+  align-items: center;
+  gap: 5px;
+  /* 有按钮的行会被 22px 的按钮撑高一点：给个统一最小高度，行距才不会被按钮带得忽高忽低 */
+  min-height: 22px;
+}
+
+/* 行首色点：和堆叠条上那一段是同一个颜色，条上哪段对应下面哪一行靠它对上 */
+.dl-media-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+}
+
+/* 未收藏是上面几行的子集，不进堆叠条，占个空位保持左边缘对齐 */
+.dl-media-dot.blank { background: transparent; }
+
+.dl-name {
+  min-width: 0;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 数值列：右对齐 + 等宽数字，位数不同也能上下对齐 */
+.dl-num {
+  text-align: right;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 压缩率比体积次要一档，用注释色；空着的行留白，不画占位符 */
+.dl-ratio { color: var(--muted); }
+
+/* 已清理原图：已经不占现存空间了，整行压暗一档，别和上面那行现存文件抢注意力 */
+.dl-media-row.dim { opacity: .55; }
+
+.dl-media-act {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* 行尾的清除按钮：只有一枚图标，删什么写在 tooltip 里。
+   22px 见方 —— 16px 太小，鼠标要瞄半天 */
+.dl-media-clean {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .15s, background .15s;
+}
+
+.dl-media-clean:hover:not(:disabled) { color: var(--danger); background: var(--panel-2); }
+.dl-media-clean:disabled { opacity: .28; cursor: not-allowed; }
+
+/* 媒体任务跑着的时候整块压暗：按钮是重画出来的，用类名统一锁，别逐个记状态 */
+.dl-media.busy .dl-media-clean { opacity: .28; pointer-events: none; }
+
+/* 分段标题：缩进一格（色点 6 + 间距 5），让标题和下面的名称左边缘对齐 */
 .dl-media-sub {
-  margin-top: 4px;
+  margin-top: 8px;
+  padding-left: 11px;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: .3px;
@@ -1276,6 +1378,13 @@ body {
 }
 
 .dl-media-sub:first-child { margin-top: 0; }
+
+/* 分区之间用一条细线隔开（第一个分区「插画·漫画」不画，它上面是堆叠条） */
+.dl-media-sub.split {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 0.5px solid var(--line);
+}
 
 /* 队列里一个任务一行：文字底下垫一条半透明的背景进度条，
    宽度由 JS 按 ratio 写入，下载按字节、压缩按 magick 行数 */
@@ -1348,9 +1457,52 @@ body {
   font-size: 12px;
 }
 
+/* 同步那颗按钮跑起来的样子：就地变「停止」，用失败色提醒「这一下是打断」。
+   写在 .primary 之后 —— 它带着 primary 类，同权重下靠位置压过去。 */
 .dl-actions button:hover:not(:disabled) { border-color: var(--accent); }
 .dl-actions button.primary { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
 .dl-actions button:disabled { opacity: .45; cursor: not-allowed; }
+
+.dl-actions button.stop,
+.dl-actions button.primary.stop {
+  background: rgba(224, 108, 117, .14);
+  border-color: rgba(224, 108, 117, .55);
+  color: #e8a1a7;
+}
+
+/* 同步四键排成 2×2：一行一件事 —— 开始 / 停止各占一格，读起来是两对 */
+.dl-sync {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+/* 队列标题行右边那枚「清空」：边角料按钮，只处理排队，不做强调 */
+.queue-head-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.queue-clear {
+  flex: 0 0 auto;
+  align-self: center;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.queue-clear:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }
+.queue-clear:disabled { opacity: .4; cursor: not-allowed; }
 
 /* 媒体维护四个按钮：两列等宽，别让 flex 按文字长短把格子挤得参差不齐 */
 .dl-maintain {
@@ -1366,6 +1518,15 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* 按钮的 tooltip 挂在外层 wrapper 上：disabled 的按钮不弹鼠标事件，
+   自带 title 在锁住时看不到，wrapper 能接住鼠标 */
+.dl-maintain .dl-btn-tip {
+  display: block;
+  min-width: 0;
+}
+
+.dl-maintain .dl-btn-tip > button { width: 100%; }
 
 .dl-sources {
   display: flex;
@@ -1388,10 +1549,14 @@ body {
 .dl-sources .dl-source-first {
   flex: 0 0 auto;
   justify-content: center;
-  padding: 6px 7px;
+  gap: 3px;
+  padding: 6px 6px;
   font-size: 10px;
   color: var(--muted);
 }
+
+/* 后面那个小数字是「还缺首张的作品数」，和左边那个缺页数同一套等宽数字 */
+.dl-sources .dl-source-first .n { font-size: 10px; }
 
 .dl-sources .dl-source-first:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 
@@ -1484,6 +1649,23 @@ body {
 }
 
 .card:hover { border-color: var(--accent); transform: translateY(-2px); }
+
+/* 稀疏加载的占位卡：那一页还没回来时先占住格子，数据到了就换成真卡 */
+.card.card-skel {
+  cursor: default;
+  pointer-events: none;
+  animation: card-skel-pulse 1.2s ease-in-out infinite;
+}
+
+.card.card-skel:hover { border-color: var(--line); transform: none; }
+.card.card-skel .frame { background: var(--panel-2); }
+.card.card-skel .bar { height: 9px; border-radius: 3px; background: var(--panel-2); }
+.card.card-skel .bar.sub { width: 55%; height: 8px; opacity: .7; }
+
+@keyframes card-skel-pulse {
+  0%, 100% { opacity: .6; }
+  50% { opacity: 1; }
+}
 
 /* 高度由 JS 写入的 padding-top 决定（跟随原图比例或固定比例） */
 .card .frame {
@@ -2443,15 +2625,26 @@ body.right-open .edge-right { right: var(--side-right); }
   :root { --side-left: 210px; --side-right: 250px; }
 }
 
-/* ---------- 复制结果提示 ---------- */
+/* ---------- 底部提示 ---------- */
 
-.toast {
+.toast-stack {
   position: fixed;
   z-index: 80;
   left: 50%;
   bottom: 32px;
   transform: translateX(-50%);
-  max-width: min(80vw, 420px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: min(80vw, 420px);
+  pointer-events: none;
+}
+
+.toast {
+  --glow: rgba(106, 169, 255, .9);
+  position: relative;
+  max-width: 100%;
   padding: 9px 16px;
   border-radius: 999px;
   background: rgba(28, 33, 41, .95);
@@ -2460,12 +2653,101 @@ body.right-open .edge-right { right: var(--side-right); }
   font-size: 12px;
   box-shadow: 0 8px 26px rgba(0, 0, 0, .45);
   backdrop-filter: blur(10px);
-  pointer-events: none;
+  pointer-events: auto;
+  user-select: text;
   animation: toast-in .18s ease-out;
 }
 
-.toast[hidden] { display: none; }
+/*
+ * 外发光分两层：先闪五下（抓眼球），之后一直缓慢呼吸（提醒它还在）。
+ * 两层都是绝对定位的空盒子，只靠 box-shadow 发光 —— 所以 .toast 不能有
+ * overflow: hidden（进度条的圆角改由它自己 inherit）。
+ *
+ * inset 只外扩 1px（正好压住边框），光从边框处起算才显得「贴着」胶囊；
+ * 之前是 -5px，光晕和边框之间空出一条缝，看着像套了个大一圈的圈。
+ */
+.toast::before,
+.toast::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  box-shadow:
+    0 0 0 1px var(--glow),
+    0 0 14px 3px var(--glow),
+    0 0 30px 10px var(--glow);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.toast::after { animation: toast-flash 1.4s ease-out 1 both; }
+.toast::before { animation: toast-breathe 2.6s ease-in-out 1.4s infinite; }
+
+/* 淡出时把光一起收掉，别留一圈残影 */
+.toast.out::before,
+.toast.out::after { animation: none; opacity: 0; }
+
+/* 倒计时进度：和「随机休息」横幅同一套做法，宽度随时间收缩，停顿就冻住 */
+.toast-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 100%;
+  border-radius: inherit;
+  background: rgba(106, 169, 255, .17);
+  animation: toast-countdown var(--toast-ttl, 5000ms) linear forwards;
+  pointer-events: none;
+}
+
+/* 光晕跟语气走：和边框、文字同一个色系 */
+.toast.ok { --glow: rgba(106, 169, 255, .9); }
+.toast.warn { --glow: rgba(224, 164, 88, .95); }
+.toast.err { --glow: rgba(233, 122, 122, .95); }
+
+@keyframes toast-flash {
+  0% { opacity: 0; }
+  7% { opacity: 1; }
+  17% { opacity: .1; }
+  25% { opacity: 1; }
+  35% { opacity: .1; }
+  43% { opacity: 1; }
+  53% { opacity: .1; }
+  61% { opacity: 1; }
+  71% { opacity: .1; }
+  79% { opacity: 1; }
+  90% { opacity: .18; }
+  100% { opacity: .25; }
+}
+
+@keyframes toast-breathe {
+  0%, 100% { opacity: .25; }
+  50% { opacity: .75; }
+}
+
+.toast.err .toast-fill { background: rgba(233, 122, 122, .19); }
+.toast.warn .toast-fill { background: rgba(224, 164, 88, .2); }
+.toast.hold .toast-fill { animation-play-state: paused; }
+
+/* 文字压在进度条上面（绝对定位的填充会盖住普通文本流） */
+.toast > :not(.toast-fill) {
+  position: relative;
+  z-index: 1;
+}
+
+/* 悬停：稍微提亮 + 描边实一点，顺便告诉人这条能按住/能选字 */
+.toast-stack .toast:hover {
+  border-color: rgba(255, 255, 255, .34);
+  background: rgba(34, 40, 49, .97);
+}
+
+.toast.out { animation: toast-out .2s ease-in forwards; }
 .toast.ok { border-color: rgba(106, 169, 255, .55); }
+
+@keyframes toast-countdown {
+  from { width: 100%; }
+  to { width: 0%; }
+}
 
 /* ---------- 右键菜单 ---------- */
 
@@ -2609,8 +2891,13 @@ body.right-open .edge-right { right: var(--side-right); }
 .toast.warn { border-color: rgba(224, 164, 88, .6); color: #f0d3a8; }
 
 @keyframes toast-in {
-  from { opacity: 0; transform: translate(-50%, 8px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes toast-out {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(6px); }
 }
 
 /* ---------- 编辑收藏对话框 ---------- */
@@ -2648,6 +2935,18 @@ body.bm-open { overflow: hidden; }
   from { opacity: 0; transform: translateY(10px) scale(.99); }
   to { opacity: 1; transform: none; }
 }
+
+/* 收藏编辑弹窗单独定高：按内容撑开时「我的标签」只有一小条，看不清用了哪些标签 */
+#bmModal .bm-dialog { height: clamp(380px, 70vh, 900px); }
+
+/* 定高之后 body 里空间可能不够：三段区块一律不许被压扁。
+   它们内部是固定高度的输入框 / 标签云，压扁了内容会溢出画到下段上面，看起来就是「重叠」。
+   空间不够就交给 .bm-body 自己滚（它本来就是 overflow-y: auto）。 */
+#bmModal .bm-field { flex: 0 0 auto; }
+
+/* 加高的空间全给「我的标签」列表（三段里最长的一段），但不许矮到读不出内容 */
+#bmModal .bm-mine { flex: 1 1 auto; min-height: 190px; }
+#bmModal .bm-mine .bm-cloud { max-height: none; }
 
 .bm-head {
   flex: 0 0 auto;
@@ -2708,7 +3007,7 @@ body.bm-open { overflow: hidden; }
 
 .bm-thumb img { width: 100%; height: 100%; object-fit: cover; }
 
-.bm-work-meta { min-width: 0; }
+.bm-work-meta { min-width: 0; flex: 1 1 auto; }
 
 .bm-work-title {
   font-size: 13px;
@@ -2724,6 +3023,34 @@ body.bm-open { overflow: hidden; }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 头部右侧的评分：5 颗星、每颗 2 分。分本身还是收藏标签里的 n/10，
+   这里只是把「输入一个 n/10」换成点星。 */
+.bm-work-rating {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.bm-rating-label {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* 叉不参与布局：它的位置由容器右侧固定 18px 的留白占着，显不显示这块总宽都不变。
+   否则悬停预览到 0 分时叉一消失，整排星星就往右缩、标题跟着重排，看着像在抽搐。 */
+.bm-work-rating { padding-right: 18px; }
+.bm-work-rating .stars { position: relative; }
+
+.bm-work-rating .star-clear {
+  position: absolute;
+  top: 50%;
+  right: -18px;
+  margin: 0;
+  transform: translateY(-50%);
 }
 
 .bm-body {
@@ -3792,14 +4119,15 @@ body.booting::after {
 
 /* ---------- 右栏：媒体维护与动图 ---------- */
 
-/* 分包后组距由 .dl-group 的 gap 决定，dl-keep 自身不再加 margin */
-.dl-keep { margin-top: 0; }
-.dl-ugoira-meta {
-  font-size: 11px;
-  color: var(--muted);
-  margin-bottom: 6px;
-  font-variant-numeric: tabular-nums;
+/* 分包后组距由 .dl-group 的 gap 决定，dl-keep 自身不再加 margin；
+   块内也按 6px 排（标题、按钮网格、状态行之间），不再靠各个元素自己的 margin 凑 */
+.dl-keep {
+  margin-top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
+.dl-keep .dl-job { margin-top: 0; }
 .dl-job {
   margin-top: 6px;
   font-size: 11px;
@@ -3807,6 +4135,9 @@ body.booting::after {
   line-height: 1.6;
   word-break: break-word;
 }
+
+/* 校验结果里有坏文件：这一类不是提醒，是「得去看一眼」，用失败那个色 */
+.dl-job.bad { color: #e8a1a7; }
 
 /* ---------- 网格卡片：动图悬停预览 ---------- */
 

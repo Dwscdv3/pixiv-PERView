@@ -16,16 +16,25 @@
  */
 
 /**
- * 作者多久查一次新作品 —— 按评分分档（2026-12-01 用户定稿）。
+ * 作者多久查一次新作品（2026-12-04 用户定稿）。
  *
- *   9~10 → 3 天   7~8 → 7 天   5~6 → 14 天
- *   未评分 → 14 天             3~4 → 30 天   1~2 → 90 天
+ * 先看这位作者在库里作品的发布时间，用相邻作品的间隔估计一个指数分布，
+ * 再把「下一件作品何时出现」的 95% 分位作为下次检查时间：
+ *
+ *   · 样本取最近 25 件作品（最多 24 个间隔）；中位数比均值更抗偶尔的停更；
+ *   · 指数分布下 q95 = λ⁻¹·ln20，取 λ = ln2 / 中位间隔，即 4.32 × 中位间隔；
+ *   · 起算点是这位作者**最新一件作品的发布时间**，不是上次抓取的时间；
+ *   · 评分 ≤ 7 的作者再乘 1.5^(8−score) —— 分越低查得越少，8 分正好是 1 倍；
+ *   · 比一天还频繁的作者不按小时排：周期夹到 1 天，并在 1～1.5 天之间随机；
+ *   · 其余作者到点再做一次小抖动（±5%），否则几百个作者会在同一分钟一起出门。
+ *
+ * 作品太少（少于 4 件可解析的）时不估计分布，退回旧的分档表（periodDays），
+ * 起算点仍然用最新作品时间。那张表本身已经按评分拉开差距，不再叠加惩罚。
  *
  * 评分是**跨账号取最高**再算周期的：切账号不该让查的频率跟着抖。
- * 到点还要再做一次随机抖动，否则几百个作者会在同一分钟一起出门。
  */
 
-/** 评分下限 → 天数。从高到低匹配，第一个命中的就是。 */
+/** 评分下限 → 天数。从高到低匹配，第一个命中的就是。只在样本不足时兜底。 */
 const PERIODS = [
   { min: 9, days: 3 },
   { min: 7, days: 7 },
@@ -37,6 +46,25 @@ const PERIODS = [
 const UNRATED_DAYS = 14;
 const DAY = 24 * 60 * 60 * 1000;
 
+/** 最近多少件作品参与估计：25 件 → 最多 24 个间隔。 */
+const RECENT_WORKS = 25;
+/** 少于这么多个间隔就不估计，改用分档表。 */
+const MIN_GAPS = 3;
+/** 指数分布 95% 分位 = 中位间隔 × ln20 / ln2（≈ 4.32）。 */
+const Q95_FACTOR = Math.log(20) / Math.LN2;
+/** 低分惩罚的底数：1.5^(8−score)。 */
+const PENALTY_BASE = 1.5;
+/** 抖动幅度（±5%）：只用于错开同批作者，不挪动 95% 分位本身。 */
+const JITTER = 0.05;
+/** 高频作者的随机延长：周期夹到 1 天后，在 1～1.5 天之间取。 */
+const CLAMP_SPREAD = 0.5;
+/** 同一位作者两次自动检查至少隔一天；也 clamp 掉比一天更短的周期。 */
+const MIN_INTERVAL_MS = DAY;
+/** 逾期退避的上限：间隔再长，也最多两天后再看一眼。 */
+const MAX_FLOOR_MS = 2 * DAY;
+/** 更早的 published 是失效作品的 1970 占位，不能当真实发布时间。 */
+const EARLIEST_MS = Date.parse('2000-01-01T00:00:00.000Z');
+
 /** 评分对应的天数。0 / 空 / 非法值都按「未评分」算。 */
 export function periodDays(score) {
   const value = Number(score) || 0;
@@ -47,21 +75,97 @@ export function periodDays(score) {
 }
 
 /**
- * 下一次该查的时间（ISO 字符串）。
+ * 低分惩罚系数：8 分及以上、未评分都不罚；7 分起进入惩罚区间。
  *
- * 抖动取 0.85~1.15 倍：既能错开同一批作者，也不会把「3 天」抖成「5 天」。
- * `random` 可注入，方便自测断言范围。
+ * 系数是 1.5^(8 − score)：7 分 1.5 倍、6 分 2.25 倍、4 分约 5.1 倍、1 分约 17.1 倍。
+ * 0 分表示「未评分」（评分 0 会被删掉），单独按 1 处理。
  */
-export function nextCheckAt(score, { now = Date.now(), random = Math.random } = {}) {
-  const period = periodDays(score) * DAY;
-  const jitter = 0.85 + random() * 0.3;
-  return new Date(now + Math.round(period * jitter)).toISOString();
+export function scorePenalty(score) {
+  const value = Number(score);
+  if (!Number.isFinite(value) || value <= 0 || value > 7) return 1;
+  return Math.pow(PENALTY_BASE, 8 - value);
+}
+
+/** 把 ISO 发布时间整理成升序去重的时间戳（毫秒）；无效值和 1970 占位丢掉。 */
+function publishTimes(published) {
+  const times = [];
+  for (const value of published ?? []) {
+    if (value === null || value === undefined || value === '') continue;
+    const at = typeof value === 'number' ? value : Date.parse(String(value));
+    if (!Number.isFinite(at) || at < EARLIEST_MS) continue;
+    times.push(at);
+  }
+  times.sort((a, b) => a - b);
+  return times.filter((at, i) => i === 0 || at !== times[i - 1]);
+}
+
+/**
+ * 结算一位作者的下次检查时间。
+ *
+ * 纯函数：发布时间、评分、当前时间、随机源都由调用方给，方便自测。
+ * 返回里带上估算用的中间量（间隔天数、样本数、惩罚系数、起算点），
+ * 排查「怎么排到这么久之后」时不用再猜。
+ */
+export function nextCheckSchedule({
+  published = [],
+  score = null,
+  now = Date.now(),
+  random = Math.random,
+} = {}) {
+  const times = publishTimes(published);
+  const latest = times.length > 0 ? times[times.length - 1] : 0;
+
+  const gaps = [];
+  for (let i = 1; i < times.length; i += 1) gaps.push(times[i] - times[i - 1]);
+  const recent = gaps.slice(-(RECENT_WORKS - 1));
+
+  let intervalMs;
+  let penalty;
+  let samples = 0;
+  let fallback = true;
+
+  if (recent.length >= MIN_GAPS) {
+    const sorted = [...recent].sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    penalty = scorePenalty(score);
+    intervalMs = median * Q95_FACTOR * penalty;
+    samples = recent.length;
+    fallback = false;
+  } else {
+    penalty = 1;
+    intervalMs = periodDays(score) * DAY;
+  }
+
+  // 更新比一天还频繁的作者不按小时排：周期夹到 1 天，再随机延长 0～0.5 天，
+  // 免得一批高频作者每天同一分钟一起出门。
+  const tooFrequent = intervalMs < MIN_INTERVAL_MS;
+  intervalMs = Math.max(intervalMs, MIN_INTERVAL_MS);
+  if (tooFrequent) intervalMs = MIN_INTERVAL_MS * (1 + random() * CLAMP_SPREAD);
+
+  const anchor = latest || now;
+  const jitter = 1 - JITTER + random() * JITTER * 2;
+  const target = anchor + Math.max(intervalMs * jitter, MIN_INTERVAL_MS);
+
+  // 95% 分位已经过去 → 这位作者逾期了。但刚抓完一轮还是没新作品时，
+  // 不能让它在下一轮 5 分钟扫描里又第一个到期：按间隔的一小段退避。
+  const floor = Math.min(Math.max(intervalMs / 4, MIN_INTERVAL_MS), MAX_FLOOR_MS);
+  const at = Math.max(target, now + floor);
+
+  return {
+    next: new Date(at).toISOString(),
+    intervalDays: intervalMs / DAY,
+    anchor: new Date(anchor).toISOString(),
+    penalty,
+    samples,
+    fallback,
+  };
 }
 
 /**
  * 到期的作者，最早的排前面。
  *
- * 只看 `next_check_at`：它由评分周期 + 抖动算出，抓完一轮会重算。
+ * 只看 `next_check_at`：它由作品发布节奏（或分档表）+ 抖动算出，抓完一轮会重算。
  *   · `last_sync` 为空的跳过 —— 那表示从没完整抓过，首次是整份全量，
  *     该由用户在抓取对话框里决定，不该在后台悄悄跑起来；
  *   · `next_check_at` 为空 / 不是合法时间也跳过（没有排期就没有「到期」）。

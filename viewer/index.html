@@ -4,8 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>色廊</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=77">
+<!-- 只挂一张 SVG。Chrome 的应用窗口 / 任务栏图标是拿 favicon 按需栅格化的：
+     一旦再挂上 16x16 之类的位图候选，Chrome 会挑那张最小的去放大，任务栏就糊了。
+     ?v= 是破缓存用的，换图标时把这个数字改掉。 -->
+<link rel="icon" href="/favicon.svg?v=7" type="image/svg+xml" sizes="any">
+<link rel="stylesheet" href="style.css?v=95">
 </head>
 <body>
 
@@ -136,6 +139,20 @@
         <span class="switch"><input type="checkbox" id="hidePopularTags"><span class="track"></span></span>
         <span class="switch-text">隐藏流行度标签</span>
       </label>
+      <!-- 作品标签极度长尾：只出现一两次的标签占了大半，但几乎不会有人从列表里点。
+           收藏标签和标签组里的成员不受这个门槛影响。 -->
+      <div class="side-toggle" id="tagMinWorkWrap" hidden>
+        <span class="switch-text" title="作品标签出现次数少于这个数就不再列出。只影响作品标签，自己打的收藏标签和标签组里的成员一律保留">冷门作品标签</span>
+        <select id="tagMinWork" class="af-select" title="作品标签的出现次数门槛">
+          <option value="0">不过滤</option>
+          <option value="2">≥ 2 次</option>
+          <option value="3">≥ 3 次</option>
+          <option value="5">≥ 5 次</option>
+          <option value="10">≥ 10 次</option>
+          <option value="20">≥ 20 次</option>
+          <option value="50">≥ 50 次</option>
+        </select>
+      </div>
     </div>
     <div class="side-list" id="sideList"></div>
   </aside>
@@ -150,7 +167,7 @@
 
     <!-- 概况：当前筛选下的页数账 + 一条两段的进度（已下载 / 待下载） -->
     <section class="dl-group">
-      <div class="dl-summary" id="dlSummary" title="统计范围：当前筛选下的所有作品页（换分类、搜索、标签、评分都会跟着变）"></div>
+      <div class="dl-summary" id="dlSummary" title="统计范围：当前筛选下的所有作品页（含作者抓回来、还没收藏的；换分类、搜索、标签、评分都会跟着变）"></div>
       <div class="dl-bar">
         <div class="dl-bar-fill dl-bar-done" id="dlBarDone"></div>
         <div class="dl-bar-fill dl-bar-miss" id="dlBarMiss"></div>
@@ -158,10 +175,22 @@
       <div class="dl-scope" id="dlScope"></div>
     </section>
 
+    <!-- 批量下载：范围永远是「当前筛选」，和上面那 4 个数字同一口径。
+         放在队列上面 —— 先决定往队列里放什么，再往下看队列怎么跑。 -->
+    <section class="dl-group">
+      <div class="dl-actions">
+        <button id="dlAll" class="primary" title="把当前筛选下还没下载的页全部排进队列">全部下载</button>
+        <button id="dlFirst" title="每个作品只下载第一页，已有任意一页的作品跳过">只下第一页</button>
+      </div>
+    </section>
+
     <!-- 下载队列：在跑的 + 接下来要跑的最多 10 行，快速车道永远排在最前 -->
     <section class="dl-group">
       <div class="side-sub queue-head">
-        <span>下载队列</span>
+        <span class="queue-head-main">
+          <span>下载队列</span>
+          <button id="dlClear" class="queue-clear" title="清掉还没开始的排队任务，正在下的那一条会走完">清空</button>
+        </span>
         <span class="queue-stats" id="dlQueueStats"></span>
       </div>
       <div class="dl-queue-rows" id="dlQueueRows">空闲</div>
@@ -179,13 +208,11 @@
       </div>
     </section>
 
-    <!-- 同步 -->
+    <!-- 同步：两个按钮一行，跑起来时那颗按钮就地变成「停止」，不再另设停止键 -->
     <section class="dl-group">
-      <div class="dl-actions">
+      <div class="dl-actions dl-sync">
         <button id="syncStart" class="primary" title="从 pixiv 同步收藏（增量或全量）">同步收藏</button>
-        <button id="syncStop" type="button" disabled>停止</button>
         <button id="artistFetchStart" title="抓取作者名下的全部作品（增量或全量）">抓取作者作品</button>
-        <button id="artistFetchStop" type="button" disabled>停止抓取</button>
       </div>
       <div class="sync-meta" id="syncMeta" hidden></div>
       <div class="sync-bar" id="syncBar" hidden><div class="sync-bar-fill" id="syncFill"></div></div>
@@ -193,51 +220,41 @@
       <div class="sync-bar" id="artistFetchBar" hidden><div class="sync-bar-fill" id="artistFetchFill"></div></div>
     </section>
 
-    <!-- 下载 -->
+    <!-- 批量下载收藏：一个来源一行，左边补这个来源缺的页，右边只补首张 -->
     <section class="dl-group">
-      <div class="dl-actions">
-        <button id="dlAll" class="primary">全部下载</button>
-        <button id="dlFirst" title="每个作品只下载第一页，已有任意一页的作品跳过">只下首页</button>
-        <button id="dlClear">清空</button>
-        <button id="dlVerify" title="逐个完整解码，检查图片是否损坏（两万多张，要跑半小时左右）">校验</button>
-      </div>
+      <div class="side-sub">批量下载收藏</div>
+      <div class="dl-sources" id="dlSources"></div>
+      <div id="dlFails"></div>
     </section>
 
-    <!-- 维护 -->
+    <!-- 存储空间：统计要 stat 上万个文件，不跟进度抢位置。
+         标题右边是总量，下面是按文件类别分段的堆叠条（段序与下面的行一一对应）。
+         每一行行尾那枚图标就是清它的动作 —— 数字和能做的事放在同一行，
+         补齐类动作不在这里（它们要跑队列），仍在下面的媒体维护。
+         行内容全部由 refreshMediaStats() 生成。 -->
+    <section class="dl-group">
+      <div class="side-sub dl-media-head"><span>存储空间</span><b id="dlMediaTotal"></b></div>
+      <div class="dl-media" id="dlMedia" hidden></div>
+    </section>
+
+    <!-- 媒体维护：要跑队列的动作留在这儿。按钮两列：
+         先补（原图 / 压缩 / 原图大小），再编（动图），最后是校验。 -->
     <section class="dl-group">
       <div class="dl-keep" id="dlMaintain">
         <div class="side-sub">媒体维护</div>
         <div class="dl-actions dl-maintain">
           <button id="dlBackfill" title="给已有压缩版、但缺原图的页逐页补原图（按请求节奏走）">补齐原图</button>
           <button id="dlCompressAll" title="把所有「有原图、没压缩」的页按配置的画质压成 AVIF，走编码队列">补齐压缩</button>
-          <button id="dlCleanup" title="只删除「已有压缩版」的页的原图，压缩版不动">清理原图</button>
-          <button id="dlCleanupUgoira" title="只删除「已经有视频」的动图 zip，视频保留照样能看">清理 zip</button>
+          <span class="dl-btn-tip" id="dlOrigSizesWrap" title="给「下过原图、压完又清掉」的页补录原图大小：只问大小不下载，随时可停、停了再点接着来"><button id="dlOrigSizes">补原图大小</button></span>
+          <button id="dlUgoiraAll" title="把还没编码的动图包（zip）逐个转成 AV1/MP4">编码全部动图</button>
+          <button id="dlVerify" title="逐个完整解码，检查图片是否损坏（两万多张，要跑半小时左右）">校验文件</button>
         </div>
+        <div class="dl-job" id="dlVerifyStatus" hidden></div>
         <div class="dl-job" id="dlMaintStatus" hidden></div>
         <div class="dl-actions" id="dlMaintActions" hidden>
           <button id="dlMaintStop" title="停下还没处理的条目，正在做的那一个会走完">停止维护</button>
         </div>
       </div>
-      <div class="dl-keep" id="dlUgoira" hidden>
-        <div class="side-sub">动图</div>
-        <div class="dl-ugoira-meta" id="dlUgoiraMeta"></div>
-        <div class="dl-actions">
-          <button id="dlUgoiraAll" title="把还没编码的动图 zip 逐个转成 AV1/MP4">全部编码</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- 按来源 -->
-    <section class="dl-group">
-      <div class="side-sub">按来源</div>
-      <div class="dl-sources" id="dlSources"></div>
-      <div id="dlFails"></div>
-    </section>
-
-    <!-- 存储空间：统计要 stat 上万个文件，放最底下，不跟进度抢位置 -->
-    <section class="dl-group">
-      <div class="side-sub">存储空间</div>
-      <div class="dl-media" id="dlMedia" hidden></div>
     </section>
   </aside>
 </div>
@@ -348,6 +365,7 @@
         <div class="bm-work-title" id="bmWorkTitle"></div>
         <div class="bm-work-author" id="bmWorkAuthor"></div>
       </div>
+      <div class="bm-work-rating" id="bmRating"></div>
     </div>
 
     <div class="bm-body">
@@ -572,9 +590,9 @@
 
 <div class="ctx-menu" id="ctxMenu" hidden role="menu"></div>
 
-<div id="toast" class="toast" hidden></div>
+<div id="toast" class="toast-stack" aria-live="polite"></div>
 
-<script src="app.js?v=112"></script>
+<script src="app.js?v=133"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

@@ -109,6 +109,9 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
    * 扫目录校正索引。
    * 只记「有没有」和原图扩展名，不 stat 每个文件 —— 一万多个文件逐个 stat 启动会明显变慢，
    * 体积这类信息按需在 info() 里现读。
+   *
+   * 例外：原图本来就要 stat（判有效性和拿扩展名），顺手把大小一起回去给调用方，
+   * 免得「把原图大小记进库」那一步再扫一遍同样的目录。
    */
   async function scan() {
     load();
@@ -141,12 +144,16 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
       /* 还没有原图目录 */
     }
     const origSizes = await readSizes(origDir, origNames);
+    // 目录里每个原图的实际字节数（文件名 → 大小），给「回填原图大小」直接拿去用
+    const origFileSizes = new Map();
     for (const name of origNames) {
       const match = name.match(/^(\d+)_p(\d+)\.([a-z0-9]+)$/i);
       if (!match) continue;
       const ext = match[3].toLowerCase();
       if (!ORIG_EXTENSIONS.has(ext)) continue;
-      if ((origSizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
+      const size = origSizes.get(name) ?? 0;
+      if (size < MIN_VALID_BYTES) continue;
+      origFileSizes.set(name, size);
       const key = keyOf(match[1], match[2]);
       seen.add(key);
       const entry = files[key] ?? {};
@@ -169,7 +176,7 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     }
 
     await saveNow();
-    return { entries: seen.size };
+    return { entries: seen.size, origFileSizes };
   }
 
   /** 磁盘上实际存在的路径；索引只是加速，存在性以文件系统为准。 */

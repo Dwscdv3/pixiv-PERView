@@ -9,7 +9,9 @@
  * 下次照样从头全量 —— 这是用户要的「断点续抓，粒度到作者」。
  */
 
-const BATCH_SIZE = 48; // profile/illusts 的 illust_ids 一次最多认这么多个
+// profile/{illusts,novels} 的 ids[] 一次最多认 100 个（2026-12-03 实测：
+// 100 原样返回，101 起直接 400「不正确的请求」，不是静默截断）。
+const BATCH_SIZE = 100;
 
 export class ArtistFetchStop extends Error {
   constructor() {

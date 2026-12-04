@@ -71,7 +71,7 @@ const LEGACY_DB_FORMATS = new Set(['dollery/db/1', 'perview/db/1']);
  * 版本比代码新（用户装回了旧版）时直接报错，而不是让 `CREATE TABLE IF NOT EXISTS`
  * 悄悄跳过、然后读到一堆缺列的行。
  */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 8;
 
 /**
  * 结构升级：键是「升到第几版」，按顺序跑。
@@ -79,6 +79,55 @@ const SCHEMA_VERSION = 4;
  * 只做能安全重复执行的改动（先查再改），失败也不至于把库弄坏。
  */
 const MIGRATIONS = {
+  // 8：新表 page_sizes（每页原图的字节数）。表本身由 SCHEMA 的 CREATE TABLE IF NOT EXISTS
+  // 建好，这里没有要改的旧数据 —— 存量原图的尺寸由启动时的回填补进去（见 server 的
+  // backfillPageOrigSizes）。留这个空壳是为了让版本号一路升上去，别的版本也要有个位置。
+  8() {},
+  // 7：删掉 bookmarks.seq —— 它是「同步层自己编的收藏顺序号」，bid 接手之后它就成了
+  // 一段没人读也没人写的死数据（最后一次整份重写之后全是 NULL）。
+  //
+  // 必须先删索引 bookmarks_order：SQLite 不允许删掉被索引引用的列。
+  // 删列不可逆，所以这一步放在 bid 全量回填、水位也建立起来之后再做。
+  7(db) {
+    const columns = db.prepare('PRAGMA table_info(bookmarks)').all().map((row) => row.name);
+    if (!columns.includes('seq')) return;
+    db.exec('DROP INDEX IF EXISTS bookmarks_order');
+    try {
+      db.exec('ALTER TABLE bookmarks DROP COLUMN seq');
+    } catch (err) {
+      // SQLite < 3.35 不支持 DROP COLUMN。留着这一列没有害处 —— 代码早就不读写它，
+      // 只是表上多一个全 NULL 的字段，排序和判据都不受影响。
+      console.warn(`[数据库] 删不掉 bookmarks.seq（${err.message}），留着不影响使用`);
+      db.exec('CREATE INDEX IF NOT EXISTS bookmarks_order ON bookmarks(account, source, seq)');
+    }
+  },
+  // 6：来源账本记住 max_bid —— 「本地已经确认覆盖到哪一条」。
+  //
+  // 只在本次同步真的追平（翻到末尾 / bid 回落 / 连续两页已知）时才更新它。
+  // 被 --max-pages 截断、中途停止、出错退出都不更新，于是下一轮仍从旧的位置继续往深翻，
+  // 不会因为「本地最大 bid 被自己抬高」而提前判追平（那会让落后的一大截永远补不上）。
+  6(db) {
+    const columns = db.prepare('PRAGMA table_info(source_meta)').all().map((row) => row.name);
+    if (columns.includes('max_bid')) return;
+    try {
+      db.exec('ALTER TABLE source_meta ADD COLUMN max_bid INTEGER');
+    } catch {
+      // 加不上就当没有这一列：读取时一律当 0 处理，退回「连续两页全已知」的旧判据
+    }
+  },
+  // 5：收藏层加 bid —— pixiv 的收藏记录 id。它随收藏时间严格单调，而且改可见性
+  // （公开↔私密）也不会变，所以既是稳定的排序键，也是「这条记录是不是新建的」判据。
+  //
+  // 老数据没有真实值，先用 seq 顶上：两者都是「越大越新」的单调序，迁移后排序结果与
+  // 迁移前完全一致；下一次全量同步会用真实 bid 覆盖。**过渡期的 bid 是伪值**，
+  // 增量判据里那条「本页最小 bid ≤ 本地最大 bid」会一直不成立，所以迁移后要跑一次全量。
+  5(db) {
+    const columns = db.prepare('PRAGMA table_info(bookmarks)').all().map((row) => row.name);
+    if (!columns.includes('bid')) {
+      db.exec('ALTER TABLE bookmarks ADD COLUMN bid INTEGER');
+      db.exec('UPDATE bookmarks SET bid = seq');
+    }
+  },
   // 3：关注分公开/私密两个列表，要记住哪一条是私密的（只有抓的时候知道）。
   3(db) {
     const columns = db.prepare('PRAGMA table_info(follows)').all().map((row) => row.name);
@@ -134,8 +183,14 @@ export const ARTWORK_FIELDS = [
   'url',
 ];
 
-/** 用户层字段。`seq` 就是老 JSON 里的 `id`（收藏顺序号，不是作品 id）。 */
-export const BOOKMARK_FIELDS = ['seq', 'bookmark_tags', 'private_bookmark', 'first_seen', 'removed'];
+/**
+ * 用户层字段。
+ *
+ * `bid` 是 pixiv 的收藏记录 id：随收藏时间单调递增、改可见性不变，所以它同时充当
+ * 「收藏顺序键」和「这条记录是不是新建的」判据。同步层自己编号的 `seq` 已经退休
+ * （7 号迁移删掉了那一列）。
+ */
+export const BOOKMARK_FIELDS = ['bid', 'bookmark_tags', 'private_bookmark', 'first_seen', 'removed'];
 
 /** 数组字段：进库时序列化成 JSON 文本，出库时解析回来。 */
 const ARRAY_FIELDS = new Set(['tags', 'bookmark_tags']);
@@ -188,7 +243,9 @@ CREATE TABLE IF NOT EXISTS bookmarks (
   account          TEXT NOT NULL,
   pid              TEXT NOT NULL,
   source           TEXT NOT NULL,
-  seq              INTEGER,
+  -- bid：pixiv 的收藏记录 id，也是收藏顺序键（越大越新）。
+  -- 保持字符串精度 → 存 INTEGER（插画的当前量级 4e10，远未到 2^53）。
+  bid              INTEGER,
   bookmark_tags    TEXT,
   private_bookmark TEXT,
   first_seen       TEXT,
@@ -196,8 +253,8 @@ CREATE TABLE IF NOT EXISTS bookmarks (
   PRIMARY KEY (account, pid)
 ) WITHOUT ROWID;
 
--- 收藏序号是有序的，同步/展示都要按它排；按 (账号, 来源) 建索引让这件事不必全表扫。
-CREATE INDEX IF NOT EXISTS bookmarks_order ON bookmarks(account, source, seq);
+-- 收藏顺序按 bid 排（越大越新）。这个索引不能写在 SCHEMA 里：老库先跑 SCHEMA 再跑迁移，
+-- 那时 bid 列还不存在，建索引会直接报 "no such column"。它在迁移之后单独建（见 openDb）。
 
 -- last_sync 兼作「首次全量抓取已完成」的标记：为空 = 从来没完整抓过。
 -- 不另设 complete 列 —— 两个字段表达同一件事时，总有一个会先过期。
@@ -241,6 +298,19 @@ CREATE TABLE IF NOT EXISTS artist_ratings (
   PRIMARY KEY (account, artist_id)
 ) WITHOUT ROWID;
 
+-- 每页原图的字节数。下载原图时记一次，之后即使把原图删了也留着。
+--
+-- 为什么要单独记：压缩率 = 压缩后 ÷ 原图，分母只能来自原图。以前靠「磁盘上还剩几张原图」
+-- 现场算，于是「清理原图」会把样本一起清掉，越想算准越得留着占地方的大文件。
+-- 记下来之后，原图可以随时删，比例照样有据可依。
+CREATE TABLE IF NOT EXISTS page_sizes (
+  pid        TEXT NOT NULL,
+  page       INTEGER NOT NULL,
+  orig_bytes INTEGER NOT NULL,
+  at         INTEGER,
+  PRIMARY KEY (pid, page)
+) WITHOUT ROWID;
+
 -- 每个来源的同步账本（老 JSON 的 _meta：最后同步时间、服务端总数）。
 -- 以前写在文件头里，现在没文件头了，改成一张表。
 CREATE TABLE IF NOT EXISTS source_meta (
@@ -249,6 +319,9 @@ CREATE TABLE IF NOT EXISTS source_meta (
   kind         TEXT,
   last_sync    TEXT,
   source_total INTEGER,
+  -- 本地已经确认覆盖到的最新收藏 id。只在真的追平时前进；截断/中断的同步不动它，
+  -- 否则「本地最大 bid」会被自己抬高，下一轮提前判追平，落后的一大截永远补不上。
+  max_bid      INTEGER,
   PRIMARY KEY (account, source)
 ) WITHOUT ROWID;
 `;
@@ -301,6 +374,9 @@ export function openDb(filePath, { create = false } = {}) {
     version = SCHEMA_VERSION;
   }
   db.exec(`PRAGMA user_version = ${version}`);
+  // bid 的索引放在迁移之后建：老库在跑迁移前根本没有这一列，SCHEMA 里的 CREATE INDEX
+  // 会在建表语句里连带执行，直接报 "no such column: bid"。
+  db.exec('CREATE INDEX IF NOT EXISTS bookmarks_bid ON bookmarks(account, bid)');
   // 元信息里的 format 只是个标记，不过顺手把旧名换成新名：新库直接写新值，
   // 旧库（dollery/db/1、perview/db/1）原地升级，不留旧字符串。
   const formatRow = db.prepare('SELECT value FROM meta WHERE key = ?').get('format');
@@ -365,13 +441,13 @@ export function toArtworkRow(record) {
   return row;
 }
 
-/** 一条收藏记录 → 用户层行。seq：老 JSON 的 `id` 落到 `seq`（收藏顺序号）。 */
+/** 一条收藏记录 → 用户层行。bid 就是收藏顺序键（老 JSON 的 id 兜底顶上）。 */
 export function toBookmarkRow(record, { account, source }) {
   return {
     account: String(account),
     source: String(source),
     pid: String(record.pid),
-    seq: toCell(record.id ?? record.seq, 'seq'),
+    bid: toCell(record.bid ?? record.id, 'bid'),
     bookmark_tags: toCell(record.bookmark_tags, 'bookmark_tags'),
     private_bookmark: toCell(record.private_bookmark, 'private_bookmark'),
     first_seen: toCell(record.first_seen, 'first_seen'),
@@ -393,9 +469,10 @@ export function toRecord(artworkRow, bookmarkRow) {
   for (const field of BOOKMARK_FIELDS) {
     const value = fromCell(bookmarkRow?.[field], field);
     if (value === undefined) continue;
-    // seq 回内存要叫回 id —— 字段名对不上是最容易埋雷的地方，宁可在这里翻译一次
-    record[field === 'seq' ? 'id' : field] = value;
+    record[field] = value;
   }
+  // 内存层仍然用 `id` 指代「收藏顺序键」（编辑接口会把它原样回传），语义就是 bid。
+  if (record.bid !== undefined) record.id = record.bid;
   if (bookmarkRow?.source) record.source = bookmarkRow.source;
   return record;
 }
@@ -462,7 +539,7 @@ export function createWriter(db) {
   // 都会落到同一个 (账号, pid) 上，不带来源的话后执行的删除会把刚写进去的行抹掉。
   const dropMarkStmt = db.prepare('DELETE FROM bookmarks WHERE account = ? AND pid = ? AND source = ?');
   const dropSourceStmt = db.prepare('DELETE FROM bookmarks WHERE account = ? AND source = ?');
-  const metaStmt = db.prepare(upsertSql('source_meta', ['account', 'source', 'kind', 'last_sync', 'source_total'], ['account', 'source']));
+  const metaStmt = db.prepare(upsertSql('source_meta', ['account', 'source', 'kind', 'last_sync', 'source_total', 'max_bid'], ['account', 'source']));
   const dropRatingStmt = db.prepare('DELETE FROM artist_ratings WHERE account = ? AND artist_id = ?');
 
   const pick = (row, columns) => {
@@ -509,8 +586,10 @@ export function createWriter(db) {
       }
     },
     sourceMeta(account, source, meta = {}) {
+      // max_bid 只在同步追平时前进。调用方没给（undefined）就写 NULL —— 那代表
+      // 「这条来源还没有可信的位置」，比留着旧值更诚实：旧值会让下一轮提前判追平。
       metaStmt.run(String(account), String(source), meta.kindLabel ?? meta.kind ?? null,
-        meta.lastSync ?? null, meta.sourceTotal ?? null);
+        meta.lastSync ?? null, meta.sourceTotal ?? null, meta.maxBid ?? null);
     },
     artist(artist) {
       const row = {
@@ -583,7 +662,7 @@ export function counts(db) {
 export function loadRecords(db, account, sources = []) {
   const rows = db
     .prepare(
-      `SELECT b.account, b.source, b.seq, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed,
+      `SELECT b.account, b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed,
               a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
@@ -591,7 +670,7 @@ export function loadRecords(db, account, sources = []) {
          FROM bookmarks b
     LEFT JOIN artworks a ON a.pid = b.pid
         WHERE b.account = ?
-        ORDER BY b.source, b.seq`,
+        ORDER BY b.source, b.bid`,
     )
     .all(String(account));
 
@@ -662,7 +741,7 @@ export function loadArtists(db) {
 /** 每个来源的同步账本，键是来源名。 */
 export function loadSourceMeta(db, account) {
   const rows = db
-    .prepare('SELECT source, kind, last_sync, source_total FROM source_meta WHERE account = ?')
+    .prepare('SELECT source, kind, last_sync, source_total, max_bid FROM source_meta WHERE account = ?')
     .all(String(account));
   const map = new Map();
   for (const row of rows) {
@@ -670,9 +749,63 @@ export function loadSourceMeta(db, account) {
       kind: row.kind ?? undefined,
       lastSync: row.last_sync ?? undefined,
       sourceTotal: row.source_total ?? undefined,
+      maxBid: row.max_bid ?? undefined,
     });
   }
   return map;
+}
+
+/**
+ * 某账号「还算收藏着」的作品 pid。
+ *
+ * 取消收藏只打 `removed: yes` 标记、不删行（见 sync.mjs），所以不能直接数
+ * bookmarks 的行数 —— 那条记录还躺在表里，只是已经不算收藏了。
+ *
+ * 磁盘上的「未收藏作品」就靠这份名单标出来：抓作者会把整份作品拉下来，
+ * 看完不想要的那些文件还留着，得能单独数出来、单独清掉。
+ */
+export function bookmarkedPids(db, account) {
+  return new Set(
+    db
+      .prepare(`SELECT pid FROM bookmarks WHERE account = ? AND (removed IS NULL OR removed <> 'yes')`)
+      .all(String(account))
+      .map((row) => String(row.pid)),
+  );
+}
+
+/**
+ * 动图的原图是一整包 zip、没有页码，在 page_sizes 里用这个「页码」占位。
+ * 只在写库和拼 key 时用，界面上看不出这一层。
+ */
+export const UGOIRA_ORIG_PAGE = -1;
+
+/**
+ * 记下一页原图的字节数。
+ *
+ * 一次下载写一行，键是 `pid + 页码`（和媒体索引的 `pid_pN` 对得上）。
+ * 同一页重新下载就覆盖，不会重复累加 —— 「作品的原图总大小」最好是按页求和，
+ * 而不是往一个数上加，否则重下一次就多算一次。
+ *
+ * 动图传 `UGOIRA_ORIG_PAGE`，一包一行。
+ */
+export function recordPageOrigSize(db, pid, page, bytes) {
+  const size = Math.round(Number(bytes) || 0);
+  if (!db || !pid || !Number.isFinite(size) || size <= 0) return;
+  db.prepare(
+    `INSERT INTO page_sizes (pid, page, orig_bytes, at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(pid, page) DO UPDATE SET orig_bytes = excluded.orig_bytes, at = excluded.at`,
+  ).run(String(pid), Number(page), size, Date.now());
+}
+
+/** 全部原图的尺寸。键是 `pid_pN`（与压缩版的磁盘扫描结果同一套 key），动图是 `pid_ugoira`。 */
+export function loadPageOrigSizes(db) {
+  const out = new Map();
+  if (!db) return out;
+  for (const row of db.prepare('SELECT pid, page, orig_bytes FROM page_sizes').all()) {
+    const key = Number(row.page) === UGOIRA_ORIG_PAGE ? `${row.pid}_ugoira` : `${row.pid}_p${row.page}`;
+    out.set(key, Number(row.orig_bytes) || 0);
+  }
+  return out;
 }
 
 /** 库里出现过的账号。账号库丢了 / 没识别出来时用它兜底，别让界面一片空白。 */
@@ -748,7 +881,7 @@ export function artistWorks(db, account, artistId, { offset = 0, limit = 60 } = 
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
               a.ai_type, a.status, a.url,
-              b.source, b.seq, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed
+              b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed
          FROM artworks a
     LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
         WHERE a.author_id = ?
@@ -812,11 +945,27 @@ export function replaceTagGroups(db, account, groups) {
   });
 }
 
-export function maxArtistRating(db, artistId) {
+/** 跨账号的最高分；一个评分都没有时返回 null（0 分不会入库，它表示清除评分）。 */
+export function bestArtistRating(db, artistId) {
   const row = db
     .prepare('SELECT MAX(score) AS score FROM artist_ratings WHERE artist_id = ?')
     .get(String(artistId));
-  return row?.score ?? 0;
+  return row?.score ?? null;
+}
+
+/**
+ * 作者名下作品的发布时间（升序 ISO 字符串）。
+ *
+ * 作者调度要用它估更新间隔：只取作品层，按作者索引取全量，
+ * 不关心这些作品有没有被当前账号收藏。空值和 1970 占位由调度模块过滤。
+ */
+export function publishedTimesOfArtist(db, artistId) {
+  return db
+    .prepare(
+      "SELECT published FROM artworks WHERE author_id = ? AND published IS NOT NULL AND published <> '' ORDER BY published",
+    )
+    .all(String(artistId))
+    .map((row) => row.published);
 }
 
 /**

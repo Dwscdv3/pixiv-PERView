@@ -314,6 +314,15 @@ namespace PERView
                 AppendLog("[launcher] node 意外退出（码 " + code + "）");
                 // 挂了也还能点重启，不用整个启动器一起重开
                 restartItem.Enabled = true;
+
+                // 3 = 后端自己的单实例锁没抢到（viewer/instance-lock.mjs）。
+                // 具体是谁在跑写在上面那几行日志里，这里只说该怎么办。
+                if (code == 3)
+                {
+                    Fail("色廊 的后端已经在别处运行了。先在系统托盘里退出那个实例，再启动这个。");
+                    return;
+                }
+
                 Fail("后端已退出（码 " + code + "）。点「查看标准输出」看最后几行，或右键重启后端。");
             });
         }

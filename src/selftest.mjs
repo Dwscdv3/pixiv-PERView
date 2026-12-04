@@ -41,6 +41,8 @@ import {
 import { createLiveDocs } from './live-docs.mjs';
 import {
   applyDelta,
+  bestArtistRating,
+  bookmarkedPids,
   counts,
   createWriter,
   inTransaction,
@@ -48,14 +50,18 @@ import {
   loadFollows,
   loadLooseArtworks,
   loadLooseByArtist,
+  loadPageOrigSizes,
   loadRatings,
   loadTagGroups,
   loadRecords,
   openDb,
   pidsOfArtist,
+  publishedTimesOfArtist,
   readMetaValue,
+  recordPageOrigSize,
   replaceFollows,
   writeMetaValue,
+  UGOIRA_ORIG_PAGE,
 } from './db.mjs';
 import {
   ArtistFetchStop,
@@ -71,11 +77,17 @@ import { RequestPacer } from './pacer.mjs';
 import { withDefaults } from './config.mjs';
 import { RateLimiter } from './http.mjs';
 import { planTagConversion } from './tag-convert.mjs';
-import { dueArtists, nextCheckAt, periodDays } from './artist-schedule.mjs';
+import { dueArtists, nextCheckSchedule, periodDays, scorePenalty } from './artist-schedule.mjs';
 import { createTagGroupStore, normalizeGroups } from '../viewer/tag-groups.mjs';
 import { insertBatch, mergeHeadPages, spliceOut } from '../viewer/queue-order.mjs';
+import {
+  acquireInstanceLock,
+  formatBusyMessage,
+  lockTarget,
+} from '../viewer/instance-lock.mjs';
 import { hasUsableMeta, isPlaceholderText } from './placeholder.mjs';
-import { compileQuery, matches as matchQuery } from '../viewer/query.mjs';
+import { compileQuery, matches as matchQuery, haystackOf, invalidateHaystack } from '../viewer/query.mjs';
+import { createTagIndex } from '../viewer/tag-index.mjs';
 import { buildTranslatePrompt, parseTranslation, splitParagraphs } from './ai.mjs';
 import { normalizeDelays } from '../viewer/ugoira.mjs';
 import { decodeHtmlEntities, htmlToText } from './html-text.mjs';
@@ -142,6 +154,13 @@ const sample = [
 ];
 
 /** 假接口：ids 是服务端收藏列表（index 0 = 最新收藏），按 offset/limit 切片返回。 */
+/**
+ * 假服务器给的收藏 id（bid）。真实值在 2026-12 是 3.4e10 量级，
+ * 这里用 4e10 + 作品号的写法：既落在真实量级上（不会被当成迁移期的伪值），
+ * 又保持「作品号越大 = 收藏越新」的顺序，方便断言。
+ */
+const bidOf = (pid) => 40_000_000_000 + Number(pid);
+
 function makeFakeServer(ids) {
   return {
     calls: 0,
@@ -163,7 +182,7 @@ function makeFakeServer(ids) {
             tags: ['tag'],
             illustType: 0,
           },
-          bookmark: { id: String(id), private: visibility === 'private' },
+          bookmark: { id: String(bidOf(id)), private: visibility === 'private' },
         })),
       };
     },
@@ -221,11 +240,13 @@ function createTestDocs(initial = {}) {
   };
 }
 
-/** 跑一次 syncKind：records 取当前内存数组，commit 之后换上新数组。 */
+/** 跑一次 syncKind：records 取当前内存数组，水位取自文档 meta，commit 之后换上新数组。 */
 function runSync(client, docs, key, extra = {}) {
   return syncKind(client, {
     ...baseOptions,
     records: docs.recordsOf(key),
+    // 水位只从账本读，不从记录里现算 —— 和运行时一个口径
+    priorMaxBid: Number(docs.metaOf(key)?.maxBid) || 0,
     commit: (records, meta) => docs.replace(key, records, meta),
     ...extra,
   });
@@ -347,12 +368,12 @@ await test('空文件解析为空记录', () => {
   assert.deepEqual(parse('').records, []);
 });
 
-console.log('\nsync —— 序号、增量与安全阀\n');
+console.log('\nsync —— 收藏顺序键、增量与安全阀\n');
 
 const serverIds = Array.from({ length: 100 }, (_, i) => 200 - i); // 200..101，index 0 最新
 const syncDocs = createTestDocs({ illustPublic: {} });
 
-await test('首次全量：id 从 1 开始，最旧的作品拿到 1 号', async () => {
+await test('首次全量：id 就是收藏 id（bid），越新越大', async () => {
   const result = await runSync(makeFakeServer(serverIds), syncDocs, 'illustPublic', { full: true });
   assert.equal(result.added.length, 100);
 
@@ -361,27 +382,140 @@ await test('首次全量：id 从 1 开始，最旧的作品拿到 1 号', async
 
   const oldest = records.find((r) => r.pid === '101');
   const newest = records.find((r) => r.pid === '200');
-  assert.equal(Number(oldest.id), 1, '最早的收藏应该是 1 号');
-  assert.equal(Number(newest.id), 100, '最新的收藏应该是 100 号');
+  assert.equal(Number(oldest.id), bidOf(101), '最早的那条取它的 bid');
+  assert.equal(Number(newest.id), bidOf(200), '最新的那条取它的 bid');
+  assert.equal(Number(oldest.bid), Number(oldest.id), 'id 与 bid 是同一个值');
+  assert.equal(Number(syncDocs.metaOf('illustPublic').maxBid), bidOf(200), '追平后账本记下最新那条');
 });
 
-await test('二次增量：连续两页全已知就停止，不发多余请求', async () => {
+await test('上一次被页数上限截断：水位不动，下一次继续往深翻', async () => {
+  const docs = createTestDocs({ illustPublic: {} });
+
+  const truncated = await runSync(makeFakeServer(serverIds), docs, 'illustPublic', { maxPages: 1 });
+  assert.equal(truncated.pages, 1, '确实只翻了 1 页');
+  assert.equal(docs.metaOf('illustPublic').maxBid, undefined, '没追平就不能推进水位');
+  assert.equal(docs.recordsOf('illustPublic').length, 20);
+
+  const resumed = await runSync(makeFakeServer(serverIds), docs, 'illustPublic', {});
+  assert.ok(resumed.pages > 1, `应当继续往深翻，实际 ${resumed.pages} 页`);
+  assert.equal(docs.recordsOf('illustPublic').length, 100, '这次才补齐');
+  assert.equal(Number(docs.metaOf('illustPublic').maxBid), bidOf(200), '补齐之后才记水位');
+
+  // 第三次：水位已经在账本里，增量第 1 页就该停
+  const later = makeFakeServer(serverIds);
+  await runSync(later, docs, 'illustPublic', {});
+  assert.equal(later.calls, 1, `有了水位就第 1 页停，实际 ${later.calls} 页`);
+});
+
+await test('二次增量：翻到收藏 id 回落就停，不多发请求', async () => {
   const fresh = makeFakeServer(serverIds);
   const result = await runSync(fresh, syncDocs, 'illustPublic', {});
   assert.equal(result.added.length, 0);
-  assert.equal(fresh.calls, 2, `应该只请求 2 页，实际 ${fresh.calls} 页`);
-  assert.match(result.stoppedReason, /追平/);
+  assert.equal(fresh.calls, 1, `应该第 1 页就判定追平，实际 ${fresh.calls} 页`);
+  assert.match(result.stoppedReason, /收藏 id 回落/);
 });
 
-await test('新增收藏的 id 接续在后面，已有记录序号不变', async () => {
+await test('新增收藏的 id 用新 bid，已有记录的值不变', async () => {
   const withNew = makeFakeServer([300, 299, 298, ...serverIds]);
   const result = await runSync(withNew, syncDocs, 'illustPublic', {});
   assert.equal(result.added.length, 3);
 
   const records = syncDocs.recordsOf('illustPublic');
-  assert.equal(records.find((r) => r.pid === '101').id, 1, '最老的仍是 1 号');
-  assert.equal(records.find((r) => r.pid === '298').id, 101);
-  assert.equal(records.find((r) => r.pid === '300').id, 103, '最新加的是最大序号');
+  assert.equal(records.find((r) => r.pid === '101').id, bidOf(101), '最老的那条不动');
+  assert.equal(records.find((r) => r.pid === '298').id, bidOf(298));
+  assert.equal(records.find((r) => r.pid === '300').id, bidOf(300), '最新的是最大 bid');
+});
+
+await test('重新收藏：bid 变了就当新记录，旧标签不跟着回来', async () => {
+  const docs = createTestDocs({
+    illustPublic: {
+      records: [
+        {
+          pid: '301',
+          // 旧记录的 bid 比这次抓到的更小 —— 中间被取消过一次，又重新收藏了
+          id: bidOf(301) - 1000,
+          bid: bidOf(301) - 1000,
+          type: 'illust',
+          title: '作品 301',
+          bookmark_tags: ['旧分类'],
+        },
+      ],
+      // 水位已建立 = 本地 bid 可信，这时「bid 变了」才是重新收藏的证据
+      meta: { maxBid: bidOf(301) - 1000 },
+    },
+  });
+
+  const result = await runSync(makeFakeServer([301]), docs, 'illustPublic', {});
+  const record = docs.recordsOf('illustPublic')[0];
+
+  assert.equal(Number(record.id), bidOf(301), '顺序键换成新的 bid');
+  assert.equal(record.bookmark_tags, undefined, '旧分类属于上一条收藏记录，不该留下');
+  assert.ok(
+    result.changed.some((item) => item.fields.some((f) => f.key === 'id')),
+    '这次替换应当被算作字段变更加入摘要',
+  );
+});
+
+await test('小说量级的 bid（比 1e9 还小）照样算真实值', async () => {
+  // 实测：插画收藏 id 在 2.5e9–4e10，小说却是 6.8e8–3.7e9 —— 两套空间交叠，
+  // 任何「小于某个数就是迁移期伪值」的阈值都会把小说判错。这里用小说量级的值守住这一点。
+  const oldBid = 683_990_804;
+  const newBid = 685_000_000;
+  const docs = createTestDocs({
+    novelPrivate: {
+      records: [
+        { pid: '9001', id: oldBid, bid: oldBid, type: 'novel', title: '小说', bookmark_tags: ['旧分类'] },
+      ],
+      meta: { maxBid: oldBid },
+    },
+  });
+
+  const client = {
+    calls: 0,
+    async fetchBookmarkPage() {
+      this.calls += 1;
+      return {
+        total: 1,
+        items: [
+          {
+            item: {
+              id: '9001',
+              title: '小说',
+              userName: '作者',
+              userId: '1',
+              createDate: '2024-01-01T00:00:00+09:00',
+              textCount: 100,
+            },
+            bookmark: { id: String(newBid), private: true },
+          },
+        ],
+      };
+    },
+  };
+
+  await runSync(client, docs, 'novelPrivate', { kind: 'novel', visibility: 'private' });
+  const record = docs.recordsOf('novelPrivate')[0];
+
+  assert.equal(Number(record.bid), newBid, '涨了 bid 就是重新收藏');
+  assert.equal(record.bookmark_tags, undefined, '旧标签不该跟着回来');
+});
+
+await test('迁移期伪 bid：增量只把它补成真实值，别的字段一律不动', async () => {
+  const docs = createTestDocs({
+    illustPublic: {
+      records: [
+        { pid: '302', id: 7, bid: 7, type: 'illust', title: '本地标题', bookmark_tags: ['留着'] },
+      ],
+    },
+  });
+
+  await runSync(makeFakeServer([302]), docs, 'illustPublic', {});
+  const record = docs.recordsOf('illustPublic')[0];
+
+  assert.equal(Number(record.bid), bidOf(302), '伪值要换成真实 bid');
+  assert.equal(Number(record.id), bidOf(302));
+  assert.equal(record.title, '本地标题', '标题不该被增量覆盖');
+  assert.deepEqual(record.bookmark_tags, ['留着'], '标签不该被增量覆盖');
 });
 
 await test('已有记录的 first_seen 不会被后续全量同步覆盖', async () => {
@@ -976,6 +1110,126 @@ await test('搜索：不完全相等不展开，字段词不受组影响', () =>
   assert.equal(matchQuery(compileQuery('Genshin', { groups }), onlyGroup), false);
 
   assert.equal(matchQuery(compileQuery('type:illust', { groups }), { type: 'illust' }), true);
+});
+
+await test('搜索：tag: 只查标签，不碰标题与作者', () => {
+  const record = {
+    title: '原神启动',
+    author: '原神画师',
+    pid: '4',
+    tags: ['風景', '原神'],
+    bookmark_tags: ['我的收藏'],
+  };
+
+  assert.equal(matchQuery(compileQuery('tag:原神'), record), true, '命中作品标签');
+  assert.equal(matchQuery(compileQuery('tag:我的收藏'), record), true, '命中收藏标签');
+  assert.equal(matchQuery(compileQuery('tag:風景'), record), true);
+  assert.equal(matchQuery(compileQuery('tag:原神启动'), record), false, '标题里有也不算');
+  assert.equal(matchQuery(compileQuery('tag:画师'), record), false, '作者里有也不算');
+  assert.equal(matchQuery(compileQuery('tag:原'), record), true, '子串包含');
+  assert.equal(matchQuery(compileQuery('-tag:原神'), record), false, '排除');
+  assert.equal(matchQuery(compileQuery('tag:原神 AND tag:風景'), record), true);
+  assert.equal(matchQuery(compileQuery('tag:原神 AND tag:白'), record), false);
+  assert.equal(matchQuery(compileQuery('原神'), record), true, '默认语法仍然搜标题');
+});
+
+await test('搜索：tag: 带空格用引号，且能展开标签组', () => {
+  const groups = [{ id: 'g1', tags: ['白 タイツ', 'White Tights'] }];
+  const record = { title: '', author: '', pid: '5', tags: ['White Tights'], bookmark_tags: [] };
+
+  assert.equal(matchQuery(compileQuery('tag:"白 タイツ"', { groups }), record), true, '组员展开');
+  assert.equal(matchQuery(compileQuery('tag:"白 タイツ"'), record), false, '不展开时只认这个标签本身');
+  assert.equal(matchQuery(compileQuery('tag:"白 タイツ"', { groups }), { ...record, tags: [] }), false);
+  assert.equal(matchQuery(compileQuery('"白 タイツ"', { groups }), record), true, '裸引号短语仍然全文匹配');
+});
+
+await test('搜索：haystack 与逐字段匹配等价，且不跨字段误命中', () => {
+  const record = {
+    title: '原神启动',
+    author: '画师A',
+    pid: '100',
+    tags: ['風景', '原神'],
+    bookmark_tags: ['收藏标签'],
+  };
+
+  assert.equal(
+    haystackOf(record),
+    '原神启动\u0000画师a\u0000100\u0000風景\u0000原神\u0000收藏标签',
+    '拼接顺序：标题 / 作者 / pid / 作品标签 / 收藏标签，整体小写',
+  );
+  // 标题末尾「启动」+ 作者开头「画师」拼起来不能命中
+  assert.equal(matchQuery(compileQuery('启动画师'), record), false, '不跨字段误匹配');
+  assert.equal(matchQuery(compileQuery('原神'), record), true);
+  assert.equal(matchQuery(compileQuery('100'), record), true, 'pid 也参与全文');
+  assert.equal(matchQuery(compileQuery('画师a'), record), true, '大小写不敏感');
+
+  // 字段改了但对象没换：必须能失效重算
+  record.title = '新标题';
+  invalidateHaystack(record);
+  assert.equal(matchQuery(compileQuery('新标题'), record), true);
+  assert.equal(matchQuery(compileQuery('原神启动'), record), false, '旧标题不该还命中');
+});
+
+await test('标签倒排：增删改查与子串召回', () => {
+  const index = createTagIndex();
+  const a = { pid: '1', tags: ['原神', '風景'], bookmark_tags: ['我的收藏'] };
+  const b = { pid: '2', tags: ['原神'] };
+  index.rebuild([a, b]);
+
+  assert.equal(index.size, 3, '原神 / 風景 / 我的收藏');
+  assert.deepEqual([...index.search('原神')].sort(), [1, 2]);
+  assert.deepEqual([...index.search('風')].sort(), [1], '子串');
+  assert.deepEqual([...index.search('收藏')], [1], '收藏标签也进索引');
+
+  // 改收藏标签：旧的摘掉、新的加上
+  index.update('1', ['我的收藏'], ['新标签']);
+  assert.deepEqual([...index.search('我的收藏')], []);
+  assert.deepEqual([...index.search('新标签')], [1]);
+  assert.deepEqual([...index.search('原神')].sort(), [1, 2], '作品标签不受影响');
+
+  // 取消收藏 = 摘掉收藏标签，作品标签留着
+  index.update('1', ['新标签'], []);
+  assert.deepEqual([...index.search('新标签')], []);
+  assert.deepEqual([...index.search('風景')], [1]);
+
+  index.remove(b);
+  assert.deepEqual([...index.search('原神')], [1]);
+});
+
+await test('搜索：tag: 走倒排与逐条匹配结果一致', () => {
+  const index = createTagIndex();
+  const records = [
+    { pid: '1', title: '', author: '', tags: ['原神'], bookmark_tags: [] },
+    { pid: '2', title: '原神', author: '', tags: [], bookmark_tags: [] },
+    { pid: '3', title: '', author: '', tags: ['原神启动'], bookmark_tags: [] },
+  ];
+  index.rebuild(records);
+  const ctx = { tagSet: (text) => index.search(text) };
+
+  assert.equal(matchQuery(compileQuery('tag:原神'), records[0], ctx), true);
+  assert.equal(matchQuery(compileQuery('tag:原神'), records[1], ctx), false, '标题里有也不算');
+  assert.equal(matchQuery(compileQuery('tag:原神'), records[2], ctx), true, '子串');
+  assert.equal(matchQuery(compileQuery('-tag:原神'), records[1], ctx), true);
+  assert.equal(matchQuery(compileQuery('tag:原神 AND tag:启动'), records[2], ctx), true);
+  assert.equal(matchQuery(compileQuery('tag:原神 AND tag:启动'), records[0], ctx), false);
+});
+
+await test('搜索：标签组走整组并集，不再展开成多个词', () => {
+  const groups = [{ id: 'g7', tags: ['拘束', '拘束具', '束縛'] }];
+  const ast = compileQuery('tag:拘束', { groups });
+
+  assert.equal(ast.op, 'word', '命中组时应保留成单个节点');
+  assert.equal(ast.groupId, 'g7');
+  assert.deepEqual(ast.groupTags, ['拘束', '拘束具', '束縛']);
+
+  // 没有组索引时退回逐个成员匹配（自测 / 迁移工具走这条路）
+  assert.equal(matchQuery(ast, { pid: '1', tags: ['束縛'] }), true);
+  assert.equal(matchQuery(ast, { pid: '2', tags: ['風景'] }), false);
+
+  // 有组索引时直接用并集：即使记录身上有「拘束」，不在并集里也不算
+  const ctx = { tagGroup: (id) => (id === 'g7' ? new Set([1, 2]) : new Set()) };
+  assert.equal(matchQuery(ast, { pid: '1', tags: [] }, ctx), true);
+  assert.equal(matchQuery(ast, { pid: '3', tags: ['拘束'] }, ctx), false);
 });
 
 await test('评分筛选：前端拼出来的 (7/10 OR 9/10) 能编译并命中', () => {
@@ -1736,6 +1990,26 @@ await test('作者索引与作者评分分开存，评分不会写进共用索�
   db.close();
 });
 
+await test('作者排期取数：最高分跨账号，作品发布时间升序', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.rating('A', '9', 3, '2026-12-01T00:00:00.000Z');
+    writer.rating('B', '9', 7, '2026-12-01T00:00:00.000Z');
+    writer.record({ pid: '2', author_id: '9', published: '2024-03-01T00:00:00+09:00' }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '1', author_id: '9', published: '2024-01-01T00:00:00+09:00' }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '3', author_id: '8', published: '2024-02-01T00:00:00+09:00' }, { account: 'A', source: 'illustPublic' });
+  });
+  assert.equal(bestArtistRating(db, '9'), 7, '跨账号取最高分');
+  assert.equal(bestArtistRating(db, '404'), null, '没有评分是 null，不是 0');
+  assert.deepEqual(
+    publishedTimesOfArtist(db, '9'),
+    ['2024-01-01T00:00:00+09:00', '2024-03-01T00:00:00+09:00'],
+    '只取这位作者的，且升序',
+  );
+  db.close();
+});
+
 await test('作者名下的作品 pid 直接从作品层反查', () => {
   const db = freshDb();
   const writer = createWriter(db);
@@ -1828,9 +2102,9 @@ await test('公开↔私密搬移：目标写入 + 原来源删除，最后只�
   db.close();
 });
 
-console.log('\n作者调度 —— 评分决定多久查一次\n');
+console.log('\n作者调度 —— 按作品更新节奏排期，低分再罚\n');
 
-await test('评分映射到周期：9~10 三天、未评分两周、1~2 三个月', () => {
+await test('评分映射到兜底周期：9~10 三天、未评分两周、1~2 三个月', () => {
   assert.equal(periodDays(10), 3);
   assert.equal(periodDays(9), 3);
   assert.equal(periodDays(8), 7);
@@ -1846,19 +2120,93 @@ await test('评分映射到周期：9~10 三天、未评分两周、1~2 三个�
   assert.equal(periodDays('乱写'), 14, '非法值也按未评分');
 });
 
-await test('下次检查时间落在周期的 0.85~1.15 倍之间', () => {
-  const now = Date.parse('2026-12-01T00:00:00.000Z');
+await test('低分惩罚是指数式 1.5^(8−score)：≤7 分都罚，8 分及以上不罚', () => {
+  assert.equal(scorePenalty(10), 1);
+  assert.equal(scorePenalty(8), 1);
+  assert.equal(scorePenalty(null), 1, '未评分不按低分处理');
+  assert.equal(scorePenalty(0), 1, '0 分不会入库，按未评分处理');
+  assert.ok(Math.abs(scorePenalty(7) - 1.5) < 1e-9, '7 分 1.5 倍');
+  assert.ok(Math.abs(scorePenalty(6) - 2.25) < 1e-9);
+  assert.ok(Math.abs(scorePenalty(4) - Math.pow(1.5, 4)) < 1e-9);
+  assert.ok(Math.abs(scorePenalty(1) - Math.pow(1.5, 7)) < 1e-9);
+  assert.ok(scorePenalty(5) > scorePenalty(6));
+  assert.ok(scorePenalty(1) > scorePenalty(2));
+  // 每降一分固定乘 1.5
+  assert.ok(Math.abs(scorePenalty(2) / scorePenalty(3) - 1.5) < 1e-9);
+});
+
+const scheduleSample = [
+  '1970-01-01T00:00:00+09:00', // 失效作品的占位，不能当发布时间
+  '2026-01-01T00:00:00+09:00',
+  '2026-01-03T00:00:00+09:00',
+  '2026-01-05T00:00:00+09:00',
+  '2026-01-07T00:00:00+09:00',
+  '2026-01-09T00:00:00+09:00',
+];
+const scheduleNow = Date.parse('2026-01-10T00:00:00+09:00');
+const latestWork = Date.parse('2026-01-09T00:00:00+09:00');
+
+await test('按间隔中位数的 95% 分位排期，起点是最新作品发布时间', () => {
   const day = 86400000;
+  const plan = nextCheckSchedule({ published: scheduleSample, score: 9, now: scheduleNow, random: () => 0.5 });
+  assert.equal(plan.fallback, false);
+  assert.equal(plan.samples, 4, '1970 占位被丢掉');
+  assert.equal(plan.penalty, 1, '9 分不罚');
+  assert.equal(Date.parse(plan.anchor), latestWork, '起点不是抓取时间');
+  const expected = 2 * day * (Math.log(20) / Math.LN2);
+  assert.ok(Math.abs(Date.parse(plan.next) - (latestWork + expected)) < 1000, 'q95 ≈ 4.32 × 中位间隔');
+});
 
-  const min = nextCheckAt(9, { now, random: () => 0 });
-  const max = nextCheckAt(9, { now, random: () => 1 });
-  assert.equal(Date.parse(min) - now, Math.round(3 * day * 0.85));
-  assert.equal(Date.parse(max) - now, Math.round(3 * day * 1.15));
+await test('评分 ≤ 7 按亚指数惩罚延长间隔，8 分及以上不受影响', () => {
+  const high = nextCheckSchedule({ published: scheduleSample, score: 9, now: scheduleNow, random: () => 0.5 });
+  const low = nextCheckSchedule({ published: scheduleSample, score: 4, now: scheduleNow, random: () => 0.5 });
+  assert.ok(low.intervalDays > high.intervalDays);
+  assert.ok(Math.abs(low.penalty - Math.pow(1.5, 4)) < 1e-9);
+  assert.ok(Math.abs(low.intervalDays - high.intervalDays * low.penalty) < 1e-9);
+});
 
-  // 抖动必须是真的随机源，否则几百个作者会在同一分钟一起出门
-  const a = nextCheckAt(7, { now, random: () => 0.2 });
-  const b = nextCheckAt(7, { now, random: () => 0.8 });
-  assert.notEqual(a, b);
+await test('作品太少时退回分档表，起算点仍是最新作品', () => {
+  const published = ['2026-01-07T00:00:00+09:00', '2026-01-09T00:00:00+09:00'];
+  const now = latestWork + 12 * 60 * 60 * 1000;
+  const plan = nextCheckSchedule({ published, score: 9, now, random: () => 0.5 });
+  assert.equal(plan.fallback, true);
+  assert.equal(plan.intervalDays, 3, '9 分兜底 3 天');
+  assert.equal(Date.parse(plan.anchor), latestWork);
+  assert.equal(Date.parse(plan.next), latestWork + 3 * 86400000);
+});
+
+await test('比一天还频繁的作者：周期夹到 1 天，并在 1～1.5 天之间随机', () => {
+  const day = 86400000;
+  const published = [
+    '2026-01-09T00:00:00+09:00',
+    '2026-01-09T01:00:00+09:00',
+    '2026-01-09T02:00:00+09:00',
+    '2026-01-09T03:00:00+09:00',
+  ];
+  const latest = Date.parse('2026-01-09T03:00:00+09:00');
+  const now = latest + 30 * 60 * 1000;
+  const plan = nextCheckSchedule({ published, score: 9, now, random: () => 0.2 });
+  assert.ok(plan.intervalDays >= 1 && plan.intervalDays <= 1.5, '周期被夹进 1～1.5 天');
+  assert.equal(plan.intervalDays, 1.1, '随机值 0.2 → 1 + 0.2×0.5 天');
+  const wait = Date.parse(plan.next) - latest;
+  assert.ok(wait >= day, '实际等待也不低于一天');
+  assert.ok(Math.abs(wait - 1.1 * day * 0.97) < 1000, '再叠 ±5% 抖动');
+
+  const a = nextCheckSchedule({ published, score: 9, now, random: () => 0 });
+  const b = nextCheckSchedule({ published, score: 9, now, random: () => 0.5 });
+  assert.notEqual(a.next, b.next, '同一批高频作者要错开');
+});
+
+await test('95% 分位已过时只退避一小段，不会每轮重新到期', () => {
+  const now = Date.parse('2026-03-01T00:00:00+09:00');
+  const plan = nextCheckSchedule({ published: scheduleSample, score: 9, now, random: () => 0.5 });
+  assert.equal(Date.parse(plan.next) - now, 2 * 86400000, '间隔 8.64 天，退避封顶 2 天');
+});
+
+await test('抖动把同一批作者错开', () => {
+  const a = nextCheckSchedule({ published: scheduleSample, score: 9, now: scheduleNow, random: () => 0.2 });
+  const b = nextCheckSchedule({ published: scheduleSample, score: 9, now: scheduleNow, random: () => 0.8 });
+  assert.notEqual(a.next, b.next);
 });
 
 console.log('\n作者抓取 —— 模式判定、跳过窗口、原子提交\n');
@@ -1904,8 +2252,8 @@ await test('抓完才返回，中途停止一条都不给', async () => {
   assert.equal(result.total, 3);
   assert.deepEqual(calls[0], ['illust', ['1', '2', '3']], '一批就够时不该拆成多次');
 
-  // 停止：抓了第一批之后收到停止，抛出去而不是返回半份（48 个一批，100 个 ID = 三批）
-  const many = Array.from({ length: 100 }, (_, i) => String(i + 1));
+  // 停止：抓了第一批之后收到停止，抛出去而不是返回半份（100 个一批，150 个 ID = 两批）
+  const many = Array.from({ length: 150 }, (_, i) => String(i + 1));
   const bigClient = {
     async fetchUserWorkIds() {
       return { illust: many, manga: [], novel: [] };
@@ -1983,6 +2331,46 @@ await test('未收藏的作品：loadLooseArtworks 只挑没有收藏行的那�
   assert.equal(loose[0].title, '只抓了作品');
 
   assert.deepEqual(loadLooseArtworks(db, 'B').map((r) => r.pid), ['1', '2'], '各账号各算各的');
+  db.close();
+});
+
+await test('书架上的 pid：bookmarkedPids 认 removed 标记，取消收藏的不算', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', title: '还收藏着' }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '2', title: '取消收藏了', removed: 'yes' }, { account: 'A', source: 'illustPublic' });
+    writer.record({ pid: '3', title: 'B 收藏的' }, { account: 'B', source: 'illustPublic' });
+    writer.artwork({ pid: '4', title: '只抓了作品' });
+  });
+
+  const pids = bookmarkedPids(db, 'A');
+  assert.deepEqual([...pids].sort(), ['1'], 'removed: yes 那行还在表里，但已经不算收藏');
+  assert.deepEqual([...bookmarkedPids(db, 'B')], ['3'], '各账号各算各的');
+  assert.equal(bookmarkedPids(db, '没人').size, 0, '没这个账号就是空集，不是报错');
+  db.close();
+});
+
+await test('原图尺寸：按页记一份账，重下覆盖而不累加，0 字节不记', () => {
+  const db = freshDb();
+  recordPageOrigSize(db, '1', 0, 1000);
+  recordPageOrigSize(db, '1', 0, 1200); // 同一页重新下载：覆盖，不是相加
+  recordPageOrigSize(db, '1', 1, 500);
+  recordPageOrigSize(db, '2', 0, 0); // 半截文件不给分母
+  recordPageOrigSize(db, '3', 0, -5);
+  // 动图：一包 zip 一行，用 UGOIRA_ORIG_PAGE 占位
+  recordPageOrigSize(db, '9', UGOIRA_ORIG_PAGE, 5000);
+
+  const sizes = loadPageOrigSizes(db);
+  assert.equal(sizes.get('1_p0'), 1200, '后写的那个数才算数');
+  assert.equal(sizes.get('1_p1'), 500);
+  assert.equal(sizes.get('9_ugoira'), 5000, '动图那行的键是 pid_ugoira，和媒体索引一致');
+  assert.equal(sizes.has('2_p0'), false, '0 字节不算量过');
+  assert.equal(sizes.has('3_p0'), false, '负数也不记');
+  assert.equal(sizes.size, 3);
+
+  // 键的形状必须和磁盘扫描出来的 `pid_pN` 一致，否则压缩率那两本账对不上
+  assert.deepEqual([...sizes.keys()].sort(), ['1_p0', '1_p1', '9_ugoira']);
   db.close();
 });
 
@@ -2093,6 +2481,37 @@ await test('到期作者：排除没抓过 / 没排期的，按到期时间升�
     '未到期的、没抓过的、没排期的、占位 0 都不进队列；早到期的排前面',
   );
   assert.deepEqual(dueArtists([], { now }), [], '空表返回空');
+});
+
+await test('单实例锁：同一个名字只能被一个进程抢到', async () => {
+  const name = `PERView-selftest-${process.pid}`;
+  const first = await acquireInstanceLock({ name });
+  assert.equal(first.ok, true, '第一次应该抢到');
+  first.setPort(7799);
+
+  const second = await acquireInstanceLock({ name });
+  assert.equal(second.ok, false, '第二次应该抢不到');
+  assert.equal(second.info?.pid, process.pid, '能问出占用者是谁');
+  assert.equal(second.info?.port, 7799, '占用者的端口也带回来');
+
+  first.close();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const third = await acquireInstanceLock({ name });
+  assert.equal(third.ok, true, '释放之后可以再抢');
+  third.close();
+});
+
+await test('单实例锁：提示语说清楚谁在跑、怎么办', () => {
+  const text = formatBusyMessage({ pid: 4321, port: 7788, startedAt: '2026-12-03T01:00:00.000Z' });
+  assert.match(text, /4321/, '带上 PID');
+  assert.match(text, /7788/, '带上端口');
+  assert.match(text, /退出/, '告诉用户去托盘退出');
+  assert.match(formatBusyMessage(null), /另一个进程/, '拿不到信息时也有话说');
+});
+
+await test('单实例锁：Windows 走命名管道，别的平台走 socket 文件', () => {
+  assert.equal(lockTarget('x', { platform: 'win32' }), '\\\\.\\pipe\\x');
+  assert.ok(lockTarget('x', { platform: 'linux' }).endsWith('x.sock'), 'unix 平台用 .sock');
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

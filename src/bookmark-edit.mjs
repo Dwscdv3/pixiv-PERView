@@ -200,8 +200,15 @@ export function sourceKeyOf(kind, isPrivate) {
   return isPrivate ? 'illustPrivate' : 'illustPublic';
 }
 
-function nextId(records) {
-  return records.reduce((max, record) => Math.max(max, Number(record.id) || 0), 0) + 1;
+/**
+ * 本地新收藏 / 搬移时给的顺序键（bid）。
+ *
+ * 以现有记录的 bid 为准取最大值 +1：既保证它排在最新一位，又不跳出现有的 id 空间。
+ * 这个值是本地编的，真 bid 要等下一次同步才拿到 —— 那一次同步看到 bid 变了，
+ * 会按「重新收藏」把整条记录换掉，也就顺手纠正了这个临时值。
+ */
+function nextOrderKey(records) {
+  return records.reduce((max, record) => Math.max(max, Number(record.bid ?? record.id) || 0), 0) + 1;
 }
 
 /** 这条记录现在落在哪个来源里。插画和小说各看两个文件。 */
@@ -264,10 +271,12 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
     if (!record) {
       if (!seed) throw new Error('本地没有这条收藏记录，无法写入');
       // 第一次收藏：作品层的字段照抄，用户字段留空由 apply 填
+      const key = nextOrderKey(targetRecords);
       record = {
         ...seed,
         pid: String(pid),
-        id: nextId(targetRecords),
+        id: key,
+        bid: key,
         first_seen: localDateString(),
       };
       created = true;
@@ -292,12 +301,15 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
   if (existingIndex >= 0) {
     // 目标文件里已有同 pid：沿用它的 id / first_seen，避免同文件出现重复 id
     updated.id = targetRecords[existingIndex].id;
+    updated.bid = targetRecords[existingIndex].bid ?? updated.id;
     if (targetRecords[existingIndex].first_seen) {
       updated.first_seen = targetRecords[existingIndex].first_seen;
     }
     targetRecords[existingIndex] = updated;
   } else {
-    updated.id = nextId(targetRecords);
+    const key = nextOrderKey(targetRecords);
+    updated.id = key;
+    updated.bid = key;
     targetRecords.push(updated);
   }
 

@@ -29,6 +29,9 @@ node_modules/
 # 预留：图片下载目录（功能尚未实现，先占位避免误提交）
 images/
 
+# 品牌图标位图由 brand/make-logo.py、make-favicon.py 生成，需要时本地重跑
+brand/**/*.png
+brand/**/*.ico
 # 托盘启动器：编译产物与运行日志
 PERView.exe
 # 旧名留下的可执行文件，编出 PERView.exe 后可以删

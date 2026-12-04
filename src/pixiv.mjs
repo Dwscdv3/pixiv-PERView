@@ -520,7 +520,8 @@ export class PixivClient {
    * kind = 'novel'            → /profile/novels
    *
    * 两个接口的 `works` 都是「键为作品号的对象」，和收藏列表那种数组不一样，
-   * 所以不能复用 extractItems。一次最多给 48 个 ID，多了会被截断 —— 分批是调用方的事。
+   * 所以不能复用 extractItems。一次最多给 100 个 ID（2026-12-03 实测：101 起直接
+   * 400「不正确的请求」，不是静默截断）—— 分批是调用方的事。
    */
   async fetchUserWorkDetails(userId, kind, ids) {
     if (!Array.isArray(ids) || ids.length === 0) return [];
@@ -594,6 +595,18 @@ function isUnavailable(raw) {
 }
 
 /**
+ * 收藏记录 id（bookmarkData.id）→ 数字，取不到就给空。
+ *
+ * 这个值随收藏时间严格单调、改可见性也不变，是收藏顺序与「是否新记录」的唯一可靠依据。
+ * 它是字符串形式给的，当前量级 4e10（远小于 2^53），转 Number 不丢精度；
+ * 万一哪天返回非数字，宁可当没有，也不要往库里写 NaN。
+ */
+function bookmarkId(bookmark) {
+  const raw = String(bookmark?.id ?? '');
+  return /^\d+$/.test(raw) ? Number(raw) : '';
+}
+
+/**
  * 把接口原始对象归一化成内部记录。字段缺失时宁可为空，也不要编造。
  *
  * 注意：网页收藏接口的实际返回字段和「作品详情接口」并不一致 ——
@@ -607,8 +620,9 @@ export function normalizeIllust(raw, bookmark, firstSeen) {
   if (!pid) return null;
 
   return {
-    // id（收藏顺序号）由同步层分配，这里只带作品号。
+    // id（收藏顺序键）与 bid 都来自收藏层，由调用方按来源填写。
     pid,
+    bid: bookmarkId(bookmark),
     type: ILLUST_TYPE_LABEL[raw.illustType] ?? 'illust',
     title: raw.title ?? raw.illustTitle ?? '',
     // 接口给的是 HTML 片段（<br />、<a>、`&#44;` 这类实体），入库前统一转纯文本
@@ -639,6 +653,7 @@ export function normalizeNovel(raw, bookmark, firstSeen) {
 
   return {
     pid,
+    bid: bookmarkId(bookmark),
     type: 'novel',
     title: raw.title ?? '',
     // 接口给的是 HTML 片段（<br />、<a>、`&#44;` 这类实体），入库前统一转纯文本

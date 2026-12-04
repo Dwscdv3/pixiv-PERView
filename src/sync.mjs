@@ -128,6 +128,17 @@ export function localDateString(date = new Date()) {
 const SHRINK_GUARD_RATIO = 0.5;
 const SHRINK_GUARD_MIN_COUNT = 10;
 
+/**
+ * 判断「本地这些 bid 可不可信」的口径。
+ *
+ * 早先想用数值大小判（小于 1e9 当迁移期的伪值），实测行不通：插画的收藏 id 在 2.5e9–4.0e10，
+ * 小说的却从 6.8e8 到 3.7e9 —— 两套 id 空间量级差一截，还互相交叠，任何阈值都会把一侧判错。
+ *
+ * 所以改成看**来源账本的水位**：水位只在这条通道真的追平过之后才有值，
+ * 而在那之前所有行的 bid 才可能还是 seq 伪值。水位建立了 = 可信，没建立 = 保守处理
+ * （只补 bid，不把「id 变了」当重新收藏，免得把本地收藏标签冲掉）。
+ */
+
 export class SyncAbort extends Error {
   constructor(message) {
     super(message);
@@ -161,6 +172,8 @@ export async function syncKind(client, options) {
     full = false,
     dryRun = false,
     maxPages = 0,
+    // 来源账本里记下的「本地已确认覆盖到的最新收藏 id」。0 / 缺省 = 还不知道，退回旧判据。
+    priorMaxBid = 0,
     onProgress,
     label,
   } = options;
@@ -170,6 +183,16 @@ export async function syncKind(client, options) {
   const existing = Array.isArray(records) ? records : [];
   const knownIds = new Set(existing.map((r) => String(r.pid)));
   const existingById = new Map(existing.map((r) => [String(r.pid), r]));
+
+  // 本地「已经确认覆盖到哪一条」—— 来自来源账本（source_meta.max_bid），不是从当前记录里现算。
+  //
+  // 现算会把「上次被 --max-pages 截断时抓到的那几条新收藏」也算进去，等于同步自己把水位
+  // 抬高了：下一轮一翻第 1 页就看到比它小的 bid，立刻判追平，剩下的一大截永远补不上。
+  // 所以只有真的追平（翻到末尾 / bid 回落 / 连续两页已知）的那一次才推进它。
+  //
+  // 按通道各算各的：bid 是全站共用的 id 空间，四条通道的数字混在一个区间里，
+  // 拿全局最大值来判会让落后那条通道当场「追平」。priorMaxBid 由调用方按来源传入。
+  const trustedMaxBid = Number(priorMaxBid) > 0 ? Number(priorMaxBid) : 0;
 
   // 旧数据迁移保护：没有 id（收藏序号）就建立不起收藏顺序，增量会写出乱序文件。
   const missingSeq = existing.filter((r) => !(Number(r.id) > 0)).length;
@@ -189,6 +212,7 @@ export async function syncKind(client, options) {
   let page = 0;
   let consecutiveKnownPages = 0;
   let stoppedReason = '';
+  let maxBidSeen = 0;
   const startedAt = Date.now();
 
   for (;;) {
@@ -212,12 +236,19 @@ export async function syncKind(client, options) {
     }
 
     let newInPage = 0;
+    let pageMinBid = 0;
     for (const { item, bookmark } of items) {
       const record =
         kind === 'novel'
           ? normalizeNovel(item, bookmark, today)
           : normalizeIllust(item, bookmark, today);
       if (!record) continue;
+
+      const bid = Number(record.bid);
+      if (Number.isFinite(bid) && bid > 0) {
+        pageMinBid = pageMinBid === 0 ? bid : Math.min(pageMinBid, bid);
+        if (bid > maxBidSeen) maxBidSeen = bid;
+      }
 
       const pid = record.pid;
       if (fetchedIds.has(pid)) continue;
@@ -254,34 +285,38 @@ export async function syncKind(client, options) {
       break;
     }
 
-    // 追平判断要同时满足两个条件才成立：
-    //   a) 连续两页全已知 —— 单页全已知可能是分页位移造成的错觉；
-    //   b) 本地记录数已经接近服务端总数 —— 否则说明上次同步是被 --max-pages
-    //      截断的半截数据，此时前几页必然"全已知"，若就此停止将永远补不齐。
+    // 追平判断，两个判据按「账本里有没有可信位置」二选一：
+    //
+    //   有：本页最小 bid 回落到这个位置以内 —— 硬判据。它只会在真的追平时前进，
+    //      所以「上次被截断」这件事不会污染它：那一轮水位没动，这一轮自然继续往深翻。
+    //      bid 随收藏时间单调，翻到它以下就说明后面全是旧账，不必等「连续两页全已知」。
+    //
+    //   没有（新库 / 刚迁移完）：退回原来的「连续两页全已知 + 覆盖率 ≥90%」启发式。
+    //      等第一次真的追平，账本就有了位置，之后都走硬判据。
     const coverage = total > 0 ? existing.length / total : 1;
-    if (!full && consecutiveKnownPages >= 2 && coverage >= 0.9) {
+    const bidFellBack = trustedMaxBid > 0 && pageMinBid > 0 && pageMinBid <= trustedMaxBid;
+    if (!full && bidFellBack) {
+      stoppedReason = '已翻到本地已有区间（收藏 id 回落）';
+      break;
+    }
+    if (!full && trustedMaxBid === 0 && consecutiveKnownPages >= 2 && coverage >= 0.9) {
       stoppedReason = '连续两页均为已知收藏，判定已追平';
       break;
     }
   }
 
-  // ---- 分配收藏顺序号（id）----
+  // ---- 收藏顺序键 ----
   //
-  // fetched 是按收藏时间**倒序**的（index 0 最新）。要让最早的收藏拿到最小序号，
-  // 必须从数组末尾往前遍历赋值。序号一旦分配就不再重排 —— 取消收藏只留空洞，
-  // 否则取消一条会让后面几千条一起位移，diff 就彻底废了。
+  // 以前这里是同步层自己发号（从数组末尾往前，让最早的收藏拿到最小号）。现在不需要了：
+  // 直接用 pixiv 的 bid —— 它本身就是「越大越新」，一次给定、永远稳定，
+  // 而且公开与私密两个列表共用同一个 id 空间，跨列表也能比先后。
   //
-  // 顺带处理「重新收藏」：本地标了 removed 却又出现在列表里的记录，视为一次新收藏，
-  // 重新编号而不是保留旧序号，这符合「它现在是最新加进去的」这一事实。
-  const maxId = existing.reduce((max, r) => Math.max(max, Number(r.id) || 0), 0);
-  let nextId = maxId + 1;
-
-  for (let i = fetched.length - 1; i >= 0; i -= 1) {
-    const record = fetched[i];
+  // 拿不到 bid 的极少数情况（接口没给 bookmarkData）就沿用本地旧值；本地也没有就留空。
+  // 留空在排序里会垫到最前，比编一个假号更不容易误导。
+  for (const record of fetched) {
     const previous = existingById.get(String(record.pid));
-    const reusable = previous && Number(previous.id) > 0 && !previous.removed;
-    record.id = reusable ? Number(previous.id) : nextId;
-    if (!reusable) nextId += 1;
+    if (!(Number(record.bid) > 0) && Number(previous?.bid) > 0) record.bid = Number(previous.bid);
+    if (Number(record.bid) > 0) record.id = Number(record.bid);
   }
 
   // ---- 合并 ----
@@ -299,14 +334,36 @@ export async function syncKind(client, options) {
   } else {
     // 增量：只追加新记录，已有记录原样保留（增量只翻头部几页，没有完整更新视野，
     // 而且接口返回的 tags 顺序并不稳定，拿它覆盖旧值只会制造假 diff）。
-    // 例外是「重新收藏」的记录，需要替换掉原来那条带 removed 标记的旧记录。
+    //
+    // 例外一：重新收藏。本地标了 removed 又重新出现，或者**同一件作品的 bid 变了** ——
+    //   bid 属于收藏记录本身，取消后再收藏会拿到一个新值，这是「它确实被重新收了一次」
+    //   最直接的证据，不必再靠 removed 标记撞运气。
+    //   前提是本地 bid 可信（水位已建立），否则迁移期的 seq 伪值会让每条都看着像重收藏。
+    // 例外二：过渡期补值。bid 还不可信时只把 bid 补成真实值，其余字段一律不动，
+    //   免得把 tags 顺序之类的噪声（甚至本地收藏标签）写丢。
+    const bidChanged = (prev, next) => {
+      if (!(trustedMaxBid > 0)) return false;
+      const a = Number(prev?.bid);
+      const b = Number(next?.bid);
+      return a > 0 && b > 0 && a !== b;
+    };
     const revived = new Set(
-      fetched.filter((r) => existingById.get(String(r.pid))?.removed).map((r) => String(r.pid)),
+      fetched
+        .filter((r) => {
+          const previous = existingById.get(String(r.pid));
+          return previous?.removed || bidChanged(previous, r);
+        })
+        .map((r) => String(r.pid)),
     );
     merged = existing.filter((r) => !revived.has(String(r.pid)));
     for (const record of fetched) {
       const previous = existingById.get(String(record.pid));
-      if (!previous || previous.removed) merged.push(record);
+      if (!previous || previous.removed || bidChanged(previous, record)) {
+        merged.push(record);
+      } else if (!(trustedMaxBid > 0) && Number(record.bid) > 0 && Number(previous.bid) !== Number(record.bid)) {
+        previous.bid = Number(record.bid);
+        previous.id = Number(record.bid);
+      }
     }
   }
 
@@ -325,12 +382,14 @@ export async function syncKind(client, options) {
 
   // ---- 总账核对 ----
   //
-  // 增量判「追平」靠的是「连续两页已知 + 本地数 ≥ 服务端 90%」，这有个盲区：
-  // 收藏可见性从私密改成公开时，**收藏时间不变**，作品还待在列表中间，
+  // 增量判「追平」现在靠 bid 回落，但可见性搬移仍是个盲区：公开↔私密切换**不改 bid**
+  // （2026-12 实测确认），作品只是换了个列表，位置还按原来的先后待在中间，
   // 增量只翻头部永远够不到它 —— 而覆盖率又够高，于是每次都判追平，这条就再也补不上。
   // 所以追平之后核一次账：差得太多就提示跑全量。抓不到零星几条，但能抓住大洞。
   const caughtUp =
-    stoppedReason === '已翻到列表末尾' || stoppedReason === '连续两页均为已知收藏，判定已追平';
+    stoppedReason === '已翻到列表末尾' ||
+    stoppedReason === '连续两页均为已知收藏，判定已追平' ||
+    stoppedReason === '已翻到本地已有区间（收藏 id 回落）';
   const activeAfter = merged.filter((record) => !record.removed).length;
   const gap = total > 0 ? total - activeAfter : 0;
   const warning =
@@ -348,6 +407,9 @@ export async function syncKind(client, options) {
     kind: `${kind === 'novel' ? '小说' : '插画/漫画'}（${visibility === 'private' ? '私密' : '公开'}）`,
     lastSync: new Date().toISOString().replace('T', ' ').slice(0, 19),
     sourceTotal: total || undefined,
+    // 水位只在真的追平时前进。被截断 / 中途停止的那一轮原样返回旧值（可能是 undefined），
+    // 下一轮仍从老位置继续往深翻 —— 这是「自己抬高水位」那个坑的解药。
+    maxBid: (caughtUp ? Math.max(trustedMaxBid, maxBidSeen) : trustedMaxBid) || undefined,
   };
 
   if (!dryRun) {
@@ -371,6 +433,8 @@ export async function syncKind(client, options) {
     removed: newlyRemoved,
     changed,
     stoppedReason,
+    // 这次同步之后账本里的水位（没追平时与进来时相同）
+    maxBid: meta.maxBid,
     // 本地和服务端对不上账时的提示（只在增量追平后算），调用方负责显示
     warning,
     elapsedMs: Date.now() - startedAt,
