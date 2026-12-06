@@ -71,7 +71,7 @@
   仍可能被别人这几分钟的改动盖掉；彻底修要在锁内重读再按 pid 合并，未立项）
 - ✅ **19** 点进作品页时，队列里本作品的页被**倒序**提到队首 — `720e0eb`
   - 改为「扫一遍待办、整批 splice 到快速车道队头」：新缺页与提升上来的老页合成一批、按页码升序；
-    顺序逻辑抽到 `viewer/queue-order.mjs`（`insertBatch` / `spliceOut` / `mergeHeadPages`），自测 4 项覆盖
+    顺序逻辑抽到 `src/queue-order.mjs`（`insertBatch` / `spliceOut` / `mergeHeadPages`），自测 4 项覆盖
 
 ---
 
@@ -201,7 +201,7 @@ pixiv 帮助中心有官方条目「小説作品の本文内に使える pixiv �
 ### 26.3 实现方案
 
 1. **解析器（纯函数）**
-   - 新增 `viewer/novel-markup.js`（ESM；`package.json` 已是 `type: module`，浏览器用
+   - 新增 `web/novel-markup.js`（ESM；`package.json` 已是 `type: module`，浏览器用
      `await import('./novel-markup.js')`，Node 自测直接 import）。
    - 输入正文，输出 token 数组：`text` / `image`（uploaded 或 pixiv）/ `newpage` /
      `chapter` / `jump` / `link` / `ruby` / `bold` / `italic` / `emphasis`；未知 `[...]`
@@ -300,5 +300,5 @@ pixiv 帮助中心有官方条目「小説作品の本文内に使える pixiv �
 - `.cmd` 在工作区是 **GBK（936）** 编码，仓库里存 UTF-8（`.gitattributes` 的
   `working-tree-encoding=GBK`）。cmd.exe 按系统 ANSI 页解析脚本，存成 UTF-8 中文必乱码；
   改脚本时注意保存编码，别被编辑器顺手转成 UTF-8。
-- 改 `viewer/server.mjs` 或 `src/*` 要重启查看器 —— 托盘菜单里有「重启后端」，不用重开 `PERView.exe`。
+- 改 `server/server.mjs` 或 `src/*` 要重启查看器 —— 托盘菜单里有「重启后端」，不用重开 `PERView.exe`。
 - `config.example.json` 是给人抄的模板：`config.json` 结构有变动时要跟着更新。

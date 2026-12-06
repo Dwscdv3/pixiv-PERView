@@ -62,7 +62,7 @@ import { parse } from '../src/store.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
-/** 与 viewer/server.mjs 的 SOURCES 一致：文件名 → 来源键。 */
+/** 与 server/server.mjs 的 SOURCES 一致：文件名 → 来源键。 */
 const SOURCES = [
   { key: 'illustPublic', file: 'bookmarks-illust.json' },
   { key: 'illustPrivate', file: 'bookmarks-illust-private.json' },

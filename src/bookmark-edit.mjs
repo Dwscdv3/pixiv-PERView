@@ -194,7 +194,7 @@ export async function saveBookmarkToPixiv(client, { kind, pid, tags, isPrivate, 
  *     不要制造两条同 pid 的记录
  * ═══════════════════════════════════════════════════════════════ */
 
-/** kind + 可见性 → 数据文件的键，和 viewer/server.mjs 的 SOURCES 对应。 */
+/** kind + 可见性 → 数据文件的键，和 server/server.mjs 的 SOURCES 对应。 */
 export function sourceKeyOf(kind, isPrivate) {
   if (kind === 'novel') return isPrivate ? 'novelPrivate' : 'novelPublic';
   return isPrivate ? 'illustPrivate' : 'illustPublic';

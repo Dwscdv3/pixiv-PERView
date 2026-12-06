@@ -41,7 +41,7 @@ export class AiError extends Error {}
  * 优先按空行切（作者真的分段）；整篇没有空行时退化成按单换行切，
  * 否则「一首诗」会被当成一个巨大段落，译文的段落对不上原文。
  *
- * 前端也有一份同样的切分（viewer/app.js 的 splitParagraphs）——
+ * 前端也有一份同样的切分（web/app.js 的 splitParagraphs）——
  * 那边负责把原文和译文按段穿插，必须与这里切出同样的结果，改一处要改两处。
  */
 export function splitParagraphs(text) {

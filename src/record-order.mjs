@@ -1,5 +1,5 @@
 /**
- * 作品列表排序。从 viewer/server.mjs 抽出来，好让 selftest 直接覆盖。
+ * 作品列表排序。从 server/server.mjs 抽出来，好让 selftest 直接覆盖。
  *
  * 四档固定顺序 + 一档随机：
  *   asc    最早收藏在前（按收藏序号 id 升序）

@@ -9,17 +9,8 @@ data/
 # 迁移前的整份快照（tools/migrate-sqlite.mjs 生成），同样是个人数据
 data.bak*/
 
-# 收藏标签映射缓存（可重建，不入库）
+# 收藏标签映射缓存、缩略图、调试截图、临时浏览器 profile（可重建，不入库）
 .cache/
-viewer/.thumbs/
-
-# 查看器的临时产物（调试截图、临时浏览器 profile）
-viewer/.edgeprofile*/
-viewer/_shot.png
-viewer/_dom.html
-viewer/_cdp.mjs
-viewer/_guard.mjs
-viewer/_guard*.png
 
 # 依赖与运行产物
 node_modules/
