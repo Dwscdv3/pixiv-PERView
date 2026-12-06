@@ -41,7 +41,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { dbPath, inTransaction, loadPageOrigSizes, openDb, recordPageOrigSize, UGOIRA_ORIG_PAGE } from '../src/db.mjs';
-import { acquireInstanceLock, formatBusyMessage } from '../viewer/instance-lock.mjs';
+import { acquireInstanceLock, formatBusyMessage } from '../server/instance-lock.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const IMAGES_DIR = path.join(ROOT, 'images');

@@ -25,7 +25,7 @@
  * 这份数据丢过一次（目录被误清空），而库里有事务保护，也不会被一次 `rm` 带走。
  * 组只有几十个，启动时读一次、写时同步内存，不必每次查库。
  */
-import { inTransaction, loadTagGroups, replaceTagGroups } from '../src/db.mjs';
+import { inTransaction, loadTagGroups, replaceTagGroups } from './db.mjs';
 
 /**
  * pixiv 把「没打标签」的作品自动归到「未分類」，它不是用户的标签，

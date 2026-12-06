@@ -19,7 +19,7 @@
  * PERView 托盘启动器（PLAN 11.4）。
  *
  * 职责卡死在四件事上，别往里加业务逻辑：
- *   1. 起 node（viewer/server.mjs），接管 stdout / stderr / stdin
+ *   1. 起 node（server/server.mjs），接管 stdout / stderr / stdin
  *   2. 从 stdout 里认 [launch] url= 这一行握手，拿到真实地址（端口可能因占用 +1，不许自己拼）
  *   3. 托盘三个动作：打开前端 / 查看标准输出 / 退出
  *   4. 退出时往 stdin 写 shutdown，等 [launch] bye；30 秒还没 bye 才 Kill
@@ -172,7 +172,7 @@ namespace PERView
             var psi = new ProcessStartInfo
             {
                 FileName = "node",
-                Arguments = openBrowser ? "viewer\\server.mjs" : "viewer\\server.mjs --no-open",
+                Arguments = openBrowser ? "server\\server.mjs" : "server\\server.mjs --no-open",
                 WorkingDirectory = baseDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -315,7 +315,7 @@ namespace PERView
                 // 挂了也还能点重启，不用整个启动器一起重开
                 restartItem.Enabled = true;
 
-                // 3 = 后端自己的单实例锁没抢到（viewer/instance-lock.mjs）。
+                // 3 = 后端自己的单实例锁没抢到（server/instance-lock.mjs）。
                 // 具体是谁在跑写在上面那几行日志里，这里只说该怎么办。
                 if (code == 3)
                 {

@@ -81,18 +81,18 @@ import { withDefaults } from './config.mjs';
 import { RateLimiter } from './http.mjs';
 import { planTagConversion } from './tag-convert.mjs';
 import { dueArtists, nextCheckSchedule, periodDays, scorePenalty } from './artist-schedule.mjs';
-import { createTagGroupStore, normalizeGroups } from '../viewer/tag-groups.mjs';
-import { insertBatch, mergeHeadPages, spliceOut } from '../viewer/queue-order.mjs';
+import { createTagGroupStore, normalizeGroups } from './tag-groups.mjs';
+import { insertBatch, mergeHeadPages, spliceOut } from './queue-order.mjs';
 import {
   acquireInstanceLock,
   formatBusyMessage,
   lockTarget,
-} from '../viewer/instance-lock.mjs';
+} from '../server/instance-lock.mjs';
 import { hasUsableMeta, isPlaceholderText } from './placeholder.mjs';
-import { compileQuery, matches as matchQuery, haystackOf, invalidateHaystack } from '../viewer/query.mjs';
-import { createTagIndex } from '../viewer/tag-index.mjs';
+import { compileQuery, matches as matchQuery, haystackOf, invalidateHaystack } from './query.mjs';
+import { createTagIndex } from './tag-index.mjs';
 import { buildTranslatePrompt, parseTranslation, splitParagraphs } from './ai.mjs';
-import { normalizeDelays } from '../viewer/ugoira.mjs';
+import { normalizeDelays } from '../server/ugoira.mjs';
 import { decodeHtmlEntities, htmlToText } from './html-text.mjs';
 import { orderRecords, seededShuffle } from './record-order.mjs';
 import {

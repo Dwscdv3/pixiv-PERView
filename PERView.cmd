@@ -31,7 +31,7 @@ echo   Closing the console with Ctrl+C shuts down cleanly.
 echo ==========================================================
 echo.
 
-node viewer\server.mjs
+node server\server.mjs
 set "EXITCODE=%ERRORLEVEL%"
 
 echo.

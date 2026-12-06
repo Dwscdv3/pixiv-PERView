@@ -39,7 +39,7 @@
  * 解析失败不抛错：宁可返回一个宽松的 AST，也不要让用户的半截输入把整个列表打成空白。
  */
 
-import { parseRatingTag } from '../src/rating.mjs';
+import { parseRatingTag } from './rating.mjs';
 
 const KEYWORDS = new Set(['AND', 'OR', 'NOT']);
 

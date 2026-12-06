@@ -35,7 +35,7 @@ import { fileURLToPath } from 'node:url';
 
 import { readAccounts, userPaths } from '../src/accounts.mjs';
 import { dbPath, inTransaction, loadTagGroups, openDb, replaceTagGroups } from '../src/db.mjs';
-import { normalizeGroups } from '../viewer/tag-groups.mjs';
+import { normalizeGroups } from '../src/tag-groups.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = new Set(process.argv.slice(2));

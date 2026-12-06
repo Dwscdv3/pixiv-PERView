@@ -48,7 +48,7 @@ import { dbPath, openDb, inTransaction } from '../src/db.mjs';
 import { RateLimiter } from '../src/http.mjs';
 import { RequestPacer, DEFAULT_PACER } from '../src/pacer.mjs';
 import { PixivClient } from '../src/pixiv.mjs';
-import { acquireInstanceLock, formatBusyMessage } from '../viewer/instance-lock.mjs';
+import { acquireInstanceLock, formatBusyMessage } from '../server/instance-lock.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 

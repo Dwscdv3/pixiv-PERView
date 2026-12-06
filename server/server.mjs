@@ -26,7 +26,7 @@
  *   1. 记录全部预加载进内存（约 1.5 万条 / 十几 MB），换掉每次请求读盘的延迟。
  *   2. 缩略图由 ImageMagick 现场转成 360px JPEG 并落盘缓存。AVIF 解码比 JPEG 慢 3~5 倍，
  *      网格里直接铺原图会让滚动卡住，这一步是必做的而不是优化。
- *   3. 只服务 viewer 目录下的白名单静态文件，且路径经过校验 —— 本地服务也不能留穿越漏洞。
+ *   3. 只服务 web 目录下的白名单静态文件，且路径经过校验 —— 本地服务也不能留穿越漏洞。
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -83,11 +83,11 @@ import {
 } from '../src/bookmark-edit.mjs';
 import { RateLimiter, httpsGetWithRetry, httpsRequest } from '../src/http.mjs';
 import { lastMagickProgress, stripMagickMonitor } from '../src/magick.mjs';
-import { compileQuery, matches as matchQuery, haystackOf, invalidateHaystack } from './query.mjs';
-import { createTagIndex } from './tag-index.mjs';
-import { insertBatch, mergeHeadPages, spliceOut } from './queue-order.mjs';
+import { compileQuery, matches as matchQuery, haystackOf, invalidateHaystack } from '../src/query.mjs';
+import { createTagIndex } from '../src/tag-index.mjs';
+import { insertBatch, mergeHeadPages, spliceOut } from '../src/queue-order.mjs';
 import { parseRatingTag } from '../src/rating.mjs';
-import { createTagGroupStore } from './tag-groups.mjs';
+import { createTagGroupStore } from '../src/tag-groups.mjs';
 import { planTagConversion } from '../src/tag-convert.mjs';
 import { createGuard, DEFAULT_GUARD } from '../src/guard.mjs';
 import { acquireInstanceLock, formatBusyMessage } from './instance-lock.mjs';
@@ -118,8 +118,8 @@ const IMAGES_DIR = path.join(ROOT, 'images');
 // 队列连续下载时复用同一个临时目录，由服务端负责生命周期
 const TMP_DIR = path.join(IMAGES_DIR, '.tmp');
 const ORIG_DIR = path.join(IMAGES_DIR, 'orig');
-const THUMB_DIR = path.join(ROOT, 'viewer', '.thumbs');
-const VIEWER_DIR = path.join(ROOT, 'viewer');
+const THUMB_DIR = path.join(ROOT, '.cache', 'thumbs');
+const WEB_DIR = path.join(ROOT, 'web');
 const CONFIG_PATH = path.join(ROOT, 'config.json');
 
 const BASE_PORT = 7788;
@@ -179,11 +179,11 @@ const state = {
   config: null,
   guard: null, // 防封号守卫，见 src/guard.mjs
   pacer: null, // 请求节奏（随机长休息），见 src/pacer.mjs
-  tagGroups: null, // 标签组，见 viewer/tag-groups.mjs
-  // 标签倒排（tag: 语法用），见 viewer/tag-index.mjs。启动时按整个查询池建一次，
+  tagGroups: null, // 标签组，见 src/tag-groups.mjs
+  // 标签倒排（tag: 语法用），见 src/tag-index.mjs。启动时按整个查询池建一次，
   // 之后跟着增删 / 改收藏标签 / 同步做增量
   tagIndex: createTagIndex(),
-  media: null, // 原图 / 压缩版的索引，见 viewer/media.mjs
+  media: null, // 原图 / 压缩版的索引，见 server/media.mjs
   convert: null, // 正在跑的「组内标签批量转换」任务
   // 本次运行里新标成失效的 pid：前端靠它把卡片就地改成「已失效」，不用整页重载
   unavailable: new Set(),
@@ -8287,15 +8287,15 @@ function serveStatic(req, res, url) {
   const clean = url.split('?')[0];
   const name = clean === '/' ? 'index.html' : clean.slice(1);
 
-  // 白名单 + 防穿越：只允许 viewer 目录下的纯文件名
+  // 白名单 + 防穿越：只允许 web 目录下的纯文件名
   if (!/^[\w.-]+$/.test(name)) {
     res.writeHead(400);
     res.end('bad path');
     return;
   }
 
-  const filePath = path.join(VIEWER_DIR, name);
-  if (!filePath.startsWith(VIEWER_DIR + path.sep)) {
+  const filePath = path.join(WEB_DIR, name);
+  if (!filePath.startsWith(WEB_DIR + path.sep)) {
     res.writeHead(403);
     res.end('forbidden');
     return;
