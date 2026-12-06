@@ -132,6 +132,141 @@
 
 ---
 
+## 26. 小说阅读器：pixiv 小说记法解析与插图渲染
+
+**背景（2026-12-06 调研）**：本地 206 篇小说正文里，24 篇带插图标记（13 篇
+`[uploadedimage:]`、12 篇 `[pixivimage:]`，单篇最多 8 张 / 6 处）。现在 `openReader()`
+用 `textContent` 直接显示，标记原样露在正文里，图一张都不显示。目标是把正文里的
+标记渲染成插图、分页、章节目录、内外链和注音，插图尽量离线可看。
+
+### 26.1 官方文档：有，且是完整的
+
+pixiv 帮助中心有官方条目「小説作品の本文内に使える pixiv 小説記法の特殊タグとは？」：
+
+- JA：<https://www.pixiv.help/hc/ja/articles/235584168>
+- ZH：<https://www.pixiv.help/hc/zh-cn/articles/235584168>
+- 正文可直接取：<https://www.pixiv.help/api/v2/help_center/ja/articles/235584168.json>
+
+官方登记的全部标签（2026-12 版）：
+
+| 语法 | 作用 | 官方说明 |
+| --- | --- | --- |
+| `[chapter:章节标题]` | 章节标题 | 加大加粗，阅读页左侧生成目录 |
+| `[newpage]` | 分页 | 此标签之后的文字显示在下一页 |
+| `[uploadedimage:上传插图ID]` | 上传插图 | 编辑器直接上传，**每篇上限 30 个** |
+| `[pixivimage:作品ID]` | 引用站内作品 | **每篇上限 300 个**；他人作品需作者在「挿絵使用承認」页批准后才显示 |
+| `[pixivimage:作品ID-页码]` | 引用多页作品的指定页 | 页码是**从 1 起**的页序号（本地实测吻合：`74378203` 共 2 页，`-2` 对应 `_p1`） |
+| `[jump:目标页码]` | 跳转到本文指定页 | 做目录 / 游戏书用 |
+| `[[jumpuri:标题 > 链接URL]]` | 超链接 | 可指向 pixiv 内外任意网址 |
+| `[[rb:汉字 > 注音]]` | 注音 | 支持平假名、片假名、汉字、字母 |
+| `[b:文本]` | 加粗 | 官方 2026 版新增，本地方言里暂未出现 |
+| `[i:文本]` | 斜体 | 同上 |
+| `[[emphasismark:文本>﹅]]` | 傍点 | `﹅` 可换成 `・`、`○` 等任意 1 个字符；简中在字下、其余横排在字上 |
+
+**官方没有文档化的部分**：`/ajax/novel/{id}` 返回的 `images` 映射、上传插图的真实 URL
+规则。这两项只能按接口实样处理（见 26.2）。
+
+### 26.2 小说接口分析
+
+- **端点**：`GET https://www.pixiv.net/ajax/novel/{id}?lang=zh`。需要 Cookie、Referer、
+  User-Agent，返回 `{ error, message, body }`。本地走 `PixivClient.ajax()`，打开小说时用
+  快速车道（`fast: true`）。
+- **本地代码已用的字段**（`ensureNovel()` / `normalizeNovel()`）：`content`、`textCount`、
+  `coverUrl`、`title`、`userName`、`description`、`userId`、`createDate`/`uploadDate`、
+  `language`、`tags`、`xRestrict`、`aiType`。
+- **第三方缓存实样**（<https://api.linpx.ink/pixiv/novel/25746285/cache>，字段可能被 linpx
+  归一化）：`id`、`desc`、`tags`、`title`、`aiType`、`images`、`series`、`userId`、`content`、
+  `coverUrl`、`userName`、`createDate`、`pixivLikeCount`、`pixivReadCount`、`next`、`prev`。
+- **`images` 结构**（实样确认）：
+  ```json
+  "images": {
+    "21990121": {
+      "origin": "https://i.pximg.net/c/1200x1200/novel-cover-master/img/.../tei311685542711_..._master1200.jpg",
+      "preview": "https://i.pximg.net/c/480x960/novel-cover-master/img/.../tei311685542711_..._master1200.jpg"
+    }
+  }
+  ```
+  key 是正文里 `[uploadedimage:21990121]` 的 ID；URL 文件名里的 `tei...` 与它**不同**，
+  所以必须查表，不能从 ID 拼 URL。`origin` 实测是 1200×1200 的 master 档，预览图 480×960，
+  都在 `novel-cover-master` 路径下，需要 `Referer: https://www.pixiv.net/`。
+- **`pixivimage` 接口不给 URL**：只能拿 `{作品ID}` 去 `/ajax/illust/{id}/pages`，或直接用
+  本地已下载的 `images/{id}_p{页码-1}.avif`。本地 15 个被引用 pid 中，1 个不在 artworks 表、
+  多数页也没下载，要允许缺图占位。
+- **本地现状的缺口**：`ensureNovel()` 只把 `content` 写进 `images/{pid}.txt`，`images` 映射
+  直接丢掉；所以已有的 206 篇即使联网也还原不出上传插图的 URL。正文标记本身是完整的，
+  不需要重下正文。
+- **官方以外的兼容写法**：本地出现过 `[jump:https://...]`（把 URL 当页码用，1 处）；
+  老数据里 `[[jumpuri:标题 >URL]]` 的 `>` 前不一定有空格。解析器要容错。
+
+### 26.3 实现方案
+
+1. **解析器（纯函数）**
+   - 新增 `viewer/novel-markup.js`（ESM；`package.json` 已是 `type: module`，浏览器用
+     `await import('./novel-markup.js')`，Node 自测直接 import）。
+   - 输入正文，输出 token 数组：`text` / `image`（uploaded 或 pixiv）/ `newpage` /
+     `chapter` / `jump` / `link` / `ruby` / `bold` / `italic` / `emphasis`；未知 `[...]`
+     原样当文本，不吞内容。
+   - 匹配顺序先图片、再分页/章节、再链接/注音、最后 b/i/em；所有 URL 参数 `trim()`。
+   - 页码：裸 `[pixivimage:ID]` = 第 1 页；`-N` = 第 N 页（1 起），本地文件取 `_p{N-1}`。
+   - `[jump:N]` 是页码；`[jump:URL]` 按旧写法当外链；其余当文本。
+
+2. **数据层：把 `images` 映射留下**
+   - `ensureNovel()` 拿到 `body.images` 后，只保留正文实际引用到的 ID，写侧车
+     `images/{pid}.images.json`（临时文件 + rename，和现有写 txt 的原子性一致）。
+   - 老小说（已有 txt、无侧车）在正文含 `[uploadedimage:` 时补抓一次详情、写侧车；
+     只有 13 篇，且只在打开时触发，不做全量后台扫。
+   - 不预下载图片；映射本身约 1KB/篇，磁盘可忽略。
+
+3. **后端路由**
+   - 新增 `GET /api/novel-image/{pid}/{imageId}`：
+     先查 `images/novel/{pid}/{imageId}.{ext}` 本地缓存；缺失时按侧车 `origin` 下载
+     （`state.imageLimiter` + `httpsGetWithRetry`，带 Referer，60s 超时），原子写盘再返回；
+     侧车缺失则先补抓一次详情；失败回 404 JSON，前端显示占位。
+   - `pixivimage` 复用现有 `GET /api/full/{illustPid}/{page-1}`：本地有就直出，缺页由
+     `ensurePage()` 走原有下载/限速/去重链路按需补。若不想在阅读时隐式下载，可加
+     `?localOnly=1` 让缺页直接 404，前端给「下载这一页」按钮（默认建议 localOnly）。
+   - 上传插图的缓存目录放 `images/novel/{pid}/`；现有 `scanByPid()` 只认
+     `^(\d+)_p(\d+)` / `^(\d+)\.txt`，子目录不会混进媒体统计。
+
+4. **前端渲染**
+   - `openReader()` 把 `els.rdBody.textContent = data.content` 换成 token 渲染；
+     全部用 `document.createTextNode` / `createElement`，不拼 `innerHTML`。
+   - 文本节点保持 `white-space: pre-wrap`（现有 `.rd-body` 已是）。图片用
+     `<img loading="lazy">`；独占一行的标记渲染成块级 figure，同一行连续的多个标记
+     包进 flex 行（`25746285` 末尾一行 5 张），点击开大图。
+   - `[newpage]` 渲染成页分隔线 + `id="rd-page-N"` 锚点；`[jump:N]` 滚到锚点。
+     MVP 不做真正的翻页器，先保留全文滚动。
+   - `[chapter:]` 渲染 `<h3 id="rd-chapter-N">`，并在左侧栏生成章节目录，点击滚动。
+   - `[[jumpuri:]]` 只允许 `http:`/`https:`，加 `target="_blank" rel="noopener noreferrer"`；
+     其他协议按纯文本处理。
+   - `[[rb:]]` → `<ruby>`/`<rt>`；`[b:]` → `<strong>`；`[i:]` → `<em>`；
+     `[[emphasismark:文本>﹅]]` → `<span class="rd-em" data-mark="﹅">`，CSS 用
+     `text-emphasis: filled` + `text-emphasis-position`。
+   - 缺图占位：虚线框 + 「插图缺失」+ 原标记 `title`；不阻塞正文。
+
+5. **测试（`npm run selftest`）**
+   - 解析器：11 种标记逐一断言；裸 `pixivimage` 与 `-N` 的页码映射；连续多个图片；
+     同行/独占一行；未知标记原样保留；`[jump:URL]` 旧写法；URL 仅放行 http/https；
+     含 `<script>` 的文本只当文本。
+   - 映射：只保留被引用的 `images` key；侧车读写幂等；缺侧车的判定。
+   - 浏览器实测：`25746285`（8 张上传图、末尾 5 连图）、`8142868`（6 处引用）、
+     `10937551`（`[newpage]`）、`16359286`（`[chapter:]`）、`62798211`（缺页占位）。
+     按项目惯例用无头 Chrome/CDP 打她正在跑的实例，不重启后端。
+
+### 26.4 待定 / 风险
+
+- **侧车放哪**：`images/{pid}.images.json` 最省事；若以后想按账号或进 DB 再说。
+  按项目约定「丢了能不能重算」——能重抓，但离线要能看，所以不能只放 `.cache/`。
+- **上传图清晰度**：接口 `origin` 是 1200×1200 master，不是真正的原图；阅读够用。
+  若以后要原图，需要再验证 `novel-cover-original` 路径。
+- **他人作品审批**：`pixivimage` 可能被作者拒绝显示；本地有文件就显示，没有就给占位，
+  不把它当错误。
+- **自动下载 vs 手动**：`/api/full` 默认缺页就下，可能一次触发 6 个请求；建议阅读时
+  用 `localOnly=1`，用户点占位再下载，避免打开小说就扎堆请求。
+- **换行/图片分组**：`pre-wrap` 下连续图片之间的空白文本节点要清掉，否则行距会被撑开。
+
+---
+
 ## 通用注意
 
 - **配置热更新**：除 `launch.port` 外全部即改即生效 —— `proxy` 换掉 client 的代理，
