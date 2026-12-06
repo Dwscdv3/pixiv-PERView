@@ -33,7 +33,7 @@
  *                   因为「这件作品在 pixiv 上还在不在」跟哪个账号看到它无关。
  *   bookmarks       用户自己的东西：收藏序号、私有标签、可见性、首次看到时间。
  *                   按账号 + pid 唯一，一件作品在一个账号里只占一行。
- *   artists         作者索引：名字、抓取游标、下次检查时间。跨账号共用。
+ *   artists         作者索引：名字、抓取游标、下次检查时间；简介与联系方式（full=1 才有）。跨账号共用。
  *   artist_ratings  作者评分。**用户数据**，按账号分开存，绝不能进 artists。
  *
  * 库是 node:sqlite（Node 22+ 自带，不引入依赖）。它在 22.x 还带
@@ -71,7 +71,7 @@ const LEGACY_DB_FORMATS = new Set(['dollery/db/1', 'perview/db/1']);
  * 版本比代码新（用户装回了旧版）时直接报错，而不是让 `CREATE TABLE IF NOT EXISTS`
  * 悄悄跳过、然后读到一堆缺列的行。
  */
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 11;
 
 /**
  * 结构升级：键是「升到第几版」，按顺序跑。
@@ -79,6 +79,26 @@ const SCHEMA_VERSION = 8;
  * 只做能安全重复执行的改动（先查再改），失败也不至于把库弄坏。
  */
 const MIGRATIONS = {
+  // 11：小说封面地址。列表接口里小说的 `url` 就是封面图（novel-cover-master），
+  // 以前归一化时被覆盖成作品页地址、白白丢掉。存量由「媒体维护 → 补齐封面」现填。
+  11(db) {
+    const columns = db.prepare('PRAGMA table_info(artworks)').all().map((row) => row.name);
+    if (!columns.includes('cover_url')) db.exec('ALTER TABLE artworks ADD COLUMN cover_url TEXT');
+  },
+  // 10：新表 artwork_views（账号 × 作品 → 最后查看时间）。表由 SCHEMA 的
+  // CREATE TABLE IF NOT EXISTS 建好，老库升级时没有要搬的旧数据，空壳占位。
+  // 为什么单独一张表、不放进 bookmarks：看过的作品可以从来没收藏过（作者页里
+  // 那些未收藏的作品也能点开），写进 bookmarks 等于凭空收藏。
+  10() {},
+  // 9：作者资料。简介（comment）从关注列表的 userComment 也能补一部分，
+  // 网页 / Twitter / Instagram / Pawoo 只在 /ajax/user/{uid}?full=1 里，
+  // 所以按作者逐个抓。profile_at 记「整份资料抓过没有」，批量补的时候据此跳过。
+  9(db) {
+    const columns = db.prepare('PRAGMA table_info(artists)').all().map((row) => row.name);
+    for (const name of ['bio', 'webpage', 'twitter', 'instagram', 'pawoo', 'profile_at']) {
+      if (!columns.includes(name)) db.exec(`ALTER TABLE artists ADD COLUMN ${name} TEXT`);
+    }
+  },
   // 8：新表 page_sizes（每页原图的字节数）。表本身由 SCHEMA 的 CREATE TABLE IF NOT EXISTS
   // 建好，这里没有要改的旧数据 —— 存量原图的尺寸由启动时的回填补进去（见 server 的
   // backfillPageOrigSizes）。留这个空壳是为了让版本号一路升上去，别的版本也要有个位置。
@@ -181,6 +201,8 @@ export const ARTWORK_FIELDS = [
   'ai_type',
   'status',
   'url',
+  // 小说的封面图（master 档）。插画 / 漫画 / 动图为空；只在下载和补封面时用。
+  'cover_url',
 ];
 
 /**
@@ -233,7 +255,8 @@ CREATE TABLE IF NOT EXISTS artworks (
   x_restrict    INTEGER,
   ai_type       INTEGER,
   status        TEXT,
-  url           TEXT
+  url           TEXT,
+  cover_url     TEXT
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS artworks_author ON artworks(author_id);
@@ -264,7 +287,15 @@ CREATE TABLE IF NOT EXISTS artists (
   avatar        TEXT,
   cursor        TEXT,
   last_sync     TEXT,
-  next_check_at TEXT
+  next_check_at TEXT,
+  -- 资料：简介与联系方式只在 /ajax/user/{uid}?full=1 里；关注列表的 userComment 只能补简介。
+  -- profile_at 为空 = 还没整份抓过（批量补作者信息据此跳过已抓的）。
+  bio           TEXT,
+  webpage       TEXT,
+  twitter       TEXT,
+  instagram     TEXT,
+  pawoo         TEXT,
+  profile_at    TEXT
 ) WITHOUT ROWID;
 
 -- 当前账号关注了谁。和收藏一样是「账号 × 作者」的关系，但只关心有没有，
@@ -296,6 +327,16 @@ CREATE TABLE IF NOT EXISTS artist_ratings (
   score     INTEGER,
   at        TEXT,
   PRIMARY KEY (account, artist_id)
+) WITHOUT ROWID;
+
+-- 最后查看时间：账号 × 作品，毫秒时间戳。
+-- 单独一张表而不是 bookmarks 的一列：看过的作品可以从来没收藏过（作者页里
+-- 未收藏的那些也能点开），写进 bookmarks 等于凭空收藏。
+CREATE TABLE IF NOT EXISTS artwork_views (
+  account   TEXT NOT NULL,
+  pid       TEXT NOT NULL,
+  viewed_at INTEGER NOT NULL,
+  PRIMARY KEY (account, pid)
 ) WITHOUT ROWID;
 
 -- 每页原图的字节数。下载原图时记一次，之后即使把原图删了也留着。
@@ -466,6 +507,10 @@ export function toRecord(artworkRow, bookmarkRow) {
     const value = fromCell(artworkRow?.[field], field);
     if (value !== undefined) record[field] = value;
   }
+  // 最后查看时间来自 artwork_views（按账号），不是作品层字段 —— 查询里用
+  // `v.viewed_at AS last_viewed` 带出来，没看过就是 undefined。
+  const viewedAt = artworkRow?.last_viewed;
+  if (viewedAt !== undefined && viewedAt !== null) record.last_viewed = Number(viewedAt);
   for (const field of BOOKMARK_FIELDS) {
     const value = fromCell(bookmarkRow?.[field], field);
     if (value === undefined) continue;
@@ -503,7 +548,10 @@ function upsertSql(table, columns, conflict, { keepExisting = false, overwrite =
 
 const ARTWORK_COLUMNS = ARTWORK_FIELDS;
 const BOOKMARK_COLUMNS = ['account', 'source', 'pid', ...BOOKMARK_FIELDS];
-const ARTIST_COLUMNS = ['artist_id', 'name', 'avatar', 'cursor', 'last_sync', 'next_check_at'];
+const ARTIST_COLUMNS = [
+  'artist_id', 'name', 'avatar', 'cursor', 'last_sync', 'next_check_at',
+  'bio', 'webpage', 'twitter', 'instagram', 'pawoo', 'profile_at',
+];
 const RATING_COLUMNS = ['account', 'artist_id', 'score', 'at'];
 
 /**
@@ -599,6 +647,12 @@ export function createWriter(db) {
         cursor: artist.cursor ?? null,
         last_sync: artist.last_sync ?? artist.lastSync ?? null,
         next_check_at: artist.next_check_at ?? artist.nextCheckAt ?? null,
+        bio: artist.bio ?? null,
+        webpage: artist.webpage ?? null,
+        twitter: artist.twitter ?? null,
+        instagram: artist.instagram ?? null,
+        pawoo: artist.pawoo ?? null,
+        profile_at: artist.profile_at ?? artist.profileAt ?? null,
       };
       artistStmt.run(...pick(row, ARTIST_COLUMNS));
     },
@@ -638,6 +692,21 @@ export function applyDelta(db, { account, source, records, pids, deleted, meta =
   });
 }
 
+/**
+ * 记一次「打开作品」：最后查看时间按账号、按作品各一行，重复打开就覆盖。
+ *
+ * 故意不经过文档层：查看时间是账号自己的数据，和收藏记录无关 ——
+ * 看一件从没收藏的作品不该让它在收藏列表里多出一行。
+ */
+export function recordView(db, account, pid, at = Date.now()) {
+  if (!db || !account || !pid) return false;
+  db.prepare(
+    `INSERT INTO artwork_views (account, pid, viewed_at) VALUES (?, ?, ?)
+     ON CONFLICT(account, pid) DO UPDATE SET viewed_at = excluded.viewed_at`,
+  ).run(String(account), String(pid), Math.round(Number(at) || 0));
+  return true;
+}
+
 /* ── 读 ─────────────────────────────────────────────────────── */
 
 function countOf(db, table) {
@@ -666,9 +735,11 @@ export function loadRecords(db, account, sources = []) {
               a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.url
+              a.ai_type, a.status, a.url, a.cover_url,
+              v.viewed_at AS last_viewed
          FROM bookmarks b
     LEFT JOIN artworks a ON a.pid = b.pid
+    LEFT JOIN artwork_views v ON v.pid = b.pid AND v.account = b.account
         WHERE b.account = ?
         ORDER BY b.source, b.bid`,
     )
@@ -700,13 +771,15 @@ export function loadLooseArtworks(db, account) {
       `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.url
+              a.ai_type, a.status, a.url, a.cover_url,
+              v.viewed_at AS last_viewed
          FROM artworks a
     LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+    LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
         WHERE b.pid IS NULL
         ORDER BY a.published DESC, a.pid`,
     )
-    .all(String(account));
+    .all(String(account), String(account));
 
   return rows.map((row) => toRecord(row, null));
 }
@@ -723,13 +796,15 @@ export function loadLooseByArtist(db, account, artistId) {
       `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.url
+              a.ai_type, a.status, a.url, a.cover_url,
+              v.viewed_at AS last_viewed
          FROM artworks a
     LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+    LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
         WHERE b.pid IS NULL AND a.author_id = ?
         ORDER BY a.published DESC, a.pid`,
     )
-    .all(String(account), String(artistId));
+    .all(String(account), String(account), String(artistId));
 
   return rows.map((row) => toRecord(row, null));
 }
@@ -795,6 +870,15 @@ export function recordPageOrigSize(db, pid, page, bytes) {
     `INSERT INTO page_sizes (pid, page, orig_bytes, at) VALUES (?, ?, ?, ?)
      ON CONFLICT(pid, page) DO UPDATE SET orig_bytes = excluded.orig_bytes, at = excluded.at`,
   ).run(String(pid), Number(page), size, Date.now());
+}
+
+/** 单页记过的原图大小；没记过就是 null。 */
+export function loadPageOrigSize(db, pid, page) {
+  if (!db) return null;
+  const row = db
+    .prepare('SELECT orig_bytes FROM page_sizes WHERE pid = ? AND page = ?')
+    .get(String(pid), Number(page));
+  return row ? Number(row.orig_bytes) || null : null;
 }
 
 /** 全部原图的尺寸。键是 `pid_pN`（与压缩版的磁盘扫描结果同一套 key），动图是 `pid_ugoira`。 */
@@ -880,15 +964,17 @@ export function artistWorks(db, account, artistId, { offset = 0, limit = 60 } = 
       `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.url,
-              b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed
+              a.ai_type, a.status, a.url, a.cover_url,
+              b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed,
+              v.viewed_at AS last_viewed
          FROM artworks a
     LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+    LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
         WHERE a.author_id = ?
         ORDER BY COALESCE(a.published, '') DESC, a.pid DESC
         LIMIT ? OFFSET ?`,
     )
-    .all(String(account), String(artistId), limit, offset);
+    .all(String(account), String(account), String(artistId), limit, offset);
 
   return rows.map((row) => toRecord(row, row));
 }
@@ -975,9 +1061,10 @@ export function publishedTimesOfArtist(db, artistId) {
  * next_check_at 会把名字、游标一起清成 NULL。
  */
 export function updateArtist(db, artistId, fields = {}) {
-  const columns = ['name', 'avatar', 'cursor', 'last_sync', 'next_check_at'].filter(
-    (key) => fields[key] !== undefined,
-  );
+  const columns = [
+    'name', 'avatar', 'cursor', 'last_sync', 'next_check_at',
+    'bio', 'webpage', 'twitter', 'instagram', 'pawoo', 'profile_at',
+  ].filter((key) => fields[key] !== undefined);
   if (columns.length === 0) return false;
   const sets = columns.map((key) => `${key} = ?`).join(', ');
   const values = columns.map((key) => fields[key]);

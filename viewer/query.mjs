@@ -48,7 +48,7 @@ const KEYWORDS = new Set(['AND', 'OR', 'NOT']);
  * `type:novel` 不是标签，不该被同义词表影响。
  * `tag` 也在这里：它自带「只查标签」的语义，组展开走另一套（见 wordNode）。
  */
-const FIELD_KEYS = new Set(['type', 'ai', 'r18', 'pages', 'ratio', 'date', 'is', 'tag']);
+const FIELD_KEYS = new Set(['type', 'ai', 'r18', 'pages', 'ratio', 'date', 'is', 'tag', 'follow']);
 
 /**
  * 归一化标签 → 该组全部成员。组只有 1 个成员时没有意义，直接忽略。
@@ -399,6 +399,9 @@ function matchRatio(record, expr) {
  *   ratio:landscape|portrait|square|>1.5|<0.7
  *   date:2023 / date:2023-05 / date:>2023-01-01 / date:2020..2022
  *   tag:xxx        只查作品标签与收藏标签（子串包含，不区分大小写）
+ *   follow:yes     只看关注了的作者的作品（公开关注 + 悄悄关注）
+ *   follow:public  只看公开关注作者的作品
+ *   follow:private 只看悄悄关注作者的作品
  *   is:ai|r18|ugoira|manga|illust|novel|removed|unavailable|bookmarked
  *   is:dead|dead-image|dead-meta|dead-bare|lost（失效作品的四个细分档）
  *   is:unrated|untagged（没评分 / 没打收藏标签，左栏那两个特殊筛选就是这两条）
@@ -480,6 +483,17 @@ function matchField(key, value, record, ctx) {
         if (String(tag ?? '').toLowerCase().includes(needle)) return true;
       }
       return false;
+    }
+
+    case 'follow': {
+      // 关注关系是账号维度的事实，查询层不直接摸 state，由调用方给判定。
+      // 没给 ctx 时一律不匹配 —— 宁可少几条，也不要把「关注」当成恒真条件。
+      if (!ctx?.isFollowed?.(record)) return false;
+      if (value === 'private' || value === 'hide') return Boolean(ctx?.isPrivateFollow?.(record));
+      if (value === 'public' || value === 'show') return !ctx?.isPrivateFollow?.(record);
+      if (value === 'yes' || truthy(value)) return true;
+      // 不认识的取值交给全文匹配兜底（几乎必然匹配不到）
+      return null;
     }
 
     case 'is':

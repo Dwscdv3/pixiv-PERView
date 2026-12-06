@@ -286,7 +286,8 @@ function compareRecord(jsonRecord, dbRecord, sourceKey) {
   for (const field of fields) {
     // bid 是 pixiv 的收藏记录 id —— 老 JSON 里根本没有，导入时按 record.id 兜底写入
     // （等价于当时那条迁移的 bid = seq），所以这里没有可比对的值。
-    if (field === 'bid') continue;
+    // cover_url 是 v11 才加的列，由「媒体维护 → 补齐封面」现填，老快照里也没有。
+    if (field === 'bid' || field === 'cover_url') continue;
     const sourceValue = field === 'id' ? jsonRecord.id : jsonRecord[field];
     const a = JSON.stringify(normalize(sourceValue));
     const b = JSON.stringify(normalize(dbRecord?.[field]));

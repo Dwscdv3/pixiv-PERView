@@ -39,6 +39,7 @@ import {
   writeRecords,
 } from './store.mjs';
 import { createLiveDocs } from './live-docs.mjs';
+import { novelCoverUrl } from './pixiv.mjs';
 import {
   applyDelta,
   bestArtistRating,
@@ -50,6 +51,7 @@ import {
   loadFollows,
   loadLooseArtworks,
   loadLooseByArtist,
+  loadPageOrigSize,
   loadPageOrigSizes,
   loadRatings,
   loadTagGroups,
@@ -59,6 +61,7 @@ import {
   publishedTimesOfArtist,
   readMetaValue,
   recordPageOrigSize,
+  recordView,
   replaceFollows,
   writeMetaValue,
   UGOIRA_ORIG_PAGE,
@@ -1214,6 +1217,26 @@ await test('搜索：tag: 走倒排与逐条匹配结果一致', () => {
   assert.equal(matchQuery(compileQuery('tag:原神 AND tag:启动'), records[0], ctx), false);
 });
 
+await test('搜索：follow: 只按当前账号的关注关系过滤', () => {
+  const pub = { pid: '1', title: '', author: '', author_id: '101' };
+  const priv = { pid: '2', title: '', author: '', author_id: '202' };
+  const stranger = { pid: '3', title: '', author: '', author_id: '303' };
+  const ctx = {
+    isFollowed: (record) => ['101', '202'].includes(record.author_id),
+    isPrivateFollow: (record) => record.author_id === '202',
+  };
+
+  assert.equal(matchQuery(compileQuery('follow:yes'), pub, ctx), true);
+  assert.equal(matchQuery(compileQuery('follow:yes'), priv, ctx), true, '悄悄关注也算关注');
+  assert.equal(matchQuery(compileQuery('follow:yes'), stranger, ctx), false, '没关注的人不算');
+  assert.equal(matchQuery(compileQuery('follow:public'), pub, ctx), true);
+  assert.equal(matchQuery(compileQuery('follow:public'), priv, ctx), false, '悄悄关注不算公开关注');
+  assert.equal(matchQuery(compileQuery('follow:private'), priv, ctx), true);
+  assert.equal(matchQuery(compileQuery('follow:private'), pub, ctx), false);
+  assert.equal(matchQuery(compileQuery('-follow:yes'), stranger, ctx), true, '排除条件照常组合');
+  assert.equal(matchQuery(compileQuery('follow:yes'), pub), false, '没有 ctx 时不能当成恒真');
+});
+
 await test('搜索：标签组走整组并集，不再展开成多个词', () => {
   const groups = [{ id: 'g7', tags: ['拘束', '拘束具', '束縛'] }];
   const ast = compileQuery('tag:拘束', { groups });
@@ -1907,6 +1930,48 @@ await test('记录写进两层再拼回来，字段一致（含 0 值与数组�
   db.close();
 });
 
+await test('小说封面地址：跨作品层读写，插画为空', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record(
+      { pid: 'n1', type: 'novel', title: '小说', cover_url: 'https://i.pximg.net/novel-cover-master/img/x.jpg' },
+      { account: 'A', source: 'novelPublic' },
+    );
+    writer.record({ pid: 'i1', type: 'illust', title: '插画' }, { account: 'A', source: 'illustPublic' });
+  });
+
+  const novel = loadRecords(db, 'A', ['novelPublic']).get('novelPublic')[0];
+  assert.match(novel.cover_url, /novel-cover-master/, '封面地址要能读写回来');
+  const illust = loadRecords(db, 'A', ['illustPublic']).get('illustPublic')[0];
+  assert.equal(illust.cover_url, undefined, '插画没有封面地址，空值不占字段');
+  db.close();
+});
+
+await test('最后查看时间：按账号隔离，收藏与未收藏的作品都能带上', () => {
+  const db = freshDb();
+  const writer = createWriter(db);
+  inTransaction(db, () => {
+    writer.record({ pid: '1', title: '收藏的', author_id: '9' }, { account: 'A', source: 'illustPublic' });
+    writer.artworksOnly([{ pid: '2', title: '没收藏的', author_id: '9' }]);
+  });
+  recordView(db, 'A', '1', 111);
+  recordView(db, 'A', '2', 222);
+  recordView(db, 'B', '1', 333);
+
+  const a = loadRecords(db, 'A', ['illustPublic']).get('illustPublic')[0];
+  assert.equal(a.last_viewed, 111, '收藏记录带上本账号的查看时间');
+  const looseA = loadLooseArtworks(db, 'A');
+  assert.equal(looseA.find((r) => r.pid === '2')?.last_viewed, 222, '未收藏的作品同样有查看时间');
+  assert.equal(looseA.find((r) => r.pid === '1'), undefined, 'A 收藏了 1，不算未收藏');
+  const byArtist = loadLooseByArtist(db, 'A', '9').find((r) => r.pid === '2');
+  assert.equal(byArtist?.last_viewed, 222, '按作者增量加载也带出来');
+  const b = loadLooseArtworks(db, 'B').find((r) => r.pid === '1');
+  assert.equal(b?.last_viewed, 333, '查看时间按账号分开');
+  assert.equal(b?.source, undefined, '未收藏的作品仍然没有来源');
+  db.close();
+});
+
 await test('作品层合并：后来的记录缺字段时不覆盖已有的简介', () => {
   const db = freshDb();
   const writer = createWriter(db);
@@ -2371,6 +2436,10 @@ await test('原图尺寸：按页记一份账，重下覆盖而不累加，0 字
 
   // 键的形状必须和磁盘扫描出来的 `pid_pN` 一致，否则压缩率那两本账对不上
   assert.deepEqual([...sizes.keys()].sort(), ['1_p0', '1_p1', '9_ugoira']);
+  // 单页查询：详情面板在原图删掉之后靠它继续报大小
+  assert.equal(loadPageOrigSize(db, '1', 0), 1200);
+  assert.equal(loadPageOrigSize(db, '9', UGOIRA_ORIG_PAGE), 5000);
+  assert.equal(loadPageOrigSize(db, '2', 0), null, '没记过的页是 null，不是 0');
   db.close();
 });
 
@@ -2413,6 +2482,20 @@ await test('排序：发布日期正倒序、缺日期沉底、收藏序号两�
   ];
   assert.deepEqual(orderRecords(tie, 'pubDesc').map((r) => r.pid), ['5', '9'], '同日作品按 pid 升序兜底，顺序稳定');
   assert.deepEqual(orderRecords(list, 'unknown').map((r) => r.pid), ['1', '2', '3', '4'], '未知档位回落到收藏序号升序');
+});
+
+await test('最近浏览：按最后查看时间倒序，没看过的一律剔除', () => {
+  const list = [
+    { pid: '1', last_viewed: 1000 },
+    { pid: '2' },
+    { pid: '3', last_viewed: 3000 },
+    { pid: '4', last_viewed: 2000 },
+    { pid: '5', last_viewed: 3000 },
+  ];
+  assert.deepEqual(orderRecords(list, 'recent').map((r) => r.pid), ['5', '3', '4', '1'],
+    '时间新的在前；同一时刻按 pid 降序兜底');
+  assert.deepEqual(orderRecords(list, 'recent').map((r) => r.pid).includes('2'), false,
+    '从没打开过的作品不进这一档');
 });
 
 await test('随机排序：同种子同顺序，异种子不同', () => {
@@ -2512,6 +2595,34 @@ await test('单实例锁：提示语说清楚谁在跑、怎么办', () => {
 await test('单实例锁：Windows 走命名管道，别的平台走 socket 文件', () => {
   assert.equal(lockTarget('x', { platform: 'win32' }), '\\\\.\\pipe\\x');
   assert.ok(lockTarget('x', { platform: 'linux' }).endsWith('x.sock'), 'unix 平台用 .sock');
+});
+
+console.log('\n小说封面 —— 列表里的 url 是封面，取 master 档\n');
+
+await test('封面地址：去掉 CDN 缩放档，留下 master', () => {
+  assert.equal(
+    novelCoverUrl('https://i.pximg.net/c/600x600/novel-cover-master/img/2025/05/12/17/36/50/ci1_ab_master1200.jpg'),
+    'https://i.pximg.net/novel-cover-master/img/2025/05/12/17/36/50/ci1_ab_master1200.jpg',
+    '600x600 只是缩放档，下载要原图',
+  );
+  assert.equal(
+    novelCoverUrl('https://i.pximg.net/c/240x240/novel-cover-master/img/x.jpg'),
+    'https://i.pximg.net/novel-cover-master/img/x.jpg',
+    '别的档位同样剥掉',
+  );
+  assert.equal(
+    novelCoverUrl('https://i.pximg.net/novel-cover-master/img/x.jpg'),
+    'https://i.pximg.net/novel-cover-master/img/x.jpg',
+    '本来就是 master 时原样返回',
+  );
+});
+
+await test('封面地址：不是 novel-cover 的一律当没有', () => {
+  assert.equal(novelCoverUrl(''), '', '空值');
+  assert.equal(novelCoverUrl(null), '', 'null');
+  assert.equal(novelCoverUrl('https://i.pximg.net/c/600x600/img-master/img/x.jpg'), '', '插画图不是封面');
+  assert.equal(novelCoverUrl('https://example.com/x.jpg'), '', '站外地址');
+  assert.equal(novelCoverUrl('https://www.pixiv.net/novel/show.php?id=1'), '', '作品页地址');
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

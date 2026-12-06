@@ -6,6 +6,8 @@
  *   desc   最新收藏在前（id 降序）
  *   pubAsc 发布日期从旧到新（库里 published 是 ISO 字符串，统一 +09:00，字典序即时间序）
  *   pubDesc 发布日期从新到旧 —— 也是「无筛选视图」下按收藏顺序被禁用时的回退档
+ *   recent 最近浏览在前（last_viewed 毫秒时间戳降序）；**没看过的直接剔除**，
+ *          这一档只列出点开过的作品
  *   random 带种子的洗牌，同一个种子每页顺序一致，翻页才不会重复/漏项
  */
 
@@ -48,6 +50,11 @@ export function orderRecords(list, sort, seed = 1) {
   if (sort === 'random') return seededShuffle(list, seed);
   if (sort === 'pubAsc') return list.slice().sort((a, b) => comparePublished(a, b, 1));
   if (sort === 'pubDesc') return list.slice().sort((a, b) => comparePublished(a, b, -1));
+  if (sort === 'recent') {
+    return list
+      .filter((record) => Number(record.last_viewed) > 0)
+      .sort((a, b) => Number(b.last_viewed) - Number(a.last_viewed) || Number(b.pid) - Number(a.pid));
+  }
   if (sort === 'desc') return list.slice().sort((a, b) => Number(b.id) - Number(a.id));
   return list.slice().sort((a, b) => Number(a.id) - Number(b.id));
 }

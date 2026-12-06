@@ -644,6 +644,21 @@ export function normalizeIllust(raw, bookmark, firstSeen) {
 }
 
 /**
+ * 小说的封面地址。
+ *
+ * 收藏列表和作者作品列表里，小说的 `url` 字段就是封面图（i.pximg.net 的
+ * `novel-cover-master`），不是作品页；作品页地址由 pid 自己拼。
+ *
+ * `/c/600x600/` 只是 CDN 的缩放档。去掉这一段拿到的才是 master 原图
+ * （实测一张 640×900），下载封面一律用这个最高分辨率。
+ */
+export function novelCoverUrl(rawUrl) {
+  const value = String(rawUrl ?? '');
+  if (!/^https:\/\/i\.pximg\.net\/(?:c\/[^/]+\/)?novel-cover-master\//.test(value)) return '';
+  return value.replace(/^https:\/\/i\.pximg\.net\/c\/[^/]+\//, 'https://i.pximg.net/');
+}
+
+/**
  * 小说侧的形状又不一样：有 textCount（字数）和 bookmarkCount，但没有 pageCount，
  * 也没有 width/height。语言字段 language 对区分中/日/英文小说很有用。
  */
@@ -670,5 +685,7 @@ export function normalizeNovel(raw, bookmark, firstSeen) {
     status: isUnavailable(raw) ? 'unavailable' : '',
     first_seen: firstSeen,
     url: `${ORIGIN}/novel/show.php?id=${pid}`,
+    // 封面图地址（master 档）；没有自定义封面的作品这里是空的
+    cover_url: novelCoverUrl(raw.url),
   };
 }
