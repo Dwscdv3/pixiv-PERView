@@ -77,7 +77,7 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
   let files = {};
   let saveTimer = null;
 
-  const keyOf = (pid, page) => `${pid}_p${page}`;
+  const keyOf = (pid, page) => (page === 'cover' ? `${pid}_cover` : `${pid}_p${page}`);
   /** 动图的 key 不带页码：一个 pid 只有一段视频。 */
   const ugoiraKeyOf = (pid) => `${pid}_ugoira`;
 
@@ -137,6 +137,25 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
       files[key] = { ...entry, quality: entry.quality ?? LEGACY_QUALITY };
     }
 
+    // 小说封面：压缩版和旧版封面（以前只有 images/<pid>_cover.jpg，没有 orig 目录）
+    for (const name of names) {
+      const compressed = name.match(/^(\d+)_cover\.avif$/);
+      if (compressed) {
+        if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
+        const key = keyOf(compressed[1], 'cover');
+        seen.add(key);
+        files[key] = { ...(files[key] ?? {}), quality: files[key]?.quality ?? LEGACY_QUALITY };
+        continue;
+      }
+      const legacy = name.match(/^(\d+)_cover\.(jpe?g|png|webp|gif)$/i);
+      if (legacy) {
+        if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
+        const key = keyOf(legacy[1], 'cover');
+        seen.add(key);
+        files[key] = { ...(files[key] ?? {}), ext: legacy[2].toLowerCase() };
+      }
+    }
+
     let origNames = [];
     try {
       origNames = await fsp.readdir(origDir);
@@ -148,16 +167,27 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     const origFileSizes = new Map();
     for (const name of origNames) {
       const match = name.match(/^(\d+)_p(\d+)\.([a-z0-9]+)$/i);
-      if (!match) continue;
-      const ext = match[3].toLowerCase();
-      if (!ORIG_EXTENSIONS.has(ext)) continue;
-      const size = origSizes.get(name) ?? 0;
-      if (size < MIN_VALID_BYTES) continue;
-      origFileSizes.set(name, size);
-      const key = keyOf(match[1], match[2]);
-      seen.add(key);
-      const entry = files[key] ?? {};
-      files[key] = { ...entry, ext };
+      if (match) {
+        const ext = match[3].toLowerCase();
+        if (!ORIG_EXTENSIONS.has(ext)) continue;
+        const size = origSizes.get(name) ?? 0;
+        if (size < MIN_VALID_BYTES) continue;
+        origFileSizes.set(name, size);
+        const key = keyOf(match[1], match[2]);
+        seen.add(key);
+        const entry = files[key] ?? {};
+        files[key] = { ...entry, ext };
+        continue;
+      }
+      const coverMatch = name.match(/^(\d+)_cover\.([a-z0-9]+)$/i);
+      if (coverMatch) {
+        const ext = coverMatch[2].toLowerCase();
+        if (!ORIG_EXTENSIONS.has(ext)) continue;
+        if ((origSizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
+        const key = keyOf(coverMatch[1], 'cover');
+        seen.add(key);
+        files[key] = { ...(files[key] ?? {}), ext };
+      }
     }
 
     // 动图视频：索引只记「有」，体积/CRF 这类信息在 setUgoira 时写入
@@ -194,8 +224,10 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
       const candidate = path.join(origDir, `${key}.${entry.ext}`);
       if (isUsableFile(candidate)) origPath = candidate;
     }
-    if (!origPath) {
-      // 索引里没有扩展名（比如手动放进来的文件）：扫一遍目录
+    if (!origPath && page !== 'cover') {
+      // 索引里没有扩展名（比如手动放进来的文件）：扫一遍目录。
+      // 封面不走这一步 —— 小说可能上万本、大部分没有封面，逐个扫目录会把
+      // /api/records 拖垮；封面文件由 scan() 建索引，重启后自然认得。
       try {
         const prefix = `${key}.`;
         for (const name of fs.readdirSync(origDir)) {
@@ -210,6 +242,12 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
       } catch {
         /* 还没有原图目录 */
       }
+    }
+    // 旧版封面直接放在 images/ 下（<pid>_cover.jpg），没有进 orig 目录。
+    // scan 会给这类文件记上扩展名；有扩展名才查，没扩展名就是真没有。
+    if (!origPath && page === 'cover' && entry?.ext) {
+      const candidate = path.join(imagesDir, `${key}.${entry.ext}`);
+      if (isUsableFile(candidate)) origPath = candidate;
     }
 
     return {

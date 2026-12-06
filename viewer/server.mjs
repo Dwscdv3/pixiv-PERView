@@ -47,10 +47,12 @@ import {
   bookmarkedPids,
   ensureArtist,
   loadArtists,
+  loadPageOrigSize,
   loadPageOrigSizes,
   loadRatings,
   loadRecords as loadRecordsFromDb,
   recordPageOrigSize,
+  recordView,
   UGOIRA_ORIG_PAGE,
   inTransaction,
   loadFollows,
@@ -68,7 +70,7 @@ import {
   openDb,
 } from '../src/db.mjs';
 import { downloadRecords, downloadSinglePage, detectGone, WorkUnavailableError } from '../src/download.mjs';
-import { PixivClient, normalizeIllust, normalizeNovel } from '../src/pixiv.mjs';
+import { PixivClient, normalizeIllust, normalizeNovel, novelCoverUrl } from '../src/pixiv.mjs';
 import {
   BOOKMARK_TAG_LIMIT,
   BookmarkTagsFullError,
@@ -142,6 +144,9 @@ const SOURCES = [
   { key: 'novelPrivate', file: 'bookmarks-novel-private.json', label: '小说·私密', kind: 'novel' },
 ];
 
+/** 作品类型全集。类型全选和不选一样是「不限」（每条记录都有类型，isFiltered 也这么算）。 */
+const TYPE_KINDS = ['illust', 'manga', 'ugoira', 'novel'];
+
 // ---- 状态 ----
 
 const state = {
@@ -166,6 +171,9 @@ const state = {
   artistWorks: new Map(), // 作者 uid -> 库里已知作品数（含没收藏的）
   imageIndex: new Map(), // `${pid}` -> { pages: Set<number>, ugoira: bool }
   thumbJobs: new Map(), // 缩略图生成去重
+  coverThumbJobs: new Map(), // 小说封面缩略图生成去重
+  coverJobs: new Map(), // 小说封面下载去重（pid -> Promise）
+  coverPending: new Set(), // 封面已下、正等编码队列压 AVIF 的 pid
   client: null,
   imageLimiter: null,
   config: null,
@@ -220,6 +228,9 @@ const queue = {
   recentDone: [],
   // 最近落盘的「页」：前端据此把页条 / 卡片上的缺口补上（recentDone 只有 pid，不够用）
   donePages: [],
+  // 最近补齐封面 / 正文的小说：封面和正文分开报，卡片各自翻对应的状态
+  coverDone: [],
+  novelDone: [],
   // 刚跑完、正在「淡出」的那一行：slot -> { ...任务摘要, endedAt, gapMs }
   // 任务之间要等限速，这段时间界面把上一行慢慢淡掉，等下一行真的开始再撤掉
   ghosts: new Map(),
@@ -622,6 +633,13 @@ function rebuildRecordIndex() {
 
   for (const doc of state.docs.entries()) {
     counts.set(doc.key, doc.records.length);
+    // source 是内存专用字段，来源筛选（inScope）和统计都靠它。它只在「从库里读进来」时
+    // 被显式写过一次；同步新抓回来的记录没有这个字段（normalize 只认作品层字段），
+    // 不在这里补的话，它们就会从按来源筛选里整批消失 —— 只在不限视图和搜索结果里看得见，
+    // 条数也比库里少。文档的 key 就是唯一真相，按它对齐一次。
+    for (const record of doc.records) {
+      if (record.source !== doc.key) record.source = doc.key;
+    }
     all.push(...doc.records);
   }
 
@@ -802,6 +820,12 @@ async function loadArtistsIntoState() {
       cursor: row.cursor ?? '',
       last_sync: row.last_sync ?? '',
       next_check_at: row.next_check_at ?? '',
+      bio: row.bio ?? '',
+      webpage: row.webpage ?? '',
+      twitter: row.twitter ?? '',
+      instagram: row.instagram ?? '',
+      pawoo: row.pawoo ?? '',
+      profile_at: row.profile_at ?? '',
     });
   }
 
@@ -853,7 +877,37 @@ function rescheduleArtistsOnce() {
  * 有同步 / 作者抓取在跑时让路 —— 这两件事都在压 pixiv，别叠加。
  */
 const FOLLOWS_REFRESH_MS = 24 * 3600 * 1000;
-const followsJob = { running: false, startedAt: 0, finishedAt: 0, total: 0, error: '' };
+/**
+ * 关注列表的更新状态。
+ *
+ * 公开、悄悄两个列表各自要翻十几页（每页 100、页间 2 秒 + 抖动），整轮一两分钟，
+ * 所以给左栏那颗 ↻ 配进度：phase/fetched/listTotal/page 实时更新，界面按 50% / 50%
+ * 两段拼总体进度。停止只中止拉取，**不写半份列表** —— 服务端说了算的重整批。
+ */
+const followsJob = {
+  running: false,
+  stopRequested: false,
+  phase: '', // public | private | write
+  fetched: 0, // 当前列表已拿到的位数
+  listTotal: 0, // 当前列表的总位数（第一页回来后才知道）
+  publicTotal: 0,
+  privateTotal: 0,
+  page: 0,
+  pages: 0,
+  total: 0, // 合并后的关注总数（写库后才填）
+  publicCount: 0,
+  privateCount: 0,
+  added: 0,
+  removed: 0,
+  startedAt: 0,
+  finishedAt: 0,
+  stopped: false,
+  error: '',
+};
+
+function followsJobSnapshot() {
+  return { ...followsJob };
+}
 
 function followsMetaKey() {
   return `follows:${state.uid}`;
@@ -881,9 +935,32 @@ async function syncFollowingList({ log = () => {} } = {}) {
   if (followsJob.running) return null;
   if (!state.uid) throw new Error('还没有识别出当前账号');
 
-  followsJob.running = true;
-  followsJob.startedAt = Date.now();
-  followsJob.error = '';
+  const stopError = () => {
+    const err = new Error('已停止');
+    err.name = 'FollowsStopped';
+    return err;
+  };
+
+  Object.assign(followsJob, {
+    running: true,
+    stopRequested: false,
+    phase: 'public',
+    fetched: 0,
+    listTotal: 0,
+    publicTotal: 0,
+    privateTotal: 0,
+    page: 0,
+    pages: 0,
+    total: 0,
+    publicCount: 0,
+    privateCount: 0,
+    added: 0,
+    removed: 0,
+    startedAt: Date.now(),
+    finishedAt: 0,
+    stopped: false,
+    error: '',
+  });
 
   try {
     // 公开关注与私密关注是**两个独立列表**，各自翻到底再合并（见 fetchFollowingPage 的注释）。
@@ -892,14 +969,35 @@ async function syncFollowingList({ log = () => {} } = {}) {
       const out = [];
       let total = 0;
       let offset = 0;
+      followsJob.phase = rest === 'hide' ? 'private' : 'public';
+      followsJob.fetched = 0;
+      followsJob.listTotal = 0;
+      followsJob.page = 0;
+      followsJob.pages = 0;
       for (;;) {
+        if (followsJob.stopRequested) throw stopError();
         const page = await state.client.fetchFollowingPage(offset, { limit: 100, rest });
         total = Math.max(total, page.total);
+        followsJob.listTotal = total;
+        followsJob.pages = Math.max(1, Math.ceil(total / 100));
+        if (rest === 'hide') followsJob.privateTotal = total;
+        else followsJob.publicTotal = total;
         for (const user of page.users) {
           const id = String(user.userId ?? '');
-          if (id) out.push({ id, name: String(user.userName ?? ''), restricted: rest === 'hide' });
+          // 关注列表只带 userComment（简介），网页 / Twitter 等联系方式没有 ——
+          // 简介这一项就顺手拿下来，省得批量补资料时再为它请求一次。
+          if (id) {
+            out.push({
+              id,
+              name: String(user.userName ?? ''),
+              bio: String(user.userComment ?? ''),
+              restricted: rest === 'hide',
+            });
+          }
         }
         offset += page.users.length;
+        followsJob.fetched = out.length;
+        followsJob.page = Math.ceil(offset / 100);
         await state.guard.bump({ requests: 1 });
         if (page.users.length === 0 || offset >= total) break;
       }
@@ -908,6 +1006,7 @@ async function syncFollowingList({ log = () => {} } = {}) {
 
     const publicList = await collect('show');
     const privateList = await collect('hide');
+    if (followsJob.stopRequested) throw stopError();
 
     // 同一个人两边都出现时以私密那条为准（信息更具体）
     const merged = new Map();
@@ -918,18 +1017,29 @@ async function syncFollowingList({ log = () => {} } = {}) {
     const added = [...merged.keys()].filter((id) => !before.has(id)).length;
     const removed = [...before].filter((id) => !merged.has(id)).length;
 
+    followsJob.phase = 'write';
     const at = new Date().toISOString();
     inTransaction(state.db, () => {
       replaceFollows(state.db, state.uid, [...merged.values()]);
-      for (const item of merged.values()) ensureArtist(state.db, item.id, item.name || null);
+      for (const item of merged.values()) {
+        ensureArtist(state.db, item.id, item.name || null);
+        if (item.bio) updateArtist(state.db, item.id, { bio: item.bio });
+      }
       writeMetaValue(state.db, followsMetaKey(), at);
     });
 
     state.follows = new Map([...merged.keys()].map((id) => [id, true]));
     state.privateFollows = new Set(privateList.map((item) => item.id));
     state.followsSyncedAt = at;
-    followsJob.total = merged.size;
+    // 关注关系变了：带 follow: 条件的筛选结果、作者面板都要重算
+    invalidateSelectCache();
     await loadArtistsIntoState();
+
+    followsJob.total = merged.size;
+    followsJob.publicCount = publicList.length;
+    followsJob.privateCount = privateList.length;
+    followsJob.added = added;
+    followsJob.removed = removed;
 
     const split = `公开 ${publicList.length} / 私密 ${privateList.length}`;
     log(`关注 ${merged.size} 位（${split}，新增 ${added}、取关 ${removed}）`);
@@ -942,6 +1052,11 @@ async function syncFollowingList({ log = () => {} } = {}) {
       at,
     };
   } catch (err) {
+    if (err?.name === 'FollowsStopped') {
+      followsJob.stopped = true;
+      log('已停止，本地关注列表没有改动');
+      return { stopped: true };
+    }
     followsJob.error = err.message;
     throw err;
   } finally {
@@ -1779,6 +1894,189 @@ async function compressSrcToAvif(task, onProgress = null) {
   onProgress?.(1);
 }
 
+/* ── 小说封面：下载 / 压缩 / 收尾 ────────────────────────
+ * 和普通图片同一条管道：图片限速 → 临时文件 → 编码队列压 AVIF（或保留原图）
+ * → 媒体索引 + 每日额度。只在小说第一次拿到封面时走一遍。
+ */
+
+/** 正文落盘（带上开头那几行 # 抬头），返回写入的字节数。 */
+async function writeNovelText(pid, body) {
+  const key = String(pid);
+  const content = body?.content ?? '';
+  const wordCount = body?.textCount || content.replace(/\s/g, '').length;
+  const header = [
+    `# ${body?.title ?? ''}`,
+    `# 作者: ${body?.userName ?? ''}`,
+    `# 作品: https://www.pixiv.net/novel/show.php?id=${key}`,
+    `# 字数: ${wordCount}`,
+    '',
+  ].join('\n');
+
+  const text = `${header}${content}\n`;
+  await fsp.writeFile(path.join(IMAGES_DIR, `${key}.txt`), text, 'utf8');
+
+  const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: false };
+  entry.novel = true;
+  state.imageIndex.set(key, entry);
+  pushRecent(queue.novelDone, key);
+  return Buffer.byteLength(text);
+}
+
+/** 这个封面的编码任务是不是还排在编码队列里 / 正在压。 */
+function coverQueuedForEncode(pid) {
+  const key = String(pid);
+  const same = (task) => task.kind === 'cover-avif' && String(task.pid) === key;
+  return Boolean((encodeJob.current && same(encodeJob.current)) || encodeQueue.some(same));
+}
+
+/** 等本地出现封面文件（压缩版要等编码队列压完）。 */
+async function waitCoverFile(pid, timeoutMs = 30000) {
+  const key = String(pid);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (hasLocalCover(key)) return true;
+    const busy = state.coverPending.has(key) || state.coverJobs.has(key) || coverQueuedForEncode(key);
+    if (!busy) return false;
+    if (Date.now() > deadline) return false;
+    await sleep(120);
+  }
+}
+
+/** 编码完成后的收尾：记索引、清临时原图、补记字节额度。 */
+async function finishCoverEncode({ pid, srcFile, target, quality }) {
+  const key = String(pid);
+  if (srcFile) {
+    try {
+      await fsp.rm(srcFile, { force: true });
+    } catch {
+      /* 留给下次清理 */
+    }
+  }
+
+  let bytes = 0;
+  try {
+    bytes = (await fsp.stat(target)).size;
+  } catch {
+    /* 读不到大小就只记文件数 */
+  }
+
+  state.media?.setCompressed(key, 'cover', { quality, bytes });
+  state.coverPending.delete(key);
+  mediaStatsCache.at = 0;
+  pushRecent(queue.coverDone, key);
+
+  try {
+    await bumpQuota({ bytes });
+  } catch (err) {
+    if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') stopQueueByGuard(err);
+  }
+  return { bytes };
+}
+
+/** 编码队列里的封面任务：临时原图 → AVIF。 */
+async function compressCoverSrc(task, onProgress = null) {
+  const { srcFile, target, quality } = task;
+  await runProcess('magick', [srcFile, '-monitor', '-quality', String(quality), target], {
+    onStderr: (text) => {
+      const progress = lastMagickProgress(text);
+      if (progress) onProgress?.(progress.ratio);
+    },
+  });
+  onProgress?.(1);
+}
+
+/**
+ * 下载一本小说的封面（master 档）。
+ *
+ * 只负责把文件落盘 / 排进编码队列，不等压缩完成；要文件的一方用 waitCoverFile。
+ * 同一本小说同时只会有一路在下载（state.coverJobs）或等编码（state.coverPending）。
+ */
+async function ensureCoverDownload(pid, { fast = false, record = null, coverUrl = '', onBytes = null } = {}) {
+  const key = String(pid);
+  if (hasLocalCover(key)) return { skipped: true };
+  if (state.coverPending.has(key)) return { pending: true };
+  if (state.coverJobs.has(key)) return state.coverJobs.get(key);
+
+  const job = (async () => {
+    const rec = record ?? state.byPid.get(key) ?? null;
+    if (!rec) throw new Error('记录不存在');
+
+    let url = novelCoverUrl(coverUrl || rec.cover_url || '');
+    if (!url) {
+      const body = await state.client.ajax(`/ajax/novel/${key}`, { lang: 'zh' }, { fast, bypassPacer: fast });
+      await bumpQuota({ requests: 1 });
+      url = novelCoverUrl(body?.coverUrl ?? '');
+      if (url) {
+        rec.cover_url = url;
+        await saveArtworkFields(rec);
+      }
+    }
+    if (!url) throw new Error('没有封面地址');
+
+    const ext = extensionOfUrl(url);
+    const tempFile = path.join(TMP_DIR, `${key}_cover_${Date.now()}.${ext}`);
+    await fsp.mkdir(TMP_DIR, { recursive: true });
+
+    const res = await state.imageLimiter.run(
+      () =>
+        httpsGetWithRetry(url, {
+          proxy: state.config?.proxy,
+          binary: true,
+          timeoutMs: 120000,
+          headers: {
+            Referer: 'https://www.pixiv.net/',
+            'User-Agent': state.client.userAgent || 'Mozilla/5.0',
+            Accept: 'image/*,*/*',
+          },
+          onBytes: (received, total) => onBytes?.({ pid: key, phase: 'download', received, total }),
+        }),
+      { bypassPacer: fast, fast },
+    );
+    if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+    await fsp.writeFile(tempFile, res.buffer);
+    await bumpQuota({ files: 1, bytes: res.buffer.length });
+
+    if (state.config?.download?.keepOriginal) {
+      await fsp.mkdir(ORIG_DIR, { recursive: true });
+      const target = path.join(ORIG_DIR, `${key}_cover.${ext}`);
+      await fsp.rename(tempFile, target);
+      state.media.setOriginal(key, 'cover', { ext, bytes: res.buffer.length });
+      mediaStatsCache.at = 0;
+      pushRecent(queue.coverDone, key);
+      return { bytes: res.buffer.length };
+    }
+
+    const quality = Math.min(100, Math.max(1, Number(state.config?.download?.avifQuality) || 50));
+    const target = path.join(IMAGES_DIR, `${key}_cover.avif`);
+    state.coverPending.add(key);
+    const task = pushEncode(
+      { kind: 'cover-avif', pid: key, srcFile: tempFile, target, quality },
+      { priority: fast },
+    );
+    if (task.srcFile !== tempFile) {
+      // 同一封面已经有一条在排队：这份源文件多余
+      state.coverPending.delete(key);
+      void fsp.rm(tempFile, { force: true }).catch(() => {});
+      return { pending: true };
+    }
+    task.onDone = () => finishCoverEncode({ pid: key, srcFile: tempFile, target, quality });
+    task.onFail = (err) => {
+      state.coverPending.delete(key);
+      void fsp.rm(target, { force: true }).catch(() => {});
+      void fsp.rm(tempFile, { force: true }).catch(() => {});
+      queue.failed.set(`${key}#cover`, err.message);
+    };
+    task.onDrop = () => {
+      state.coverPending.delete(key);
+      void fsp.rm(tempFile, { force: true }).catch(() => {});
+    };
+    return { deferred: true };
+  })().finally(() => state.coverJobs.delete(key));
+
+  state.coverJobs.set(key, job);
+  return job;
+}
+
 /* ── 动图：zip → AV1/MP4 ─────────────────────────────────
  * 编码很吃 CPU，全局只允许一个任务在跑；批量时串行，中途可以停。
  */
@@ -1841,6 +2139,8 @@ function ugoiraInfo(pid) {
   return {
     hasZip,
     zipBytes,
+    // zip 清掉后磁盘上就量不到了，媒体信息还得报大小：用下载时记进库的那份
+    recordedZipBytes: loadPageOrigSize(state.db, key, UGOIRA_ORIG_PAGE),
     hasVideo: media.hasVideo,
     videoBytes: media.bytes,
     crf: media.crf,
@@ -1927,7 +2227,9 @@ function encodeSnapshot() {
     current: current
       ? current.kind === 'ugoira'
         ? String(current.pid)
-        : `${current.pid} 第 ${current.page + 1} 页`
+        : current.kind === 'cover-avif'
+          ? `${current.pid} 封面`
+          : `${current.pid} 第 ${current.page + 1} 页`
       : null,
     currentPid: current ? String(current.pid) : null,
     // 这一条是不是用户当场点的（重压一页 / 当场编码）：前端排最前并染色
@@ -2022,6 +2324,7 @@ async function pumpEncodeQueue() {
       try {
         if (task.kind === 'avif') await compressPage(task.pid, task.page, task.quality, onProgress);
         else if (task.kind === 'avif-src') await compressSrcToAvif(task, onProgress);
+        else if (task.kind === 'cover-avif') await compressCoverSrc(task, onProgress);
         else await encodeOneUgoira(task.pid, task.crf, onProgress);
 
         task.progress = 1;
@@ -2034,7 +2337,11 @@ async function pumpEncodeQueue() {
       } catch (err) {
         encodeJob.failed += 1;
         encodeJob.lastError = `${
-          task.kind === 'ugoira' ? task.pid : `${task.pid} 第 ${task.page + 1} 页`
+          task.kind === 'ugoira'
+            ? task.pid
+            : task.kind === 'cover-avif'
+              ? `${task.pid} 封面`
+              : `${task.pid} 第 ${task.page + 1} 页`
         }：${err.message}`;
         console.warn(`编码失败：${encodeJob.lastError}`);
         task.onFail?.(err);
@@ -2300,10 +2607,23 @@ function unbookmarkedWorkEntries() {
   if (encodeJob.current?.pid !== undefined) busy.add(String(encodeJob.current.pid));
 
   const out = [];
+  const seen = new Set();
   for (const [pid, entry] of state.imageIndex) {
     if (bookmarked.has(String(pid)) || busy.has(String(pid))) continue;
     if (entry.pages.size === 0 && !entry.ugoira && !entry.video && !entry.novel) continue;
+    seen.add(String(pid));
     out.push({ pid: String(pid) });
+  }
+
+  // 只有封面、没有正文的小说不进 imageIndex，单独从媒体索引补一遍
+  for (const item of state.media?.list() ?? []) {
+    const match = item.key.match(/^(\d+)_cover$/);
+    if (!match) continue;
+    const pid = match[1];
+    if (seen.has(pid) || bookmarked.has(pid) || busy.has(pid)) continue;
+    if (!hasLocalCover(pid)) continue;
+    seen.add(pid);
+    out.push({ pid });
   }
   return out;
 }
@@ -2372,7 +2692,132 @@ function pageTaskState(pid, page) {
   };
 }
 
+async function runCoverMaintenance() {
+  /* 第一段：核对缺封面文件的小说的封面地址。
+   * 只问真正需要补的作者 —— 已经有本地封面的作品不必再去核一遍地址。 */
+  const byAuthor = new Map();
+  for (const record of state.byPid.values()) {
+    if (record.type !== 'novel') continue;
+    if (record.status === 'unavailable') continue;
+    if (hasLocalCover(record.pid)) continue;
+    const authorId = String(record.author_id ?? '');
+    if (!authorId || authorId === '0') continue;
+    if (!byAuthor.has(authorId)) byAuthor.set(authorId, []);
+    byAuthor.get(authorId).push(String(record.pid));
+  }
+
+  const authors = [...byAuthor.entries()];
+  mediaJob.phase = 'check';
+  mediaJob.total = authors.length;
+  mediaJob.done = 0;
+  mediaJob.failed = 0;
+  mediaJob.bytes = 0;
+
+  const BATCH = 100;
+  for (const [authorId, pids] of authors) {
+    if (mediaJob.stopRequested) break;
+    mediaJob.current = `核对封面地址 ${authorId}`;
+    try {
+      for (let start = 0; start < pids.length; start += BATCH) {
+        if (mediaJob.stopRequested) break;
+        const slice = pids.slice(start, start + BATCH);
+        const works = await state.client.fetchUserWorkDetails(authorId, 'novel', slice);
+        await bumpQuota({ requests: 1 });
+
+        for (const raw of works) {
+          const record = state.byPid.get(String(raw.id ?? ''));
+          if (!record || record.type !== 'novel') continue;
+          const url = novelCoverUrl(raw.url ?? '');
+          if (!url || url === record.cover_url) continue;
+          record.cover_url = url;
+          await saveArtworkFields(record);
+        }
+      }
+      mediaJob.done += 1;
+    } catch (err) {
+      mediaJob.failed += 1;
+      mediaJob.lastError = `核对 ${authorId}：${err.message}`;
+      if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') {
+        mediaJob.stopRequested = true;
+      }
+    }
+  }
+
+  /* 第二段：按当前下载选项补文件。keepOriginal 开 = 要原图，关 = 要 AVIF。 */
+  if (mediaJob.stopRequested) {
+    mediaJob.current = null;
+    mediaJob.running = false;
+    return;
+  }
+  const missing = [];
+  for (const record of state.byPid.values()) {
+    if (record.type !== 'novel') continue;
+    if (record.status === 'unavailable') continue;
+    if (hasLocalCover(record.pid)) continue;
+    if (!novelCoverUrl(record.cover_url ?? '')) continue;
+    missing.push(record);
+  }
+
+  mediaJob.phase = 'download';
+  mediaJob.total = missing.length;
+  mediaJob.done = 0;
+  mediaJob.failed = 0;
+
+  for (const record of missing) {
+    if (mediaJob.stopRequested) break;
+    const pid = String(record.pid);
+    mediaJob.current = `${pid} 封面`;
+    mediaJob.received = 0;
+    mediaJob.totalBytes = 0;
+    try {
+      await ensureCoverDownload(pid, {
+        fast: false,
+        record,
+        onBytes: (info) => {
+          mediaJob.received = info.received;
+          mediaJob.totalBytes = info.total || 0;
+        },
+      });
+      await waitCoverFile(pid, 120000);
+      if (!hasLocalCover(pid) && !state.coverPending.has(pid) && !coverQueuedForEncode(pid)) {
+        throw new Error('封面没有落盘');
+      }
+      const resolved = resolveCover(pid);
+      const file = resolved?.avifPath ?? resolved?.origPath;
+      if (file) {
+        const stat = await fsp.stat(file).catch(() => null);
+        mediaJob.bytes += stat?.size ?? 0;
+      }
+      mediaJob.done += 1;
+    } catch (err) {
+      mediaJob.failed += 1;
+      mediaJob.lastError = `${pid}：${err.message}`;
+      if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') {
+        mediaJob.stopRequested = true;
+        break;
+      }
+    }
+  }
+
+  mediaStatsCache.at = 0;
+  mediaJob.current = null;
+  mediaJob.running = false;
+}
+
 async function runMediaJob(kind, preset = null) {
+  // 补齐封面有自己的两段式流程（先核对地址、再补文件），不走下面的 target 循环
+  if (kind === 'covers') {
+    try {
+      await runCoverMaintenance();
+    } finally {
+      // 中途抛了也得把槽位让出来，否则按钮永远停在「维护中」
+      mediaJob.running = false;
+      mediaJob.current = null;
+      mediaStatsCache.at = 0;
+    }
+    return;
+  }
+
   /** 进度行上的名字：动图按作品算，静态图按页算。 */
   const nameOf = (target) => (target.page === undefined ? target.pid : `${target.pid} 第 ${target.page + 1} 页`);
 
@@ -2503,6 +2948,15 @@ async function deleteWorkMedia(pid) {
   bytes += await removeFile(ugoiraPosterPath(key));
   state.media.forgetUgoira(key);
 
+  // 小说封面：压缩版 / 原图（含旧版 images/<pid>_cover.jpg）和它的缩略图
+  bytes += await removeFile(path.join(IMAGES_DIR, `${key}_cover.avif`));
+  for (const ext of ORIG_EXTENSIONS) bytes += await removeFile(path.join(ORIG_DIR, `${key}_cover.${ext}`));
+  for (const ext of ['jpg', 'jpeg', 'png', 'webp', 'gif']) {
+    bytes += await removeFile(path.join(IMAGES_DIR, `${key}_cover.${ext}`));
+  }
+  for (const size of THUMB_SIZES) bytes += await removeFile(coverThumbPath(key, size));
+  state.media.forget(key, 'cover');
+
   if (entry) {
     entry.pages.clear();
     entry.ugoira = false;
@@ -2615,12 +3069,20 @@ async function computeMediaStats() {
     scanDir(IMAGES_DIR, pidKey(/^(\d+)_ugoira\.mp4$/)),
   ]);
 
+  // 小说封面是作品级的：压缩版在 images/，原图在 orig/，旧数据还有 images/<pid>_cover.jpg
+  const [coverAvif, coverOrig, coverLegacy] = await Promise.all([
+    scanDir(IMAGES_DIR, pidKey(/^(\d+)_cover\.avif$/)),
+    scanDir(ORIG_DIR, pidKey(/^(\d+)_cover\.([a-z0-9]+)$/i)),
+    scanDir(IMAGES_DIR, pidKey(/^(\d+)_cover\.(jpe?g|png|webp|gif)$/i)),
+  ]);
+
   /* 缩略图有三种命名并存：`pid_p0_256s.jpg`（现在的）、`pid_p0.jpg` / `pid_p0_256.jpg`
    * （早期两版）、`ugoira-pid.jpg`（动图海报）。只认第一种会把老文件漏在统计外面，
-   * 而它们占了 2 GB 量级，漏掉这一块整根堆叠条都是错的。 */
+   * 而它们占了 2 GB 量级，漏掉这一块整根堆叠条都是错的。
+   * 小说封面的缩略图是 `pid_cover_256s.jpg`，也归这里。 */
   const thumbPid = (name) => {
-    const match = name.match(/^(?:(\d+)_p\d+(?:_\d+s?)?|ugoira-(\d+))\.jpg$/);
-    return match ? match[1] ?? match[2] : null;
+    const match = name.match(/^(?:(\d+)_p\d+(?:_\d+s?)?|ugoira-(\d+)|(\d+)_cover_\d+s?)\.jpg$/);
+    return match ? match[1] ?? match[2] ?? match[3] : null;
   };
   const novelPid = (name) => {
     const match = name.match(/^(\d+)\.txt$/);
@@ -2637,6 +3099,23 @@ async function computeMediaStats() {
     for (const size of map.values()) bytes += size;
     return bytes;
   };
+
+  /* 小说封面：压缩版 / 原图 / 旧版 jpg 各算各的文件，加起来进「小说」这一档。
+   * 同一 pid 可能同时有原图和旧版封面（手动留的），都占磁盘就都算。 */
+  let coverFiles = 0;
+  let coverBytes = 0;
+  const coversByPid = new Map(); // pid -> { bytes, files }
+  const addCoverFile = (pid, size) => {
+    coverFiles += 1;
+    coverBytes += size;
+    const entry = coversByPid.get(pid) ?? { bytes: 0, files: 0 };
+    entry.bytes += size;
+    entry.files += 1;
+    coversByPid.set(pid, entry);
+  };
+  for (const [pid, size] of coverAvif) addCoverFile(pid, size);
+  for (const [pid, size] of coverOrig) addCoverFile(pid, size);
+  for (const [pid, size] of coverLegacy) addCoverFile(pid, size);
 
   /* 压缩率的分母来自库里记的原图尺寸，而不是磁盘上还剩几张原图 ——
    * 清理过原图之后比例要照旧能用，否则「想算得准就得留着占地方的大文件」这件事永远解不开。
@@ -2769,6 +3248,12 @@ async function computeMediaStats() {
       bytes += entry.bytes;
       files += entry.files;
     }
+    for (const [pid, entry] of coversByPid) {
+      if (bookmarked.has(pid)) continue;
+      works.add(pid);
+      bytes += entry.bytes;
+      files += entry.files;
+    }
     for (const [pid, entry] of thumbs.byPid) {
       if (bookmarked.has(pid)) continue;
       works.add(pid);
@@ -2805,7 +3290,7 @@ async function computeMediaStats() {
       ratioPages: bothPairs,
       cleanedOriginals: { files: cleanedUgoiraFiles, bytes: cleanedUgoiraBytes, estimatedFiles: cleanedUgoiraEstimated },
     },
-    novels: { files: txt.files, bytes: txt.bytes },
+    novels: { files: txt.files, bytes: txt.bytes, covers: { files: coverFiles, bytes: coverBytes } },
     database: await databaseSize(),
     // 没有当前账号时给 null：界面据此不显示这一行，免得报一个「全都未收藏」的假数字
     unbookmarked,
@@ -2856,9 +3341,13 @@ function notePageProgress(pid, page, total) {
 }
 
 /** 所有任务完成后统一记额度，作品和单页不再各记一套。 */
-async function bumpQuota({ files = 0, bytes = 0 } = {}) {
+async function bumpQuota({ files = 0, bytes = 0, requests = 0 } = {}) {
   if (!state.guard) return;
-  await state.guard.bump({ files: Number(files) || 0, bytes: Number(bytes) || 0 });
+  await state.guard.bump({
+    files: Number(files) || 0,
+    bytes: Number(bytes) || 0,
+    requests: Number(requests) || 0,
+  });
 }
 
 /* ── 任务之间那一小段空档 ─────────────────────────────────
@@ -2971,13 +3460,18 @@ function queueSnapshot() {
   // 待办统计要把两条车道合起来看：界面上它们是一条列表，快速车道在前
   const allPending = [...queue.pendingFast, ...queue.pending];
 
-  // 待办按任务算：页面任务一课一课数，动图另计
+  // 待办按任务算：页面任务一课一课数，动图、小说各另计
   let pendingPages = 0;
   let pendingUgoira = 0;
   let pendingOrig = 0;
+  let pendingWorks = 0;
   for (const task of allPending) {
     if (task.kind === 'ugoira') {
       pendingUgoira += 1;
+      continue;
+    }
+    if (task.kind === 'novel' || task.kind === 'cover') {
+      pendingWorks += 1;
       continue;
     }
     pendingPages += 1;
@@ -3019,6 +3513,8 @@ function queueSnapshot() {
     pendingPages,
     pendingUgoira,
     pendingOrig,
+    // 小说（正文 + 封面）任务是按「件」而不是按「页」的
+    pendingWorks,
     pagesDone: queue.pagesDone,
     // 一个 worker 一行：pid + 当前页（0-based，前端显示时 +1）
     workers: actives.map((task) => ({
@@ -3063,6 +3559,9 @@ function queueSnapshot() {
     doneList: [...queue.recentDone],
     // 最近落盘的页：页条、卡片上的缺口靠它补齐（idempotent，前端自己跳过已有的）
     donePages: queue.donePages.slice(-40),
+    // 最近补齐封面 / 正文的小说：卡片各自翻到「有封面 / 正文已下载」
+    coverDone: queue.coverDone.slice(-40),
+    novelDone: queue.novelDone.slice(-40),
     failedList: [...failedByPid.entries()].slice(-50),
     // 随机休息的倒计时：前端据此显示「还剩 12 分钟」和「立即继续」按钮
     pacer: state.pacer ? state.pacer.status() : null,
@@ -3155,6 +3654,18 @@ function scheduleNextCheck(artistId, { now = Date.now(), score } = {}) {
   });
 }
 
+/**
+ * 来源 / 类型两个维度是否等于「不限」。
+ *
+ * 类型：不选和全选都是不限 —— 每条记录都有类型，inScope 全选时谁都能过。
+ * 来源：只有不选才算不限。选了（哪怕四个都选）就是「只看收藏」，未收藏的作品不进池子，
+ * 见 poolFor()；所以这里不能把「来源全选」当不限。
+ */
+function scopeIsOpen(scope) {
+  if (scope.sources.length > 0) return false;
+  return scope.types.length === 0 || TYPE_KINDS.every((kind) => scope.types.includes(kind));
+}
+
 /** 按筛选范围汇总作者，作品多的排前面。 */
 function artistsInScope(scope) {
   const hits = new Map();
@@ -3164,7 +3675,104 @@ function artistsInScope(scope) {
     if (!id || id === '0') continue;
     hits.set(id, (hits.get(id) ?? 0) + 1);
   }
+  // 来源 / 类型都不限 = 「全部」。索引里有、但库里一件作品都还没有的作者
+  // （只可能是关注同步入册的）也得算进来，否则它们永远进不了抓取范围，
+  // 也就永远不会有作品 —— 死循环。
+  if (scopeIsOpen(scope)) {
+    for (const id of state.artists.keys()) {
+      if (id !== '0') hits.set(id, hits.get(id) ?? 0);
+    }
+  }
   return [...hits.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+}
+
+/**
+ * 「当前筛选」抓取范围的作者，也是弹窗里那个计数的口径。
+ *
+ * 看关注时还要补上「关注了但库里一件作品都没有」的作者：他们没有来源 / 类型，
+ * 任何筛选都圈不住，但左栏在只看关注时本来就会把他们列出来，抓取范围得跟上。
+ */
+function artistIdsForScope(scope, { followed = false } = {}) {
+  let ids = artistsInScope(scope);
+  if (!followed) return ids;
+  ids = ids.filter((id) => state.follows.has(id));
+  // 和 /api/authors 的「只看关注」补行同一套：关注了、但没被上面圈住的都补进来
+  const have = new Set(ids);
+  for (const id of state.follows.keys()) {
+    if (!have.has(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * 批量抓作者资料（简介 + 网页 / Twitter / Instagram / Pawoo）。
+ *
+ * 关注列表只能白拿简介（userComment），联系方式只在 /ajax/user/{uid}?full=1 里，
+ * 所以必须按作者逐个请求。已整份抓过的（profile_at 非空）跳过 —— 这个按钮是「补齐」，
+ * 重复点不会把几千位作者再请求一遍。
+ */
+const profileJob = {
+  running: false,
+  stopRequested: false,
+  total: 0,
+  done: 0,
+  got: 0,
+  failed: 0,
+  current: null,
+  startedAt: 0,
+  finishedAt: 0,
+  lastError: '',
+  error: '',
+};
+
+function profileJobSnapshot() {
+  return { ...profileJob };
+}
+
+/** 当前筛选里还没整份抓过资料的作者（关注联动同抓取作者作品那套）。 */
+function profileTargets(params) {
+  const scope = scopeOf(params);
+  const followed = params.get('followed') === '1';
+  return artistIdsForScope(scope, { followed }).filter((id) => {
+    const row = state.artists.get(String(id));
+    return !row?.profile_at;
+  });
+}
+
+async function runProfileJob(ids) {
+  try {
+    await state.guard.assertAllowed();
+
+    for (const id of ids) {
+      if (profileJob.stopRequested) break;
+
+      const row = state.artists.get(String(id));
+      profileJob.current = row?.name || `#${id}`;
+      try {
+        // 批量补资料走普通车道；一件一位作者，失败只记这一位
+        const body = await state.client.ajax(
+          `/ajax/user/${encodeURIComponent(id)}`,
+          { full: 1, lang: 'zh' },
+          { fast: false },
+        );
+        saveArtistProfile(id, body);
+        profileJob.got += 1;
+      } catch (err) {
+        if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') throw err;
+        profileJob.failed += 1;
+        profileJob.lastError = `${profileJob.current}：${err?.message ?? err}`;
+      }
+
+      profileJob.done += 1;
+      await state.guard.bump({ requests: 1 });
+    }
+  } catch (err) {
+    profileJob.error = err?.message ?? String(err);
+  } finally {
+    profileJob.running = false;
+    profileJob.current = null;
+    profileJob.finishedAt = Date.now();
+  }
 }
 
 async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
@@ -3606,6 +4214,14 @@ function ugoiraTaskKey(pid) {
   return `${pid}#u`;
 }
 
+function novelTaskKey(pid) {
+  return `${pid}#novel`;
+}
+
+function coverTaskKey(pid) {
+  return `${pid}#cover`;
+}
+
 /**
  * 这一页是否已有指定版本。
  * version='auto' 时任一版本都算有 —— 开了「保留原图」的作品只有原图，也属于已下载。
@@ -3845,6 +4461,53 @@ function enqueueUgoira(pids, { priority = false, retryFailed = false } = {}) {
 }
 
 /**
+ * 把小说排进队列。
+ *
+ * withText=true（可见即下载 / 全部下载）：正文和封面缺哪个补哪个；
+ * withText=false（只下首页）：只补封面。封面也在本地、正文也在本地就跳过。
+ */
+function enqueueNovels(pids, { priority = false, withText = true, retryFailed = false } = {}) {
+  const blocked = guardBlocked();
+  if (blocked) return { added: 0, blocked };
+
+  let added = 0;
+
+  for (const raw of pids) {
+    const pid = String(raw ?? '');
+    const record = state.byPid.get(pid);
+    if (!record || record.type !== 'novel') continue;
+    if (record.removed === 'yes') continue;
+    if (record.status === 'unavailable') continue;
+
+    const hasText = fs.existsSync(path.join(IMAGES_DIR, `${pid}.txt`));
+    const hasCover = hasLocalCover(pid);
+    const needText = withText && !hasText;
+    const needCover = !hasCover;
+    if (!needText && !needCover) continue;
+
+    // 缺正文走 novel（顺带下封面）；只要封面走 cover
+    const kind = needText ? 'novel' : 'cover';
+    const key = kind === 'novel' ? novelTaskKey(pid) : coverTaskKey(pid);
+    const otherKey = kind === 'novel' ? coverTaskKey(pid) : novelTaskKey(pid);
+
+    const queued = queue.queued.get(key);
+    if (queued) {
+      if (priority) promoteTask(queued);
+      continue;
+    }
+    // 已经有 novel 任务在排队：novel 任务包含封面，不再单独排 cover
+    if (kind === 'cover' && queue.queued.has(otherKey)) continue;
+    if (retryFailed) queue.failed.delete(key);
+    else if (queue.failed.has(key)) continue;
+
+    if (pushTask({ key, kind, pid, withText, totalPages: 1 }, { priority })) added += 1;
+  }
+
+  if (added > 0) runQueue();
+  return { added, blocked: null };
+}
+
+/**
  * 把指定的「页」排成补原图任务（批量补齐用）。
  *
  * 单作品补一页走 priority=true：插队 + 绕过限速，别让用户盯着转圈；
@@ -4047,6 +4710,10 @@ async function laneWorker(lane) {
         await bumpQuota({ files: summary?.files, bytes: summary?.finalBytes });
         // 「下载之后立即开始编码」：丢进共用编码队列，排到就编
         if (state.config?.video?.autoEncode !== false) pushEncode({ kind: 'ugoira', pid: String(task.pid) });
+      } else if (task.kind === 'novel') {
+        await runNovelTask(task);
+      } else if (task.kind === 'cover') {
+        await runCoverTask(task);
       } else {
         await runPageTask(task);
       }
@@ -4129,6 +4796,76 @@ async function runPageTask(task) {
   // 压缩版还没生成：索引、卡片状态、简介都等编码任务收尾时再动，
   // 否则卡片会先翻成「已下载」，图却还是一张空白
   return got;
+}
+
+/** 任务级的字节进度：和页面任务同一套字段，队列行直接显示。 */
+function taskByteProgress(task) {
+  return (info) => {
+    if (Number(info.received) > 0) clearGhost(task.slot);
+    task.phase = info.phase;
+    if (info.phase === 'compress') return;
+    task.received = info.received;
+    task.total = info.total ?? 0;
+    task.ratio = info.ratio ?? (info.total > 0 ? Math.min(1, info.received / info.total) : 0);
+  };
+}
+
+/** 只补封面（正文已在本地、或这一批只要封面）。 */
+async function runCoverTask(task) {
+  const pid = String(task.pid);
+  const record = state.byPid.get(pid);
+  if (!record) throw new Error('记录不存在');
+  await ensureCoverDownload(pid, {
+    fast: task.fast === true,
+    record,
+    onBytes: taskByteProgress(task),
+  });
+}
+
+/**
+ * 小说任务：正文与封面缺哪个补哪个。
+ *
+ * 可见即下载走这里 —— 正文和封面都补齐；批量「只下首页」只要封面（withText=false）。
+ * 详情接口只在需要正文、或封面地址还空着时才请求。
+ */
+async function runNovelTask(task) {
+  const pid = String(task.pid);
+  const record = state.byPid.get(pid);
+  if (!record) throw new Error('记录不存在');
+
+  const txtPath = path.join(IMAGES_DIR, `${pid}.txt`);
+  const needText = task.withText !== false && !fs.existsSync(txtPath);
+  const needCover = !hasLocalCover(pid);
+
+  let body = null;
+  if (needText || (needCover && !novelCoverUrl(record.cover_url ?? ''))) {
+    body = await state.client.ajax(`/ajax/novel/${pid}`, { lang: 'zh' }, {
+      fast: task.fast === true,
+      bypassPacer: task.fast === true,
+    });
+    await bumpQuota({ requests: 1 });
+
+    const url = novelCoverUrl(body?.coverUrl ?? '');
+    if (url && url !== record.cover_url) {
+      record.cover_url = url;
+      await saveArtworkFields(record);
+    }
+  }
+
+  if (needText && body) {
+    const bytes = await writeNovelText(pid, body);
+    await bumpQuota({ files: 1, bytes });
+    mediaStatsCache.at = 0;
+  }
+
+  if (needCover) {
+    await ensureCoverDownload(pid, {
+      fast: task.fast === true,
+      record,
+      coverUrl: novelCoverUrl(body?.coverUrl ?? ''),
+      onBytes: taskByteProgress(task),
+    });
+  }
 }
 
 /**
@@ -4410,6 +5147,66 @@ async function pickThumb(pid, page, wantWidth) {
   return null;
 }
 
+/* ── 小说封面 ──────────────────────────────────────────────
+ * 封面在媒体索引里是 page='cover' 的一「页」：和图片一样有原图 / 压缩版，
+ * 缩略图放在 .thumbs 下、文件名带 _cover。下载走同一条图片限速 + 编码队列。
+ */
+
+function coverThumbPath(pid, size) {
+  return path.join(THUMB_DIR, `${pid}_cover_${size}s.jpg`);
+}
+
+/** 封面此刻在本地有什么。没有就全是 null。 */
+function resolveCover(pid) {
+  return state.media?.resolve(String(pid), 'cover') ?? null;
+}
+
+function hasLocalCover(pid) {
+  const resolved = resolveCover(pid);
+  return Boolean(resolved && (resolved.hasOriginal || resolved.hasCompressed));
+}
+
+async function ensureCoverThumbSize(pid, size) {
+  const target = coverThumbPath(pid, size);
+  if (fs.existsSync(target)) return target;
+
+  const resolved = resolveCover(pid);
+  const source = resolved?.avifPath ?? resolved?.origPath;
+  if (!source) return null;
+
+  const jobKey = `${pid}_cover_${size}s`;
+  if (state.coverThumbJobs.has(jobKey)) return state.coverThumbJobs.get(jobKey);
+
+  const job = withThumbSlot(async () => {
+    await fsp.mkdir(THUMB_DIR, { recursive: true });
+    await runProcess('magick', [source, '-thumbnail', `${size}x${size}^`, '-quality', '82', target]);
+    return target;
+  }).finally(() => state.coverThumbJobs.delete(jobKey));
+
+  state.coverThumbJobs.set(jobKey, job);
+  return job;
+}
+
+/** 按目标宽度挑封面缩略图；都不够就直接给本地封面文件（avif / 原图）。 */
+async function pickCover(pid, wantWidth) {
+  for (const size of THUMB_SIZES) {
+    if (size < wantWidth) continue;
+    const got = await ensureCoverThumbSize(pid, size);
+    if (got) return { filePath: got, contentType: 'image/jpeg' };
+  }
+
+  const resolved = resolveCover(pid);
+  if (resolved?.avifPath) return { filePath: resolved.avifPath, contentType: 'image/avif' };
+  if (resolved?.origPath) return { filePath: resolved.origPath, contentType: contentTypeOfPath(resolved.origPath) };
+  return null;
+}
+
+function pushRecent(list, pid, cap = 120) {
+  const key = String(pid);
+  list.push(key);
+  if (list.length > cap) list.splice(0, list.length - cap);
+}
+
 // ---- HTTP ----
 
 /* ── 查询计时（排查慢搜索用） ──────────────────────────────────
@@ -4577,56 +5374,44 @@ function searchParams(url) {
   return new URL(url, 'http://127.0.0.1').searchParams;
 }
 
-/** 确保小说正文和封面在本地，缺就现抓。封面来自详情接口的 coverUrl。 */
+/** 确保小说正文和封面在本地，缺就现抓。封面走和图片下载同一条管道。 */
 async function ensureNovel(pid) {
   const key = String(pid);
   const txtPath = path.join(IMAGES_DIR, `${key}.txt`);
-  const coverPath = path.join(IMAGES_DIR, `${key}_cover.jpg`);
   const needText = !fs.existsSync(txtPath);
-  const needCover = !fs.existsSync(coverPath);
+  const needCover = !hasLocalCover(key);
+  const record = state.byPid.get(key) ?? null;
 
   // 正文和封面都可能单独缺失（老数据只有 txt），所以按需取详情
-  if (needText || needCover) {
+  let body = null;
+  if (needText || (needCover && !novelCoverUrl(record?.cover_url ?? ''))) {
     // 打开小说阅读器是用户动作：走快速车道，pacer 休息时也立刻给
-    const body = await state.client.ajax(`/ajax/novel/${key}`, { lang: 'zh' }, { fast: true });
+    body = await state.client.ajax(`/ajax/novel/${key}`, { lang: 'zh' }, { fast: true });
 
-    if (needText) {
-      const content = body.content ?? '';
-      const wordCount = body.textCount || content.replace(/\s/g, '').length;
-
-      const header = [
-        `# ${body.title ?? ''}`,
-        `# 作者: ${body.userName ?? ''}`,
-        `# 作品: https://www.pixiv.net/novel/show.php?id=${key}`,
-        `# 字数: ${wordCount}`,
-        '',
-      ].join('\n');
-
-      await fsp.writeFile(txtPath, `${header}${content}\n`, 'utf8');
-
-      const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: false };
-      entry.novel = true;
-      state.imageIndex.set(key, entry);
-    }
-
-    if (needCover && body.coverUrl) {
-      try {
-        const res = await state.imageLimiter.run(() =>
-          httpsGetWithRetry(body.coverUrl, {
-            proxy: state.config?.proxy,
-            binary: true,
-            timeoutMs: 60000,
-            headers: { Referer: 'https://www.pixiv.net/', 'User-Agent': 'Mozilla/5.0' },
-          }),
-        );
-        if (res.status === 200) await fsp.writeFile(coverPath, res.buffer);
-      } catch {
-        /* 封面失败不影响阅读 */
-      }
+    const url = novelCoverUrl(body?.coverUrl ?? '');
+    if (url && record && url !== record.cover_url) {
+      record.cover_url = url;
+      await saveArtworkFields(record);
     }
   }
 
-  return { txtPath, coverPath };
+  if (needText && body) await writeNovelText(key, body);
+
+  if (needCover) {
+    try {
+      await ensureCoverDownload(key, {
+        fast: true,
+        record,
+        coverUrl: novelCoverUrl(body?.coverUrl ?? ''),
+      });
+      // 压缩版要等编码队列压完才算「有封面」
+      await waitCoverFile(key, 20000);
+    } catch {
+      /* 封面失败不影响阅读 */
+    }
+  }
+
+  return { txtPath, cover: hasLocalCover(key) };
 }
 
 /**
@@ -4721,6 +5506,78 @@ async function ensureDescription(pid, { fast = true } = {}) {
 }
 
 /**
+ * 批量抓简介的任务状态。
+ *
+ * 简介只能按作品一件一件抓（/ajax/illust/{pid}），上万件就是上万次请求，
+ * 所以和「抓取作者作品」一样要有进度和停止：跑起来时按钮就地变「停止抓取」。
+ * 停止不丢已抓的 —— 每件都是独立完整的，ensureDescription 抓到就写库了。
+ */
+const descJob = {
+  running: false,
+  stopRequested: false,
+  total: 0,
+  done: 0,
+  got: 0,
+  failed: 0,
+  current: null,
+  startedAt: 0,
+  finishedAt: 0,
+  // lastError 是「这一件失败」，整轮继续；error 是整轮中断（守卫 / 额度）
+  lastError: '',
+  error: '',
+};
+
+function descJobSnapshot() {
+  return { ...descJob };
+}
+
+/** 当前筛选里还缺简介的作品。小说不算：它的简介随列表一起入库。 */
+function descriptionTargets(params) {
+  const out = [];
+  for (const record of selectRecords(params).list) {
+    if (record.type === 'novel') continue;
+    if (record.status === 'unavailable') continue;
+    if (record.removed === 'yes') continue;
+    if (hasDescription(record.pid, record)) continue;
+    out.push(String(record.pid));
+  }
+  return out;
+}
+
+async function runDescriptionJob(pids) {
+  try {
+    // 排队期间禁令可能已被改写，和别的抓取任务一样开跑前再看一眼
+    await state.guard.assertAllowed();
+
+    for (const pid of pids) {
+      if (descJob.stopRequested) break;
+
+      descJob.current = pid;
+      try {
+        // 批量补简介走普通车道，不跟用户正在看的作品抢快速车道
+        const text = await ensureDescription(pid, { fast: false });
+        if (text) descJob.got += 1;
+      } catch (err) {
+        // 守卫命中 / 每日额度是整轮结束，其他错误只算这一件失败
+        if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') throw err;
+        descJob.failed += 1;
+        descJob.lastError = `${pid}：${err?.message ?? err}`;
+      }
+
+      descJob.done += 1;
+      // 一件一次请求，按请求数记账（守卫按请求数巡检）
+      await state.guard.bump({ requests: 1 });
+    }
+  } catch (err) {
+    descJob.error = err?.message ?? String(err);
+  } finally {
+    descJob.running = false;
+    descJob.current = null;
+    descJob.finishedAt = Date.now();
+  }
+}
+
+/**
  * 简介的「立刻给答案」版本，给打开作品时那个请求用。
  *
  * 没缓存时**不在请求里等 pixiv**。以前这里要等一整个来回（fast 车道也是串行的），
@@ -4760,20 +5617,60 @@ function avatarPathOf(uid) {
   return fs.existsSync(target) ? target : null;
 }
 
-async function ensureAvatar(uid) {
-  const cached = avatarPathOf(uid);
-  if (cached) return cached;
+/**
+ * 作者资料字段。full=1 才有简介和联系方式；关注列表只给 userComment（简介）。
+ *
+ * social 是个对象：`{ twitter: { url }, pawoo: { url } }`，缺的键整个不出现。
+ */
+function artistProfileFields(body) {
+  const social = body?.social ?? {};
+  const link = (key) => String(social?.[key]?.url ?? '');
+  return {
+    bio: String(body?.comment ?? ''),
+    webpage: String(body?.webpage ?? '').trim(),
+    twitter: link('twitter'),
+    instagram: link('instagram'),
+    pawoo: link('pawoo'),
+  };
+}
 
+/** 把一份 /ajax/user?full=1 的响应落库，并同步内存里的作者索引。 */
+function saveArtistProfile(uid, body) {
+  const key = String(uid);
+  const fields = artistProfileFields(body);
+  const name = String(body?.name ?? '').trim();
+  const at = new Date().toISOString();
+  updateArtist(state.db, key, { ...fields, ...(name ? { name } : {}), profile_at: at });
+
+  const row = state.artists.get(key);
+  if (row) Object.assign(row, fields, name ? { name } : {}, { profile_at: at });
+}
+
+async function ensureAvatar(uid) {
   const key = String(uid);
   if (!/^\d+$/.test(key)) return null;
+
+  const cached = avatarPathOf(key);
+  const known = state.artists.get(key);
+  // 头像有、资料也抓过：直接给。头像有但资料空着时仍要问一次接口 —— 只补资料，不重下图。
+  if (cached && (!known || known.profile_at)) return cached;
+
   const target = path.join(THUMB_DIR, `avatar-${key}.jpg`);
 
   const jobKey = `avatar:${key}`;
   if (state.thumbJobs.has(jobKey)) return state.thumbJobs.get(jobKey);
 
   const job = withThumbSlot(async () => {
-    // 头像只有用户把卡片滚到眼前时才取，属于用户动作，走快速车道
-    const body = await state.client.ajax(`/ajax/user/${key}`, { lang: 'zh' }, { fast: true });
+    // 头像只有用户把卡片滚到眼前时才取，属于用户动作，走快速车道。
+    // full=1 才带简介与联系方式，顺手把作者资料补齐（只对索引里的作者，账号自己的头像不需要）。
+    const body = await state.client.ajax(
+      `/ajax/user/${key}`,
+      known ? { full: 1, lang: 'zh' } : { lang: 'zh' },
+      { fast: true },
+    );
+    if (known) saveArtistProfile(key, body);
+    if (cached) return cached;
+
     const url = body.imageBig ?? body.image;
     if (!url) return null;
 
@@ -4958,8 +5855,9 @@ function invalidateSelectCache() {
 function selectParamsKey(params) {
   // uid 必须算进 key：切账号后参数可能完全一样，不带上就会把上一个账号的
   // 筛选结果直接端给新账号（2 秒窗口内）。
+  // sort 也要算：recent 档会剔除没看过的作品，和别的档位不是同一份列表。
   const parts = [state.uid];
-  for (const key of ['sources', 'types', 'q', 'f', 'r', 'special', 'tag', 'author_id', 'removed', 'missing']) {
+  for (const key of ['sources', 'types', 'q', 'f', 'r', 'special', 'tag', 'author_id', 'removed', 'missing', 'sort']) {
     parts.push(params.get(key) ?? '');
   }
   return parts.join('\u0000');
@@ -5024,6 +5922,9 @@ function selectRecords(params, timing = null) {
       return set;
     },
     tagGroup: (id, members) => recall(() => state.tagIndex.groupSet(id, members)),
+    // follow: 搜索条件只看作者和当前账号的关注关系，同样由这里给（查询层不碰 state）
+    isFollowed: (record) => state.follows.has(String(record.author_id ?? '')),
+    isPrivateFollow: (record) => state.privateFollows.has(String(record.author_id ?? '')),
   };
 
   // 四个条件各自编译后 AND。分开打点：搜索慢的时候要能看出是哪个词扫得久，
@@ -5053,6 +5954,14 @@ function selectRecords(params, timing = null) {
     const before = list.length;
     list = list.filter((r) => !isComplete(r));
     timing?.mark('missing', `${before}->${list.length}`);
+  }
+
+  // 最近浏览：没点开过的作品不属于这一档，直接剔除。右栏 / 批量下载用的也是
+  // 同一份 selectRecords，所以「网格里看到多少」和「统计多少」照样对得上。
+  if (params.get('sort') === 'recent') {
+    const before = list.length;
+    list = list.filter((r) => Number(r.last_viewed) > 0);
+    timing?.mark('viewed', `${before}->${list.length}`);
   }
 
   if (cacheable) {
@@ -5097,7 +6006,7 @@ function decorate(record) {
     havePages: stats.have,
     complete: stats.have >= stats.total,
     hasImage: pages.length > 0 || Boolean(entry?.ugoira),
-    hasCover: record.type === 'novel' ? fs.existsSync(path.join(IMAGES_DIR, `${record.pid}_cover.jpg`)) : false,
+    hasCover: record.type === 'novel' ? hasLocalCover(record.pid) : false,
     localPages: pages,
     localNovel: Boolean(entry?.novel),
     localUgoira: Boolean(entry?.ugoira),
@@ -5143,33 +6052,130 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, descriptionNow(pid));
   }
 
+  // 打开作品：记「最后查看时间」（账号 × 作品）。排序里「最近浏览」档靠它，
+  // 没看过的作品在这一档会被剔除。
+  if (url.startsWith('/api/view/') && req.method === 'POST') {
+    const pid = url.replace(/^\/api\/view\//, '').split('?')[0];
+    if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
+    const record = state.byPid.get(pid);
+    if (!record) return sendJson(res, 404, { error: '没有这件作品' });
+    if (!state.uid || !state.db) return sendJson(res, 409, { error: '账号未就绪' });
+    const at = Date.now();
+    recordView(state.db, state.uid, pid, at);
+    record.last_viewed = at;
+    invalidateSelectCache();
+    return sendJson(res, 200, { ok: true, last_viewed: at });
+  }
+
+  // 简介批量抓取：先问数量，再开始 / 停止。
+  // 这三个都带查询串（当前筛选参数），必须 startsWith —— 用 url === 会落进 unknown api。
+  if (url.startsWith('/api/descriptions/preview')) {
+    return sendJson(res, 200, { total: descriptionTargets(params).length });
+  }
+
+  if (url.startsWith('/api/descriptions/start') && req.method === 'POST') {
+    if (descJob.running) return sendJson(res, 409, { error: '简介正在抓取' });
+    const pids = descriptionTargets(params);
+    if (pids.length === 0) return sendJson(res, 200, { total: 0, started: false });
+
+    Object.assign(descJob, {
+      running: true,
+      stopRequested: false,
+      total: pids.length,
+      done: 0,
+      got: 0,
+      failed: 0,
+      current: null,
+      startedAt: Date.now(),
+      finishedAt: 0,
+      lastError: '',
+      error: '',
+    });
+    void runDescriptionJob(pids);
+    return sendJson(res, 200, { total: pids.length, started: true });
+  }
+
+  if (url.startsWith('/api/descriptions/stop') && req.method === 'POST') {
+    if (descJob.running) descJob.stopRequested = true;
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // 批量抓作者资料：预览 / 开始 / 停止。同样带当前筛选参数，必须 startsWith 匹配。
+  if (url.startsWith('/api/artist-profiles/preview')) {
+    return sendJson(res, 200, { total: profileTargets(params).length });
+  }
+
+  if (url.startsWith('/api/artist-profiles/start') && req.method === 'POST') {
+    if (profileJob.running) return sendJson(res, 409, { error: '作者资料正在抓取' });
+    if (syncJob.running || artistJob.running || followsJob.running) {
+      return sendJson(res, 409, { error: '有别的抓取任务在跑，等它结束再补作者信息' });
+    }
+    const ids = profileTargets(params);
+    if (ids.length === 0) return sendJson(res, 200, { total: 0, started: false });
+
+    Object.assign(profileJob, {
+      running: true,
+      stopRequested: false,
+      total: ids.length,
+      done: 0,
+      got: 0,
+      failed: 0,
+      current: null,
+      startedAt: Date.now(),
+      finishedAt: 0,
+      lastError: '',
+      error: '',
+    });
+    void runProfileJob(ids);
+    return sendJson(res, 200, { total: ids.length, started: true });
+  }
+
+  if (url.startsWith('/api/artist-profiles/stop') && req.method === 'POST') {
+    if (profileJob.running) profileJob.stopRequested = true;
+    return sendJson(res, 200, { ok: true });
+  }
+
   // 小说正文（缺就现抓，含封面）
   if (url.startsWith('/api/novel/')) {
     const pid = url.replace(/^\/api\/novel\//, '').split('?')[0];
     if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
     try {
-      const { txtPath, coverPath } = await ensureNovel(pid);
+      const { txtPath, cover } = await ensureNovel(pid);
       const raw = await fsp.readFile(txtPath, 'utf8');
       // 去掉开头那几行 # 抬头，正文单独返回
       const content = raw.replace(/^#[^\n]*\n/gm, '').trim();
-      return sendJson(res, 200, { pid, content, cover: fs.existsSync(coverPath) });
+      return sendJson(res, 200, { pid, content, cover });
     } catch (err) {
       return sendJson(res, 502, { error: err.message });
     }
   }
 
-  // 封面：小说用抓下来的 jpg，插画退回首图缩略图
+  // 封面：小说用本地封面（压缩版 / 原图，带 w 时给缩略图），插画退回首图缩略图
   if (url.startsWith('/api/cover/')) {
     const pid = url.replace(/^\/api\/cover\//, '').split('?')[0];
     if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
 
-    const coverPath = path.join(IMAGES_DIR, `${pid}_cover.jpg`);
-    if (fs.existsSync(coverPath)) {
-      return sendFile(res, coverPath, 'image/jpeg', 'public, max-age=604800');
+    if (hasLocalCover(pid)) {
+      const wantWidth = Number(params.get('w') ?? 0) || 0;
+      if (wantWidth > 0) {
+        try {
+          const picked = await pickCover(pid, wantWidth);
+          if (picked) return sendFile(res, picked.filePath, picked.contentType, 'public, max-age=86400');
+        } catch (err) {
+          return sendJson(res, 500, { error: err.message });
+        }
+      }
+      const resolved = resolveCover(pid);
+      const full = resolved.avifPath ?? resolved.origPath;
+      try {
+        return sendFile(res, full, contentTypeOfPath(full), 'public, max-age=86400');
+      } catch {
+        return sendJson(res, 404, { error: '没有封面' });
+      }
     }
 
     const picked = await pickThumb(pid, 0, 512);
-    if (picked) return sendFile(res, picked.filePath, picked.contentType, 'public, max-age=604800');
+    if (picked) return sendFile(res, picked.filePath, picked.contentType, 'public, max-age=86400');
     return sendJson(res, 404, { error: '没有封面' });
   }
 
@@ -5236,6 +6242,11 @@ async function handleApi(req, res, url) {
     timing?.mark('start');
     const queryText = (params.get('q') ?? '').trim();
     const ast = queryText ? compileQuery(queryText) : null;
+    // 作者面板的搜索同样支持 follow: —— 口径与作品列表一致
+    const followCtx = {
+      isFollowed: (record) => state.follows.has(String(record.author_id ?? '')),
+      isPrivateFollow: (record) => state.privateFollows.has(String(record.author_id ?? '')),
+    };
     const followedOnly = params.get('followed') === '1';
 
     const map = new Map();
@@ -5243,7 +6254,7 @@ async function handleApi(req, res, url) {
     for (const record of poolFor(scope)) {
       if (!inScope(record, scope)) continue;
       if (record.removed === 'yes') continue;
-      if (ast && !matchQuery(ast, record)) continue;
+      if (ast && !matchQuery(ast, record, followCtx)) continue;
       if (record.status === 'unavailable') continue;
       if (followedOnly && !state.follows.has(String(record.author_id ?? ''))) continue;
 
@@ -5256,6 +6267,24 @@ async function handleApi(req, res, url) {
       entry.count += 1;
       entry.sources.add(record.source);
       if (state.imageIndex.has(String(record.pid))) entry.done += 1;
+    }
+
+    // 来源 / 类型都不限时，索引里有、库里还没有作品的作者也列出来（0 件 + 红点）。
+    // 不列的话这些纯关注作者在左栏不出现，就没法逐个点进去抓 —— 也就永远没作品。
+    // 带了搜索词（q）就不加：没有作品就无从匹配。
+    const unfilteredScope = scopeIsOpen(scope);
+    if (unfilteredScope && !ast) {
+      for (const [artistId, artist] of state.artists) {
+        if (artistId === '0' || map.has(artistId)) continue;
+        if (followedOnly && !state.follows.has(artistId)) continue;
+        map.set(artistId, {
+          author_id: artistId,
+          name: artist.name || `#${artistId}`,
+          count: 0,
+          done: 0,
+          sources: new Set(),
+        });
+      }
     }
 
     // 只看关注时，把「关注了但一件都没收藏」的作者也补进来。
@@ -6108,8 +7137,10 @@ async function handleApi(req, res, url) {
     if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
     const page = Number(pageRaw) || 0;
     const info = await state.media.info(pid, page);
+    // 原图删掉之后磁盘上就量不到了，详情面板还得报大小：用下载时记进库的那份
+    const recordedOrigBytes = loadPageOrigSize(state.db, pid, page);
     // 详情页要等补图 / 压缩时，靠 task 告诉它「前面还排着几个」，进度条才有字可说
-    return sendJson(res, 200, { ...info, task: pageTaskState(pid, page) });
+    return sendJson(res, 200, { ...info, recordedOrigBytes, task: pageTaskState(pid, page) });
   }
 
   if (url === '/api/media/original' && req.method === 'POST') {
@@ -6222,6 +7253,16 @@ async function handleApi(req, res, url) {
       const targets = mediaEntriesOf('compress');
       const job = startMediaJob('compress', targets);
       return sendJson(res, 200, { ok: true, queued: targets.length, job });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  // 补齐封面：先核对缺封面文件的小说的封面地址，再按下载选项把缺的文件补上
+  if (url === '/api/media/covers' && req.method === 'POST') {
+    try {
+      const job = startMediaJob('covers');
+      return sendJson(res, 200, { ok: true, job });
     } catch (err) {
       return sendJson(res, 409, { error: err.message });
     }
@@ -6711,9 +7752,19 @@ async function handleApi(req, res, url) {
     if (pids.length === 0) return sendJson(res, 400, { error: '缺少 pids' });
     if (pids.length > 500) return sendJson(res, 400, { error: '一次最多 500 个' });
 
-    // 滚动只看封面：每个作品排一个「第 0 页」任务，够卡片显示就行
-    const { added, blocked } = enqueuePages(pids, { mode: 'first' });
-    return sendJson(res, 200, { added, blocked: blocked ?? null, queue: queueSnapshot() });
+    // 滚动只看封面：插画排「第 0 页」，小说排「正文 + 封面」——
+    // 可见即下载的语义就是这两样都补齐
+    const novelPids = pids.filter((raw) => state.byPid.get(String(raw))?.type === 'novel');
+    const novelSet = new Set(novelPids.map((raw) => String(raw)));
+    const pagePids = pids.filter((raw) => !novelSet.has(String(raw)));
+
+    const pagesResult = enqueuePages(pagePids, { mode: 'first' });
+    const novelResult = enqueueNovels(novelPids, { withText: true });
+    return sendJson(res, 200, {
+      added: pagesResult.added + novelResult.added,
+      blocked: pagesResult.blocked ?? novelResult.blocked ?? null,
+      queue: queueSnapshot(),
+    });
   }
 
   // 队列状态：前端轮询这个来更新卡片
@@ -6766,6 +7817,7 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     if (syncJob.running) return sendJson(res, 409, { error: '同步已经在跑了' });
     if (artistJob.running) return sendJson(res, 409, { error: '作者抓取正在跑，等它结束再同步收藏' });
+    if (followsJob.running) return sendJson(res, 409, { error: '关注列表正在更新，等它结束再同步收藏' });
 
     const channels = buildChannels(state.config, {
       novelOnly: Boolean(body.novelOnly),
@@ -6819,13 +7871,20 @@ async function handleApi(req, res, url) {
   }
 
   /* ── 作者作品抓取 ──────────────────────────────────────────
-   * POST /api/artist-fetch/start  { mode, skipHours, artist_id? | all? | sources,types }
+   * GET  /api/artist-fetch/preview?sources,types,followed?   两种范围的作者数
+   * POST /api/artist-fetch/start  { mode, skipHours, artist_id? | all? | sources,types,followed? }
    * POST /api/artist-fetch/stop
    * GET  /api/artist-fetch/status
    *
    * mode 只有 full 与 incremental 两种：incremental 遇到从没抓过的作者会自动按全量走
    * （见 src/artist-fetch.mjs 的 resolveMode），所以界面上不需要第三个「自动」按钮。
    */
+  if (url.startsWith('/api/artist-fetch/preview')) {
+    const all = [...state.artists.keys()].filter((id) => id !== '0').length;
+    const ids = artistIdsForScope(scopeOf(params), { followed: params.get('followed') === '1' });
+    return sendJson(res, 200, { filtered: ids.length, all });
+  }
+
   if (url === '/api/artist-fetch/start' && req.method === 'POST') {
     let body;
     try {
@@ -6836,6 +7895,7 @@ async function handleApi(req, res, url) {
 
     if (artistJob.running) return sendJson(res, 409, { error: '作者抓取已经在跑了' });
     if (syncJob.running) return sendJson(res, 409, { error: '收藏同步正在跑，等它结束再抓作者' });
+    if (followsJob.running) return sendJson(res, 409, { error: '关注列表正在更新，等它结束再抓作者' });
 
     const mode = body?.mode === 'full' ? 'full' : 'incremental';
     const skipHours = Math.max(0, Number(body?.skipHours) || 0);
@@ -6849,7 +7909,8 @@ async function handleApi(req, res, url) {
       const scope = scopeOf(
         new URLSearchParams({ sources: String(body?.sources ?? ''), types: String(body?.types ?? '') }),
       );
-      artistIds = artistsInScope(scope);
+      // 「只看关注」是左栏筛选的一部分，弹窗里的计数就得和这里同一批人
+      artistIds = artistIdsForScope(scope, { followed: Boolean(body?.followed) });
     }
 
     if (artistIds.length === 0) return sendJson(res, 400, { error: '当前筛选下没有作者' });
@@ -6910,7 +7971,9 @@ async function handleApi(req, res, url) {
 
   /* ── 关注列表 ──────────────────────────────────────────────
    * GET  /api/follows        当前账号关注了谁（含最后同步时间）
-   * POST /api/follows/sync   立刻更新一次（平时由定时器每天补一次）
+   * POST /api/follows/sync   开始更新一次（平时由定时器每天补一次）
+   * POST /api/follows/stop   停止正在跑的更新（不写入半份列表）
+   * 进度在 /api/stats 的 follows 里，左栏轮询直接读。
    */
   if (url === '/api/follows/sync' && req.method === 'POST') {
     if (followsJob.running) return sendJson(res, 409, { error: '关注列表正在更新' });
@@ -6919,11 +7982,17 @@ async function handleApi(req, res, url) {
     }
     try {
       await state.guard.assertAllowed();
-      const result = await syncFollowingList({ log: () => {} });
-      return sendJson(res, 200, { ok: true, ...result, syncedAt: state.followsSyncedAt });
     } catch (err) {
       return sendJson(res, err.status ?? 500, { error: err.message });
     }
+    // 一两分钟的翻页不能堵住这个请求，后台跑，进度走 followsJob
+    void syncFollowingList({ log: () => {} }).catch(() => {});
+    return sendJson(res, 200, { started: true, ...followsJobSnapshot() });
+  }
+
+  if (url === '/api/follows/stop' && req.method === 'POST') {
+    if (followsJob.running) followsJob.stopRequested = true;
+    return sendJson(res, 200, { ok: true, ...followsJobSnapshot() });
   }
 
   if (url.startsWith('/api/follows') && req.method === 'GET') {
@@ -7003,6 +8072,9 @@ async function handleApi(req, res, url) {
       ugoira: ugoiraSnapshot(),
       encode: encodeSnapshot(),
       mediaJob: pickMaintJob(),
+      desc: descJobSnapshot(),
+      profile: profileJobSnapshot(),
+      follows: followsJobSnapshot(),
       unavailable: [...state.unavailable],
       pages: { total: allPagesTotal, done: allPagesDone, missing: allPagesTotal - allPagesDone },
       // 落盘状态跟着这个每秒一次的轮询走，前端发现写失败就提示，不用另开通道
@@ -7012,19 +8084,27 @@ async function handleApi(req, res, url) {
 
   // 把「所有还没下载的」一次性塞进队列
   if (url.startsWith('/api/enqueue-all')) {
-    const scope = scopeOf(params);
+    // 范围 = 完整当前筛选（来源 × 类型 × 搜索 × 作者 × 评分 × 标签 × 默认过滤器），
+    // 和右栏页数统计、/api/records 共用 selectRecords 这一套口径。
+    const { list } = selectRecords(params);
     // mode=first：每个作品只补首张，不给没图的作品排队补简介
     const wantMode = params.get('mode') === 'first' ? 'first' : 'full';
     const pids = [];
+    const novelPids = [];
     // 图都齐了、只差简介的作品：不用排下载任务，后台慢慢补（普通通道，别扎堆）
     const descOnly = [];
 
-    // 「全部下载」跟着当前筛选走；来源不限时连未收藏的作品一起排
-    for (const record of poolFor(scope)) {
-      if (!inScope(record, scope)) continue;
+    for (const record of list) {
       if (record.removed === 'yes') continue;
       if (record.status === 'unavailable') continue;
-      if (record.type === 'novel') continue; // 小说没有图片，不参与图片批量下载
+      if (record.type === 'novel') {
+        // 小说没有页：first 只补封面，full 连正文一起补
+        const hasText = fs.existsSync(path.join(IMAGES_DIR, `${record.pid}.txt`));
+        const hasCover = hasLocalCover(record.pid);
+        if (wantMode === 'first' ? hasCover : hasText && hasCover) continue;
+        novelPids.push(record.pid);
+        continue;
+      }
       const stats = pageStats(record);
       const hasDesc = hasDescription(record.pid, record);
 
@@ -7039,7 +8119,10 @@ async function handleApi(req, res, url) {
       pids.push(record.pid);
     }
 
-    const { added, blocked } = enqueuePages(pids, { mode: wantMode, retryFailed: true });
+    const pagesResult = enqueuePages(pids, { mode: wantMode, retryFailed: true });
+    const novelResult = enqueueNovels(novelPids, { withText: wantMode !== 'first', retryFailed: true });
+    const added = pagesResult.added + novelResult.added;
+    const blocked = pagesResult.blocked ?? novelResult.blocked ?? null;
 
     // 简介不是「页」，单独顺着补；同一件作品已经抓过就跳过（内部有去重与空值记忆）
     if (descOnly.length > 0) {
@@ -7049,10 +8132,10 @@ async function handleApi(req, res, url) {
     }
 
     return sendJson(res, 200, {
-      candidates: pids.length + descOnly.length,
+      candidates: pids.length + novelPids.length + descOnly.length,
       added,
       mode: wantMode,
-      blocked: blocked ?? null,
+      blocked,
       queue: queueSnapshot(),
     });
   }
