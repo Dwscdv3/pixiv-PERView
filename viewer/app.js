@@ -11,7 +11,7 @@ const SETTINGS_KEY = 'pixiv-viewer-settings.v2';
 
 const DEFAULT_SETTINGS = {
   sort: 'asc',
-  ratio: 'auto', // auto | 3:4 | 1:1 | 4:3 | 16:9
+  ratio: 'auto', // auto | 32:45 (= 640×900) | 3:4 | 1:1 | 4:3 | 16:9
   cardWidth: 210,
   showOwnTags: false,
   showTags: false,
@@ -49,6 +49,8 @@ const DEFAULT_SETTINGS = {
 /** 老版本把默认过滤器存成 -is:unavailable；现在只藏「失效且没有图」的，跟着升级一次。 */
 function upgradeSettings(merged) {
   if (merged.defaultFilter === '-is:unavailable') merged.defaultFilter = '-is:lost';
+  // 这一档刚加上时用的是未约分的写法，已经点过的设置跟着换过来
+  if (merged.ratio === '640:900') merged.ratio = '32:45';
   return merged;
 }
 
@@ -313,9 +315,11 @@ for (const id of [
   'syncStart', 'syncMeta', 'syncBar', 'syncFill',
   'syncModal', 'syncClose', 'syncCancel', 'syncGo', 'syncDryRun', 'syncNovels', 'syncPrivate',
   'artistFetchStart', 'artistFetchMeta', 'artistFetchBar', 'artistFetchFill',
+  'artistProfileStart', 'artistProfileMeta', 'artistProfileBar', 'artistProfileFill',
   'artistFetchModal', 'afClose', 'afCancel', 'afGo', 'afSkip', 'afCountFiltered', 'afCountAll',
   'reload', 'sideLeft', 'sideTabs', 'scopeBar', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
   'authorFilter', 'followedOnly', 'followedCount', 'followsRefresh', 'authorSort',
+  'followsSyncWrap', 'followsSyncText', 'followsSyncFill',
   'autoFetchBar', 'autoFetchState', 'autoFetchToggle',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
   'onlyGroupsWrap', 'onlyGroups', 'sideMenu', 'ctxMenu',
@@ -329,8 +333,8 @@ for (const id of [
   'grid', 'sentinel', 'guardBanner', 'guardText', 'guardResume',
   'pacerBanner', 'pacerText', 'pacerSkip',
   'dlSummary', 'dlBarDone', 'dlBarMiss', 'dlScope', 'dlQueueRows', 'dlQueueStats', 'dlMedia', 'dlMediaTotal',
-  'dlAll', 'dlFirst', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
-  'dlBackfill', 'dlCompressAll', 'dlOrigSizes', 'dlOrigSizesWrap', 'dlMaintStatus', 'dlMaintActions', 'dlMaintStop',
+  'dlAll', 'dlFirst', 'dlDesc', 'dlDescMeta', 'dlDescBar', 'dlDescFill', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
+  'dlBackfill', 'dlCompressAll', 'dlCovers', 'dlOrigSizes', 'dlOrigSizesWrap', 'dlMaintStatus', 'dlMaintActions', 'dlMaintStop',
   'dlVerifyStatus',
   'dlEncodeRows', 'dlEncodeStats', 'dlEncodeActions', 'dlEncodeStop',
   'dlUgoiraAll',
@@ -1212,21 +1216,96 @@ els.followedOnly.addEventListener('click', () => {
   loadSidePanel();
 });
 
+/**
+ * 更新关注列表。
+ *
+ * 公开关注和悄悄关注是两个独立列表，各要翻十几页（每页 100、页间 2 秒 + 抖动），
+ * 整轮一两分钟，所以改成后台任务：面板里给一行进度（两个列表各占一半），
+ * ↻ 只转箭头本身；跑起来时再点一下就是停止，停下不会写入半份列表。
+ */
+let followsRunning = false;
+let followsWasRunning = false;
+let followsSettledAt = 0;
+
+function renderFollowsSync(job) {
+  if (!job) {
+    // 旧后端没有这个快照字段：别让箭头一直转（重启后端后走下面那套）
+    els.followsRefresh.classList.remove('busy');
+    return;
+  }
+
+  const running = Boolean(job.running);
+  followsRunning = running;
+  if (running) followsWasRunning = true;
+
+  els.followsRefresh.classList.toggle('busy', running);
+  els.followsRefresh.title = running
+    ? '正在更新关注列表，点一下停止（停下不会写入半份列表）'
+    : '从 pixiv 更新关注列表（平时每天自动更新一次）';
+
+  els.followsSyncWrap.hidden = !running || state.sidePanel !== 'authors';
+  if (running) {
+    const phaseLabel =
+      job.phase === 'private' ? '悄悄关注' : job.phase === 'write' ? '写入' : '公开关注';
+    if (!job.listTotal) {
+      els.followsSyncText.textContent = `更新关注 · ${phaseLabel} 准备中`;
+      els.followsSyncFill.style.width = job.phase === 'private' ? '50%' : '0%';
+    } else {
+      const fraction = Math.min(1, job.fetched / job.listTotal);
+      const percent = job.phase === 'private' ? 50 + fraction * 50 : job.phase === 'write' ? 100 : fraction * 50;
+      const pageNo = Math.max(1, Math.min(job.page, job.pages));
+      const page = job.pages > 1 ? ` · 第 ${pageNo}/${job.pages} 页` : '';
+      els.followsSyncText.textContent = `更新关注 · ${phaseLabel} ${job.fetched}/${job.listTotal}${page}`;
+      els.followsSyncFill.style.width = `${percent.toFixed(1)}%`;
+    }
+    return;
+  }
+
+  // 只对「这次看着它跑完」的轮次提示；页面刚打开时别把上次的结果再弹一遍
+  if (!followsWasRunning || !job.finishedAt || job.finishedAt === followsSettledAt) return;
+  followsWasRunning = false;
+  followsSettledAt = job.finishedAt;
+
+  if (job.stopped) {
+    toast('已停止更新关注列表，本地列表没有改动', 'warn', 3200);
+    return;
+  }
+  if (job.error) {
+    toast(`更新关注列表失败：${job.error}`, 'err', 4000);
+    return;
+  }
+
+  state.followsTotal = Number(job.total) || state.followsTotal;
+  if (els.followedCount) els.followedCount.textContent = String(state.followsTotal);
+  toast(
+    `关注列表已更新：${job.total} 位（公开 ${job.publicCount} / 悄悄 ${job.privateCount}）`,
+    'ok',
+    3200,
+  );
+  // 关注关系变了：带 follow: 条件的网格、只看关注的左栏都要重拉
+  reloadAll();
+  if (settings.leftOpen && state.sidePanel === 'authors') loadSidePanel({ silent: true });
+}
+
 els.followsRefresh.addEventListener('click', async () => {
-  els.followsRefresh.disabled = true;
+  if (followsRunning) {
+    try {
+      await api('/api/follows/stop', { method: 'POST' });
+    } catch {
+      /* 停止失败不打断界面 */
+    }
+    return;
+  }
+
   els.followsRefresh.classList.add('busy');
   try {
-    const result = await api('/api/follows/sync', { method: 'POST' });
-    state.followsTotal = Number(result.total) || 0;
-    els.followedCount.textContent = String(state.followsTotal);
-    const split = `公开 ${result.publicCount ?? '?'} / 私密 ${result.privateCount ?? '?'}`;
-    toast(`关注列表已更新：${state.followsTotal} 位（${split}）`, 'ok', 3200);
-    loadSidePanel();
+    await api('/api/follows/sync', { method: 'POST' });
+    // 极小概率下整轮在第一次轮询前就结束，先记下「这次是用户主动开的」好弹结果
+    followsWasRunning = true;
+    startPolling();
   } catch (err) {
-    toast(err.message || '更新关注列表失败', 'err', 4000);
-  } finally {
-    els.followsRefresh.disabled = false;
     els.followsRefresh.classList.remove('busy');
+    toast(err.message || '更新关注列表失败', 'err', 4000);
   }
 });
 
@@ -1272,6 +1351,7 @@ async function loadSidePanel({ silent = false } = {}) {
   // 「只看关注」是作者面板专属的，标签面板上藏起来
   els.authorFilter.hidden = panel !== 'authors';
   els.autoFetchBar.hidden = panel !== 'authors';
+  els.followsSyncWrap.hidden = panel !== 'authors' || !followsRunning;
   if (panel === 'authors') renderAuthorSort();
   els.followedOnly.classList.toggle('on', Boolean(settings.followedOnly));
   els.followedOnly.setAttribute('aria-pressed', settings.followedOnly ? 'true' : 'false');
@@ -2666,13 +2746,24 @@ function filterParams() {
   return params;
 }
 
-function buildQuery(offset) {
+/**
+ * 当前列表的完整参数 = 筛选 + 排序。
+ *
+ * 「最近浏览」会剔除没看过的作品，所以排序档位也是口径的一部分：网格、右栏统计、
+ * 全部下载、批量抓简介都走这一套，才不会出现「网格 30 件、统计 500 件」。
+ */
+function listParams() {
   const params = filterParams();
-  params.set('offset', String(offset));
-  params.set('limit', String(PAGE_SIZE));
   const sort = effectiveSort();
   params.set('sort', sort);
   if (sort === 'random') params.set('seed', String(state.seed));
+  return params;
+}
+
+function buildQuery(offset) {
+  const params = listParams();
+  params.set('offset', String(offset));
+  params.set('limit', String(PAGE_SIZE));
   return `/api/records?${params}`;
 }
 
@@ -3117,6 +3208,13 @@ function thumbUrl(record, page) {
   return `/api/thumb/${record.pid}/${page}?w=${target}${v}`;
 }
 
+/** 小说封面走本地缩略图（服务端从已下载的封面现压），不直接拉 600/原图。 */
+function coverThumbUrl(record) {
+  const target = Math.round(settings.cardWidth * (window.devicePixelRatio || 1));
+  const v = record._coverV ? `&v=${record._coverV}` : '';
+  return `/api/cover/${record.pid}?w=${target}${v}`;
+}
+
 /** 把卡片里的缩略图从 data-src 切到真实 src。虚拟列表里卡片都在视口附近，直接加载。 */
 function loadCardImage(card) {
   const img = card.querySelector('img[data-src]');
@@ -3126,6 +3224,14 @@ function loadCardImage(card) {
   img.addEventListener(
     'error',
     () => {
+      // 小说封面没取到：换回占位块，别在格子里留一个破图标
+      if (card._record?.type === 'novel') {
+        const placeholder = document.createElement('div');
+        placeholder.className = 'placeholder';
+        placeholder.innerHTML = '<span class="icon">📖</span>';
+        img.replaceWith(placeholder);
+        return;
+      }
       img.classList.add('loaded');
       img.style.opacity = '0.2';
     },
@@ -3630,10 +3736,12 @@ function heartIcon(filled) {
   </svg>`;
 }
 
-/** 悄悄收藏（私密）在红心角上压一把小锁，和 pixiv 一样一眼能分开。 */
-const LOCK_ICON = `<svg class="lock" viewBox="0 0 10 10" width="7" height="7" aria-hidden="true">
-  <path d="M3.1 4.4V3.2a1.9 1.9 0 0 1 3.8 0v1.2" fill="none" stroke="currentColor" stroke-width="1.1"/>
-  <rect x="2" y="4.2" width="6" height="4.3" rx="1.1" fill="currentColor"/>
+/** 悄悄收藏（私密）在红心右下角压一把锁。几何照抄 pixiv 官网：
+    白色外轮廓打底，黑色内层再用非零环绕挖出锁身和弓孔 —— 弓孔挖穿后透出白底，
+    边缘就是一圈白描边。锁贴在 32×32 视框右下角，和官网位置一致。 */
+const LOCK_ICON = `<svg class="lock" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+  <path fill="#fff" d="M29.9796 20.5234C31.1865 21.2121 32 22.511 32 24V28C32 30.2091 30.2091 32 28 32H21C18.7909 32 17 30.2091 17 28V24C17 22.511 17.8135 21.2121 19.0204 20.5234C19.2619 17.709 21.623 15.5 24.5 15.5C27.377 15.5 29.7381 17.709 29.9796 20.5234Z"/>
+  <path fill="#000" fill-rule="evenodd" d="M28 22C29.1046 22 30 22.8954 30 24V28C30 29.1046 29.1046 30 28 30H21C19.8954 30 19 29.1046 19 28V24C19 22.8954 19.8954 22 21 22V21C21 19.067 22.567 17.5 24.5 17.5C26.433 17.5 28 19.067 28 21V22ZM23 21C23 20.1716 23.6716 19.5 24.5 19.5C25.3284 19.5 26 20.1716 26 21V22H23V21Z"/>
 </svg>`;
 
 function renderCardInner(card, record) {
@@ -3665,9 +3773,10 @@ function renderCardInner(card, record) {
   } else if (record.hasImage && downloadable) {
     frame = `<img data-src="${thumbUrl(record, firstPage)}" alt="">`;
   } else if (isNovel && record.hasCover) {
-    frame = `<img data-src="/api/cover/${record.pid}" alt="">`;
+    frame = `<img class="novel-cover" data-src="${coverThumbUrl(record)}" alt="">`;
   } else if (isNovel) {
-    frame = '<div class="placeholder"><span class="icon">📖</span><span>点击阅读</span></div>';
+    // 还没下载到封面（可见即下载 / 补齐封面会补上）；只留书本图标，不写「点击阅读」
+    frame = '<div class="placeholder"><span class="icon">📖</span></div>';
   } else if (record.localNovel) {
     frame = '<div class="placeholder"><span class="icon">📖</span>正文已下载</div>';
   } else if (record.localUgoira) {
@@ -3843,7 +3952,13 @@ let enqueueTimer = null;
 
 function queueForDownload(record) {
   if (!settings.autoDownload) return;
-  if (record.hasImage || record.localNovel || record.localUgoira || record.hasCover) return;
+  // 小说要的是「正文 + 封面」两样：只要缺一样就还值得排
+  if (record.type === 'novel') {
+    if (record.status === 'unavailable' || record.removed === 'yes') return;
+    if (record.localNovel && record.hasCover) return;
+  } else if (record.hasImage || record.localNovel || record.localUgoira || record.hasCover) {
+    return;
+  }
   if (record.status === 'unavailable') return;
   if (record.error) return;
 
@@ -3973,7 +4088,9 @@ async function refreshMediaStats(force = false) {
     const ugoiraBytes = animated.zips?.bytes ?? 0;
     const videoBytes = animated.videos?.bytes ?? 0;
     const thumbBytes = stats.thumbs?.bytes ?? 0;
-    const novelBytes = stats.novels?.bytes ?? 0;
+    const novelTextBytes = stats.novels?.bytes ?? 0;
+    const novelCoverBytes = stats.novels?.covers?.bytes ?? 0;
+    const novelBytes = novelTextBytes + novelCoverBytes;
     const db = stats.database ?? {};
 
     /* 堆叠条：分段顺序和下面的行完全一致，颜色在各行行首再点一次。
@@ -4118,8 +4235,15 @@ async function refreshMediaStats(force = false) {
       row({
         name: '文本',
         files: num(stats.novels?.files ?? 0),
-        size: formatBytes(novelBytes),
+        size: formatBytes(novelTextBytes),
         color: 'var(--seg-novel)',
+      }),
+      row({
+        name: '封面',
+        files: num(stats.novels?.covers?.files ?? 0),
+        size: formatBytes(novelCoverBytes),
+        color: 'var(--seg-novel)',
+        title: '小说封面：跟随「保留原图」选项存原图或 AVIF；缩略图在下面那行一起算',
       }),
       // 缩略图与数据库不归上面任何一类：缩略图是跨分类的派生档，库是元数据本身
       sub('其他', true),
@@ -4153,7 +4277,7 @@ async function refreshMediaStats(force = false) {
           size: formatBytes(orphan.bytes ?? 0),
           act: clean(
             'cleanup-unbookmarked',
-            '删除这些作品的本地文件：原图、压缩版、缩略图、动图包与视频、小说文本，无法撤销',
+            '删除这些作品的本地文件：原图、压缩版、缩略图、动图包与视频、小说文本与封面，无法撤销',
             (orphan.works ?? 0) > 0,
           ),
           title: `${orphan.works ?? 0} 件作品 / ${orphan.pages ?? 0} 页，按作品整件删（含缩略图、动图包与视频、小说文本）`,
@@ -4224,6 +4348,7 @@ function renderVerifyState(v) {
 const MAINT_LABELS = {
   backfill: '补齐原图',
   compress: '补齐压缩',
+  covers: '补齐封面',
   cleanup: '清理原图',
   'cleanup-ugoira': '清理动图包',
   'cleanup-unbookmarked': '清理未收藏',
@@ -4268,6 +4393,7 @@ function renderMaintPanel(job) {
 
   els.dlBackfill.disabled = busy;
   els.dlCompressAll.disabled = busy;
+  els.dlCovers.disabled = busy;
   els.dlOrigSizes.disabled = busy;
   // 别的维护任务在跑时也保留这一颗的上次进度，不要被它们的进度覆盖掉
   if (job.kind === 'backfill-orig-sizes') lastOrigSizesJob = job;
@@ -4283,11 +4409,13 @@ function renderMaintPanel(job) {
   const bytesLabel =
     job.kind === 'backfill'
       ? '下载 '
-      : job.kind === 'compress'
-        ? '输出 '
-        : job.kind === 'backfill-orig-sizes'
-          ? '量到 '
-          : '省出 ';
+      : job.kind === 'covers'
+        ? '写入 '
+        : job.kind === 'compress'
+          ? '输出 '
+          : job.kind === 'backfill-orig-sizes'
+            ? '量到 '
+            : '省出 ';
   const bytes = job.bytes ? ` · ${bytesLabel}${formatBytes(job.bytes)}` : '';
 
   if (busy) {
@@ -4335,7 +4463,12 @@ function renderEncodePanel(job) {
     const queued = job.queuedList ?? [];
     const room = Math.max(0, MAX_QUEUE_ROWS - 1);
     for (const task of queued.slice(0, room)) {
-      const what = task.kind === 'ugoira' ? `${task.pid} · 动图` : `${task.pid} · 第 ${Number(task.page) + 1} 页`;
+      const what =
+        task.kind === 'ugoira'
+          ? `${task.pid} · 动图`
+          : task.kind === 'cover-avif'
+            ? `${task.pid} · 封面`
+            : `${task.pid} · 第 ${Number(task.page) + 1} 页`;
       rows.push({
         key: `encq:${task.kind}:${task.pid}:${task.page ?? ''}`,
         cls: task.fast ? 'dl-next fast' : 'dl-next',
@@ -4383,6 +4516,9 @@ function hotUpdateEncodedCard({ kind, pid }) {
   const record = recordByPid(pid);
   if (!record) return;
 
+  // 封面压完由 coverDone 那一路翻 hasCover；这里重画只会先闪一下占位
+  if (kind === 'cover-avif') return;
+
   if (kind === 'ugoira') {
     record.localUgoira = true;
     record.localUgoiraVideo = true;
@@ -4429,6 +4565,9 @@ async function pollQueue() {
     renderEncodePanel(snapshot.encode);
     void refreshMediaStats();
     renderSync(snapshot.sync, snapshot.queue?.pacer);
+    renderDescriptionJob(snapshot.desc);
+    renderProfileJob(snapshot.profile);
+    renderFollowsSync(snapshot.follows);
     applyUnavailable(snapshot.unavailable);
     reportSaveState(snapshot.save);
 
@@ -4445,7 +4584,12 @@ async function pollQueue() {
     const maintBusy = Boolean(snapshot.mediaJob?.running);
     // 校验一轮半小时，也得让轮询陪着走，否则进度和按钮状态都停在开始那一刻
     const verifyBusy = Boolean(snapshot.verify?.running);
-    if (converting || syncing || ugoiraBusy || encodeBusy || maintBusy || verifyBusy) startPolling();
+    // 批量抓简介同样要陪跑，否则「停止抓取」和进度都会停在开始那一刻
+    const descBusy = Boolean(snapshot.desc?.running);
+    const profileBusy = Boolean(snapshot.profile?.running);
+    // 关注列表翻页一两分钟，也要让轮询陪着走，进度条和「再点停止」才跟得上
+    const followsBusy = Boolean(snapshot.follows?.running);
+    if (converting || syncing || ugoiraBusy || encodeBusy || maintBusy || verifyBusy || descBusy || profileBusy || followsBusy) startPolling();
 
     // 编码完成的卡片就地热刷新（快轮询里也调，这里兜一道）
     handleEncodeDone(snapshot.encode?.doneList);
@@ -4480,7 +4624,10 @@ async function pollQueue() {
       !ugoiraBusy &&
       !encodeBusy &&
       !maintBusy &&
-      !verifyBusy
+      !verifyBusy &&
+      !descBusy &&
+      !profileBusy &&
+      !followsBusy
     ) {
       idleTicks += 1;
       if (idleTicks >= 3) {
@@ -4510,6 +4657,8 @@ function applyQueueState(snapshot) {
   applyDonePages(snapshot.donePages);
 
   const done = new Set(snapshot.doneList ?? []);
+  const coverDone = new Set(snapshot.coverDone ?? []);
+  const novelDone = new Set(snapshot.novelDone ?? []);
   const failed = new Map(snapshot.failedList ?? []);
   const activeSet = new Set((snapshot.activeList ?? (snapshot.active ? [snapshot.active] : [])).map(String));
 
@@ -4517,6 +4666,34 @@ function applyQueueState(snapshot) {
     const pid = String(record.pid);
     const card = state.cardMap.get(pid);
     let changed = false;
+
+    // 小说：封面和正文分开翻状态，别套用插画那套「落页 = 有图」
+    if (record.type === 'novel') {
+      if (coverDone.has(pid) && !record.hasCover) {
+        record.hasCover = true;
+        record._coverV = Date.now();
+        changed = true;
+      }
+      if (novelDone.has(pid) && !record.localNovel) {
+        record.localNovel = true;
+        changed = true;
+      }
+      if (failed.has(pid) && !record.error) {
+        record.error = failed.get(pid);
+        changed = true;
+      }
+      const busy = activeSet.has(pid) && !(record.hasCover && record.localNovel);
+      if (busy !== record.downloading) {
+        record.downloading = busy;
+        changed = true;
+      }
+      if (changed && card) {
+        refreshCard(card, record);
+        // 封面刚到位：img 还停在 data-src，立刻换成真图
+        if (record.hasCover) loadCardImage(card);
+      }
+      continue;
+    }
 
     // 服务端说这一件有页落盘了：至少让它从「没封面」变成有封面
     if (done.has(pid) && !record.hasImage && !record.hasCover) {
@@ -4764,12 +4941,23 @@ function renderQueueRows(q) {
 
   const inFlight = inFlightCount(q);
   els.queueState.classList.toggle('busy', Boolean(inFlight));
-  els.queueState.textContent = inFlight ? `队列 ${Number(q.pendingPages) || inFlight} 页` : '';
+  if (inFlight) {
+    const pageCount = Number(q.pendingPages) || 0;
+    const workCount = Number(q.pendingWorks) || 0;
+    const parts = [];
+    if (pageCount > 0) parts.push(`${pageCount} 页`);
+    if (workCount > 0) parts.push(`${workCount} 件`);
+    els.queueState.textContent = `队列 ${parts.length > 0 ? parts.join(' + ') : `${inFlight} 项`}`;
+  } else {
+    els.queueState.textContent = '';
+  }
 }
 
-/** 一行任务的字：动图只说动图，页面任务说第几页（翻页任务标出「原图」）。 */
+/** 一行任务的字：动图说动图，小说说小说/封面，页面任务说第几页（翻页任务标出「原图」）。 */
 function queueTaskText(task) {
   if (task.kind === 'ugoira') return `${task.pid} · 动图`;
+  if (task.kind === 'novel') return `${task.pid} · 小说`;
+  if (task.kind === 'cover') return `${task.pid} · 封面`;
   const page =
     task.page === null || task.page === undefined
       ? '取页…'
@@ -4822,7 +5010,7 @@ function renderSummary(data, filtered) {
 const scopeStats = { key: '', at: 0, seq: 0 };
 
 async function refreshScopeStats(force = false) {
-  const params = filterParams();
+  const params = listParams();
   const key = params.toString();
   if (!force && key === scopeStats.key && Date.now() - scopeStats.at < 400) return;
 
@@ -4903,7 +5091,7 @@ els.dlAll.addEventListener('click', async () => {
   els.dlAll.disabled = true;
   try {
     // 范围 = 当前筛选（来源 × 类型 × 作者 × 搜索），不再是「这一个分类」
-    const data = await api(`/api/enqueue-all?${filterParams().toString()}`, { method: 'POST' });
+    const data = await api(`/api/enqueue-all?${listParams().toString()}`, { method: 'POST' });
     // 被守卫拦下时队列不会动，直接刷新一次状态好把横幅显示出来
     if (data.blocked) { els.dlAll.disabled = false; await pollQueue(); return; }
     startPolling();
@@ -4922,7 +5110,7 @@ async function enqueueFirstPages(source, btn) {
   btn?.setAttribute('disabled', '');
   try {
     // 指定了来源就是那一行的来源；没指定（顶端按钮）跟着当前筛选走
-    const qs = source ? new URLSearchParams({ mode: 'first', source }) : filterParams();
+    const qs = source ? new URLSearchParams({ mode: 'first', source }) : listParams();
     qs.set('mode', 'first');
     const data = await api(`/api/enqueue-all?${qs.toString()}`, { method: 'POST' });
     // 被守卫拦下时队列不会动，直接刷新一次状态把横幅显示出来
@@ -4939,6 +5127,89 @@ async function enqueueFirstPages(source, btn) {
 els.dlFirst.addEventListener('click', () => enqueueFirstPages(null, els.dlFirst));
 
 /**
+ * 批量抓简介：范围与「全部下载」同一套当前筛选。
+ *
+ * 插画的简介列表接口里是空的，只能逐件走详情接口，所以事先把件数说清楚再开始；
+ * 跑起来后按钮就地变「停止抓取」，进度条在下面 —— 上万件要按两秒一件慢慢走。
+ * 小说不在此列：它的简介随收藏列表 / 作者作品列表一起入库。
+ */
+let descRunning = false;
+
+function renderDescriptionJob(job) {
+  if (!job) return;
+
+  const running = Boolean(job.running);
+  descRunning = running;
+  els.dlDesc.disabled = false;
+  els.dlDesc.textContent = running ? '停止抓取' : '抓取简介';
+  els.dlDesc.classList.toggle('stop', running);
+  els.dlDesc.title = running
+    ? '停下还没抓的作品，正在请求的这一件走完就停；已经抓到的会保留'
+    : '给当前筛选下还没有简介的插画 / 动图逐个抓取简介；小说简介随列表入库，不在此列';
+
+  els.dlDescMeta.hidden = !running && !job.finishedAt;
+  els.dlDescBar.hidden = !running;
+  if (els.dlDescMeta.hidden) return;
+
+  if (running) {
+    const percent = job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
+    els.dlDescFill.style.width = `${percent}%`;
+    const failTail = job.failed ? ` · 失败 ${job.failed}` : '';
+    els.dlDescMeta.textContent =
+      `抓取简介 ${job.done}/${job.total}（已得 ${job.got}${failTail}）` +
+      (job.current ? ` · ${job.current}` : '');
+    els.dlDescMeta.title = job.lastError ? `最近一次失败：${job.lastError}` : '';
+    return;
+  }
+
+  els.dlDescFill.style.width = '0%';
+  els.dlDescMeta.textContent = job.error
+    ? `抓取简介中断：${job.error}（已完成 ${job.done}，新增 ${job.got}）`
+    : `上次抓取简介：完成 ${job.done}，新增 ${job.got}，失败 ${job.failed}`;
+  const title = [];
+  if (job.lastError) title.push(`最近一次失败：${job.lastError}`);
+  if (job.finishedAt) title.push(new Date(job.finishedAt).toLocaleString('zh-CN'));
+  els.dlDescMeta.title = title.join('\n');
+}
+
+els.dlDesc.addEventListener('click', async () => {
+  if (descRunning) {
+    await api('/api/descriptions/stop', { method: 'POST' }).catch(() => {});
+    return;
+  }
+
+  const qs = listParams();
+  let total = 0;
+  try {
+    ({ total } = await api(`/api/descriptions/preview?${qs.toString()}`));
+  } catch {
+    return;
+  }
+
+  if (total === 0) {
+    window.alert('当前筛选下的插画、动图都已有简介（小说简介随列表入库，不算在内）。');
+    return;
+  }
+
+  // 按 limiter 默认 2 秒 + 抖动粗估，只用来让人对「要不要现在点」有个数
+  const minutes = Math.max(1, Math.round((total * 2.5) / 60));
+  const ok = window.confirm(
+    `当前筛选下有 ${total} 件作品缺简介，逐件从 pixiv 抓取：每件 1 次请求，约 ${minutes} 分钟。\n` +
+      '随时可以停止，已经抓到的会保留。确定开始？',
+  );
+  if (!ok) return;
+
+  els.dlDesc.disabled = true;
+  try {
+    await api(`/api/descriptions/start?${qs.toString()}`, { method: 'POST' });
+    startPolling();
+  } catch (err) {
+    window.alert(`开始失败：${err?.message ?? err}`);
+    els.dlDesc.disabled = false;
+  }
+});
+
+/**
  * 媒体维护任务：补齐原图 / 补齐压缩（按钮在「媒体维护」），
  * 清理原图 / 清理动图包 / 清理未收藏（按钮是「存储空间」每行行尾那枚图标）。
  *
@@ -4948,6 +5219,7 @@ els.dlFirst.addEventListener('click', () => enqueueFirstPages(null, els.dlFirst)
 const MAINT_ENDPOINTS = {
   backfill: '/api/media/backfill',
   compress: '/api/media/compress-all',
+  covers: '/api/media/covers',
   cleanup: '/api/media/cleanup',
   'cleanup-ugoira': '/api/media/cleanup-ugoira',
   'cleanup-unbookmarked': '/api/media/cleanup-unbookmarked',
@@ -4957,6 +5229,8 @@ const MAINT_ENDPOINTS = {
 const MAINT_CONFIRMS = {
   cleanup: '将删除所有「已有压缩版」的页的原图（压缩版保留），无法撤销。确定继续？',
   compress: '把所有「有原图、没压缩」的页按配置画质压成 AVIF？压缩要占一段 CPU。',
+  covers:
+    '先向 pixiv 核对缺少封面文件的小说的封面地址，再按当前下载设置补齐（保留原图 / 压 AVIF）。\n会按图片限速慢慢跑，随时可以停。确定继续？',
   'cleanup-ugoira': '将删除所有「已经有视频」的动图 zip（视频保留，作品照样能看），无法撤销。确定继续？',
   'backfill-orig-sizes':
     '去 pixiv 逐页问「这张原图多大」？只发 HEAD 请求、不下载正文，按图片限速的节奏走，两万多页要跑很久。\n随时可以停，量到的会写进库，下次再点接着量剩下的。',
@@ -4968,7 +5242,7 @@ function unbookmarkedConfirm() {
   if (!orphan || !orphan.works) return '没有可清理的未收藏作品。';
   return (
     `将删除 ${orphan.works} 件未收藏作品的本地文件：` +
-    `${orphan.pages} 页原图与压缩版、缩略图、动图包与视频、小说文本，共 ${formatBytes(orphan.bytes)}。\n` +
+    `${orphan.pages} 页原图与压缩版、缩略图、动图包与视频、小说文本与封面，共 ${formatBytes(orphan.bytes)}。\n` +
     '这些作品在画廊里会变回「未下载」，需要时重新下载即可。无法撤销，确定继续？'
   );
 }
@@ -4994,6 +5268,7 @@ async function startMaintenance(kind) {
 
 els.dlBackfill.addEventListener('click', () => void startMaintenance('backfill'));
 els.dlCompressAll.addEventListener('click', () => void startMaintenance('compress'));
+els.dlCovers.addEventListener('click', () => void startMaintenance('covers'));
 els.dlOrigSizes.addEventListener('click', () => void startMaintenance('backfill-orig-sizes'));
 
 // 存储空间每行那枚清除按钮：动作写在按钮自己的 data-clean 上，
@@ -5115,7 +5390,22 @@ let stripPid = null;
 // 网格里鼠标停在哪张卡片上 —— L / C 在非大图状态下操作这张
 let hoveredRecord = null;
 
+/**
+ * 点开作品就记一次「最后查看时间」。
+ *
+ * 只发不等：失败不该挡住大图打开；本地的 last_viewed 先改掉，
+ * 下次切到「最近浏览」重新拉列表时服务端已经落库。
+ */
+function markViewed(record) {
+  if (!record?.pid) return;
+  const pid = String(record.pid);
+  const at = Date.now();
+  record.last_viewed = at;
+  api(`/api/view/${pid}`, { method: 'POST' }).catch(() => {});
+}
+
 async function openLightbox(record, card) {
+  markViewed(record);
   if (record.type === 'novel') {
     await openReader(record, card);
     return;
@@ -5537,44 +5827,83 @@ async function renderMediaBox(record, page) {
         : info.hasOriginal
           ? 'orig'
           : 'compressed';
+  // 原图删掉之后磁盘上量不到大小，退回库里那份 —— 压缩率照样算得出来
+  const origBytes = info.hasOriginal ? info.origBytes : info.recordedOrigBytes;
   const ratio =
-    info.origBytes > 0 && info.avifBytes > 0
-      ? Math.max(0, Math.round((1 - info.avifBytes / info.origBytes) * 100))
+    origBytes > 0 && info.avifBytes > 0
+      ? Math.max(0, Math.round((1 - info.avifBytes / origBytes) * 100))
       : null;
 
-  const lines = [];
-  if (info.hasOriginal) {
-    lines.push(`原图 ${info.ext ?? ''} · ${formatBytes(info.origBytes)}`);
-  }
-  if (info.hasCompressed) {
-    const quality = info.quality ? ` · 质量 ${info.quality}` : '';
-    const saved = ratio === null ? '' : ` · 省 ${ratio}%`;
-    lines.push(`压缩 avif · ${formatBytes(info.avifBytes)}${quality}${saved}`);
-  }
-  if (!lines.length) lines.push('本页还没有下载');
+  const origRow = info.hasOriginal
+    ? mediaRow({
+        name: info.ext ? `原图 ${info.ext}` : '原图',
+        dot: 'var(--seg-orig)',
+        size: formatBytes(info.origBytes),
+        act: mediaCleanBtn('data-media-action', 'delete-orig', '删除这一页的原图，无法撤销'),
+      })
+    : mediaRow({
+        name: '原图',
+        dot: 'var(--seg-orig)',
+        note: mediaTag('未下载'),
+        size: formatBytes(info.recordedOrigBytes),
+        dim: true,
+        title: info.recordedOrigBytes
+          ? '这一页的原图不在本地，大小是下载时记进库的'
+          : '这一页还没有下载原图',
+      });
+
+  const compNotes = [];
+  if (info.quality) compNotes.push(`质量 ${info.quality}`);
+  if (ratio !== null) compNotes.push(`省 ${ratio}%`);
+  const compRow = info.hasCompressed
+    ? mediaRow({
+        name: '压缩 avif',
+        dot: 'var(--seg-avif)',
+        note: escapeHtml(compNotes.join(' · ')),
+        size: formatBytes(info.avifBytes),
+        act: mediaCleanBtn('data-media-action', 'delete-compressed', '删除这一页的压缩版，原图保留，无法撤销'),
+      })
+    : mediaRow({
+        name: '压缩 avif',
+        dot: 'var(--seg-avif)',
+        note: mediaTag('未压缩'),
+        dim: true,
+        title: '这一页还没有压缩版',
+      });
 
   const primary = info.hasOriginal
     ? '<button type="button" data-media-action="compress">重新压缩…</button>'
     : '<button type="button" data-media-action="original">下载原图</button>';
-
-  const danger = [];
-  if (info.hasOriginal) danger.push('<button type="button" data-media-action="delete-orig">删原图</button>');
-  if (info.hasCompressed) danger.push('<button type="button" data-media-action="delete-compressed">删压缩</button>');
-  if (info.hasOriginal || info.hasCompressed) {
-    danger.push('<button type="button" data-media-action="delete-work">删全部</button>');
-  }
 
   box.innerHTML =
     '<div class="seg media-seg">' +
     `<button type="button" data-media-version="orig" class="${active === 'orig' ? 'on' : ''}">原图</button>` +
     `<button type="button" data-media-version="compressed" class="${active === 'compressed' ? 'on' : ''}">压缩</button>` +
     '</div>' +
-    `<div class="media-info">${lines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}</div>` +
-    `<div class="media-actions">${primary}</div>` +
-    (danger.length ? `<div class="media-actions media-danger">${danger.join('')}</div>` : '');
+    `<div class="media-info">${origRow}${compRow}</div>` +
+    `<div class="media-actions">${primary}</div>`;
 }
 
-/** 动图的媒体区：帧数、时长、体积、CRF，以及编码 / 重编 / 删视频。 */
+/* 媒体版本的一行：色点 / 名称 / 备注（缺省标记也放这里）/ 大小 / 行内删除。
+   和「存储空间」那几行同一套路数，数字右对齐、等宽。 */
+function mediaRow({ name, dot, note = '', size = '—', act = '', dim = false, title = '' }) {
+  return (
+    `<div class="media-row${dim ? ' dim' : ''}"${title ? ` title="${escapeHtml(title)}"` : ''}>` +
+    `<i class="media-dot${dot ? '' : ' blank'}"${dot ? ` style="background:${dot}"` : ''}></i>` +
+    `<span class="media-row-name">${escapeHtml(name)}</span>` +
+    `<span class="media-row-note">${note}</span>` +
+    `<span class="media-row-size">${escapeHtml(size)}</span>` +
+    `<span class="media-row-act">${act}</span>` +
+    '</div>'
+  );
+}
+
+const mediaTag = (text) => `<span class="media-tag">${text}</span>`;
+
+const mediaCleanBtn = (attr, action, title) =>
+  `<button type="button" class="media-clean" ${attr}="${action}" title="${escapeHtml(title)}">${TRASH_ICON}</button>`;
+
+/** 动图的媒体区：原 zip / 视频 mp4 两行，体积、帧数、CRF，以及编码 / 重编 / 删视频。 */
 async function renderUgoiraBox(record) {
   const box = els.lbPanel.querySelector('[data-media-box]');
   if (!box) return;
@@ -5588,18 +5917,49 @@ async function renderUgoiraBox(record) {
   }
   if (!box.isConnected || lb.record !== record) return;
 
-  const lines = [];
-  if (info.hasVideo) {
-    const frames = info.frames ? ` · ${info.frames} 帧` : '';
-    const duration = info.durationMs ? ` · ${(info.durationMs / 1000).toFixed(1)} 秒` : '';
-    lines.push(`视频 mp4 · ${formatBytes(info.videoBytes)}${frames}${duration}`);
-    const dims = info.width && info.height ? ` · ${info.width}×${info.height}` : '';
-    if (info.crf) lines.push(`CRF ${info.crf}${dims}`);
-  }
-  if (info.hasZip) {
-    lines.push(`原 zip · ${formatBytes(info.zipBytes)}`);
-  }
-  if (!lines.length) lines.push('本作品还没有下载');
+  const zipRow = info.hasZip
+    ? mediaRow({
+        name: '原 zip',
+        dot: 'var(--seg-ugoira)',
+        size: formatBytes(info.zipBytes),
+      })
+    : mediaRow({
+        name: '原 zip',
+        dot: 'var(--seg-ugoira)',
+        note: mediaTag('未下载'),
+        size: formatBytes(info.recordedZipBytes),
+        dim: true,
+        title: info.recordedZipBytes
+          ? 'zip 已经清掉了，大小是下载时记进库的'
+          : '这一件的 zip 还没有下载',
+      });
+
+  const videoNotes = [
+    info.hasVideo && info.frames ? `${info.frames} 帧` : '',
+    info.hasVideo && info.durationMs ? `${(info.durationMs / 1000).toFixed(1)} 秒` : '',
+  ].filter(Boolean);
+  const videoTitle = [
+    info.crf ? `CRF ${info.crf}` : '',
+    info.width && info.height ? `${info.width}×${info.height}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const videoRow = info.hasVideo
+    ? mediaRow({
+        name: '视频 mp4',
+        dot: 'var(--seg-video)',
+        note: escapeHtml(videoNotes.join(' · ')),
+        size: formatBytes(info.videoBytes),
+        act: mediaCleanBtn('data-ugoira-action', 'delete-video', '删除编码好的视频，zip 留着还能重编'),
+        title: videoTitle,
+      })
+    : mediaRow({
+        name: '视频 mp4',
+        dot: 'var(--seg-video)',
+        note: mediaTag('未编码'),
+        dim: true,
+        title: '还没有编码成视频',
+      });
 
   const actions = [];
   if (info.hasZip) {
@@ -5609,14 +5969,10 @@ async function renderUgoiraBox(record) {
       }</button>`,
     );
   }
-  if (info.hasVideo) actions.push('<button type="button" data-ugoira-action="delete-video">删视频</button>');
-  if (info.hasVideo || info.hasZip) {
-    actions.push('<button type="button" data-ugoira-action="delete-work">删全部</button>');
-  }
 
   box.innerHTML =
-    `<div class="media-info">${lines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}</div>` +
-    `<div class="media-actions">${actions.join('')}</div>`;
+    `<div class="media-info">${zipRow}${videoRow}</div>` +
+    (actions.length ? `<div class="media-actions">${actions.join('')}</div>` : '');
 }
 
 /* ── 详情页等待进度：补原图 / 压缩都要等，得有条东西在动 ────
@@ -5806,7 +6162,7 @@ async function compressWithQuality() {
   void renderMediaBox(record, page);
 }
 
-const DELETE_LABELS = { orig: '原图', compressed: '压缩版', 'delete-work': '全部媒体', video: '视频' };
+const DELETE_LABELS = { orig: '原图', compressed: '压缩版', video: '视频' };
 
 /**
  * 手动翻译当前作品（标题 + 简介）。
@@ -5900,27 +6256,10 @@ async function deleteTranslation(record) {
   }
 }
 
-/** 详情面板里的删除：一次只删当前页（或整个作品），删完立刻刷新舞台。 */
+/** 详情面板里的删除：一次只删当前页的一版，删完立刻刷新舞台。 */
 async function handleMediaDelete(action) {
   const record = lb.record;
   if (!record) return;
-
-  if (action === 'delete-work') {
-    if (!window.confirm(`确定删除这个作品的全部媒体？原图、压缩版、动图都会删掉，无法撤销。`)) return;
-    try {
-      const res = await postJson('/api/media/delete', { pid: record.pid, scope: 'work' });
-      toast(`已删除全部媒体 · 释放 ${formatBytes(res.bytes)}`);
-      record.hasImage = false;
-      record.localPages = [];
-      record.localUgoira = false;
-      record.localUgoiraVideo = false;
-      record.hasCover = false;
-      showLightboxPage();
-    } catch (err) {
-      toast(`删除失败：${err.message}`, 'warn');
-    }
-    return;
-  }
 
   const what = action === 'delete-orig' ? 'orig' : 'compressed';
   const label = DELETE_LABELS[what];
@@ -5986,20 +6325,6 @@ async function handleUgoiraAction(action) {
       toast(`删除失败：${err.message}`, 'warn');
     }
     return;
-  }
-
-  if (action === 'delete-work') {
-    if (!window.confirm('确定删除这个动图的全部媒体（视频与 zip）？无法撤销。')) return;
-    try {
-      const res = await postJson('/api/media/delete', { pid: record.pid, scope: 'ugoira', what: 'all' });
-      toast(`已删除全部媒体 · 释放 ${formatBytes(res.bytes)}`);
-      record.localUgoira = false;
-      record.localUgoiraVideo = false;
-      record.hasImage = false;
-      showLightboxPage();
-    } catch (err) {
-      toast(`删除失败：${err.message}`, 'warn');
-    }
   }
 }
 
@@ -6730,9 +7055,9 @@ function syncBmRestrict() {
 }
 
 function thumbForBm(record) {
-  if (record.type === 'novel') return record.hasCover ? `/api/cover/${record.pid}` : '';
+  if (record.type === 'novel') return record.hasCover ? `/api/cover/${record.pid}?w=150` : '';
   if (record.hasImage) return `/api/thumb/${record.pid}/0?w=96`;
-  return record.hasCover ? `/api/cover/${record.pid}` : '';
+  return record.hasCover ? `/api/cover/${record.pid}?w=150` : '';
 }
 
 async function openBookmarkEditor(record) {
@@ -7326,6 +7651,14 @@ const FIELD_GROUPS = [
       ['type:manga', '漫画'],
       ['type:ugoira', '动图'],
       ['type:novel', '小说'],
+    ],
+  },
+  {
+    group: '关注关系',
+    items: [
+      ['follow:yes', '只看关注了的作者的作品（公开 + 悄悄关注）'],
+      ['follow:public', '只看公开关注作者的作品'],
+      ['follow:private', '只看悄悄关注作者的作品'],
     ],
   },
   {
@@ -8102,7 +8435,7 @@ async function loadState() {
   }
 
   const sortParam = params.get('sort');
-  if (sortParam && ['asc', 'desc', 'pubDesc', 'pubAsc', 'random'].includes(sortParam)) settings.sort = sortParam;
+  if (sortParam && ['asc', 'desc', 'pubDesc', 'pubAsc', 'recent', 'random'].includes(sortParam)) settings.sort = sortParam;
 
   const authorParam = params.get('author_id');
   if (authorParam) state.authorId = authorParam;
@@ -8302,6 +8635,90 @@ function renderArtistFetch(snap) {
   els.artistFetchMeta.title = (snap.log ?? []).join('\n');
 }
 
+/**
+ * 批量抓作者信息（简介 + 联系方式）。
+ *
+ * 关注列表只免费给简介；网页 / Twitter 等必须逐位请求 /ajax/user?full=1。
+ * 按钮和「同步收藏 / 抓取作者作品」同处一行，跑起来就地变停止，进度走主轮询。
+ */
+let profileRunning = false;
+
+function renderProfileJob(job) {
+  if (!job) return;
+
+  const running = Boolean(job.running);
+  profileRunning = running;
+  els.artistProfileStart.disabled = false;
+  els.artistProfileStart.textContent = running ? '停止抓取作者信息' : '抓取作者信息';
+  els.artistProfileStart.classList.toggle('stop', running);
+  els.artistProfileStart.title = running
+    ? '停下还没抓的作者，正在请求的这一位走完就停；已经抓到的会保留'
+    : '给当前筛选下还没整份抓过资料的作者补齐简介和联系方式（网页 / Twitter 等）';
+
+  els.artistProfileMeta.hidden = !running && !job.finishedAt;
+  els.artistProfileBar.hidden = !running;
+  if (els.artistProfileMeta.hidden) return;
+
+  if (running) {
+    const percent = job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
+    els.artistProfileFill.style.width = `${percent}%`;
+    const failTail = job.failed ? ` · 失败 ${job.failed}` : '';
+    els.artistProfileMeta.textContent =
+      `抓取作者信息 ${job.done}/${job.total}（成功 ${job.got}${failTail}）` +
+      (job.current ? ` · ${job.current}` : '');
+    els.artistProfileMeta.title = job.lastError ? `最近一次失败：${job.lastError}` : '';
+    return;
+  }
+
+  els.artistProfileFill.style.width = '0%';
+  els.artistProfileMeta.textContent = job.error
+    ? `抓取作者信息中断：${job.error}（已完成 ${job.done}，成功 ${job.got}）`
+    : `上次抓取作者信息：完成 ${job.done}，成功 ${job.got}，失败 ${job.failed}`;
+  const title = [];
+  if (job.lastError) title.push(`最近一次失败：${job.lastError}`);
+  if (job.finishedAt) title.push(new Date(job.finishedAt).toLocaleString('zh-CN'));
+  els.artistProfileMeta.title = title.join('\n');
+}
+
+els.artistProfileStart.addEventListener('click', async () => {
+  if (profileRunning) {
+    await api('/api/artist-profiles/stop', { method: 'POST' }).catch(() => {});
+    return;
+  }
+
+  // 和「抓取作者作品」同一套范围：来源 × 类型（+ 只看关注），按作者算
+  const qs = scopeParams();
+  if (settings.followedOnly) qs.set('followed', '1');
+
+  let total = 0;
+  try {
+    ({ total } = await api(`/api/artist-profiles/preview?${qs.toString()}`));
+  } catch {
+    return;
+  }
+
+  if (total === 0) {
+    window.alert('当前筛选下的作者资料都抓过了（简介和联系方式）。');
+    return;
+  }
+
+  const minutes = Math.max(1, Math.round((total * 2.5) / 60));
+  const ok = window.confirm(
+    `当前筛选下有 ${total} 位作者还没抓过资料，逐位请求详情（简介、网页、Twitter 等），` +
+      `每人大约 2 秒，约 ${minutes} 分钟。\n随时可以停止，已经抓到的会保留。确定开始？`,
+  );
+  if (!ok) return;
+
+  els.artistProfileStart.disabled = true;
+  try {
+    await api(`/api/artist-profiles/start?${qs.toString()}`, { method: 'POST' });
+    startPolling();
+  } catch (err) {
+    window.alert(`开始失败：${err?.message ?? err}`);
+    els.artistProfileStart.disabled = false;
+  }
+});
+
 async function pollArtistFetch() {
   let snap;
   try {
@@ -8333,11 +8750,15 @@ function startArtistPolling() {
 
 async function openArtistFetchDialog() {
   els.artistFetchModal.hidden = false;
-  els.afCountFiltered.textContent = String(state.authors.length || '–');
+  // 计数走服务端同一套范围逻辑，和「开始抓取」永远对得上（左栏收起时也不怕列表是旧的）
+  const qs = scopeParams();
+  if (settings.followedOnly) qs.set('followed', '1');
   try {
-    const data = await api('/api/state');
-    els.afCountAll.textContent = String(data.artists?.total ?? data.authors?.total ?? '–');
+    const data = await api(`/api/artist-fetch/preview?${qs.toString()}`);
+    els.afCountFiltered.textContent = String(data.filtered ?? '–');
+    els.afCountAll.textContent = String(data.all ?? '–');
   } catch {
+    els.afCountFiltered.textContent = String(state.authors.length || '–');
     els.afCountAll.textContent = '–';
   }
 }
@@ -8353,6 +8774,8 @@ async function startArtistFetch() {
   } else {
     body.sources = activeSources().join(',');
     body.types = activeTypes().join(',');
+    // 左上角「只看关注」开着时左栏只列关注的人，抓取范围跟着走
+    if (settings.followedOnly) body.followed = true;
   }
 
   els.afGo.disabled = true;

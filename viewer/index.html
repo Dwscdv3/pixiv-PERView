@@ -39,6 +39,7 @@
       <option value="desc">最新收藏在前</option>
       <option value="pubDesc">发布日期（新→旧）</option>
       <option value="pubAsc">发布日期（旧→新）</option>
+      <option value="recent">最近浏览</option>
       <option value="random">随机顺序</option>
     </select>
     <button id="btnReshuffle" class="icon-btn" title="换一批（重新抽取随机种子）" hidden>⟳</button>
@@ -112,7 +113,12 @@
         <option value="score">按评分</option>
       </select>
       <button type="button" class="af-refresh" id="followsRefresh"
-              title="从 pixiv 更新关注列表（平时每天自动更新一次）">↻</button>
+              title="从 pixiv 更新关注列表（平时每天自动更新一次）"><span class="af-icon" aria-hidden="true">↻</span></button>
+    </div>
+    <!-- 更新关注列表的进度：只在跑的时候出现，公开 / 悄悄两个列表各占一半 -->
+    <div class="follows-sync" id="followsSyncWrap" hidden>
+      <div class="fs-text" id="followsSyncText"></div>
+      <div class="fs-bar"><div class="fs-fill" id="followsSyncFill"></div></div>
     </div>
     <!-- 后台自动抓取：到期的作者每 5 分钟扫一次（每轮最多 3 位） -->
     <div class="auto-fetch" id="autoFetchBar" hidden>
@@ -181,7 +187,10 @@
       <div class="dl-actions">
         <button id="dlAll" class="primary" title="把当前筛选下还没下载的页全部排进队列">全部下载</button>
         <button id="dlFirst" title="每个作品只下载第一页，已有任意一页的作品跳过">只下第一页</button>
+        <button id="dlDesc" title="给当前筛选下还没有简介的插画 / 动图逐个抓取简介；小说简介随列表入库，不在此列">抓取简介</button>
       </div>
+      <div class="sync-meta" id="dlDescMeta" hidden></div>
+      <div class="sync-bar" id="dlDescBar" hidden><div class="sync-bar-fill" id="dlDescFill"></div></div>
     </section>
 
     <!-- 下载队列：在跑的 + 接下来要跑的最多 10 行，快速车道永远排在最前 -->
@@ -213,11 +222,14 @@
       <div class="dl-actions dl-sync">
         <button id="syncStart" class="primary" title="从 pixiv 同步收藏（增量或全量）">同步收藏</button>
         <button id="artistFetchStart" title="抓取作者名下的全部作品（增量或全量）">抓取作者作品</button>
+        <button id="artistProfileStart" class="dl-sync-wide" title="给当前筛选下还没整份抓过资料的作者补齐简介和联系方式（网页 / Twitter 等）；关注列表只能白拿简介，联系方式必须逐位请求详情">抓取作者信息</button>
       </div>
       <div class="sync-meta" id="syncMeta" hidden></div>
       <div class="sync-bar" id="syncBar" hidden><div class="sync-bar-fill" id="syncFill"></div></div>
       <div class="sync-meta" id="artistFetchMeta" hidden></div>
       <div class="sync-bar" id="artistFetchBar" hidden><div class="sync-bar-fill" id="artistFetchFill"></div></div>
+      <div class="sync-meta" id="artistProfileMeta" hidden></div>
+      <div class="sync-bar" id="artistProfileBar" hidden><div class="sync-bar-fill" id="artistProfileFill"></div></div>
     </section>
 
     <!-- 批量下载收藏：一个来源一行，左边补这个来源缺的页，右边只补首张 -->
@@ -238,13 +250,14 @@
     </section>
 
     <!-- 媒体维护：要跑队列的动作留在这儿。按钮两列：
-         先补（原图 / 压缩 / 原图大小），再编（动图），最后是校验。 -->
+         先补（原图 / 压缩 / 封面 / 原图大小），再编（动图），最后是校验。 -->
     <section class="dl-group">
       <div class="dl-keep" id="dlMaintain">
         <div class="side-sub">媒体维护</div>
         <div class="dl-actions dl-maintain">
           <button id="dlBackfill" title="给已有压缩版、但缺原图的页逐页补原图（按请求节奏走）">补齐原图</button>
           <button id="dlCompressAll" title="把所有「有原图、没压缩」的页按配置的画质压成 AVIF，走编码队列">补齐压缩</button>
+          <button id="dlCovers" title="先向 pixiv 核对缺封面文件的小说的封面地址，再按下载设置补齐封面（保留原图 / 压 AVIF 跟随「保留原图」选项）">补齐封面</button>
           <span class="dl-btn-tip" id="dlOrigSizesWrap" title="给「下过原图、压完又清掉」的页补录原图大小：只问大小不下载，随时可停、停了再点接着来"><button id="dlOrigSizes">补原图大小</button></span>
           <button id="dlUgoiraAll" title="把还没编码的动图包（zip）逐个转成 AV1/MP4">编码全部动图</button>
           <button id="dlVerify" title="逐个完整解码，检查图片是否损坏（两万多张，要跑半小时左右）">校验文件</button>
@@ -264,8 +277,9 @@
 
   <div class="pop-field">
     <span class="pop-label">封面比例</span>
-    <div class="seg" id="optRatio">
+    <div class="seg seg-ratio" id="optRatio">
       <button data-v="auto" class="on">原图</button>
+      <button data-v="32:45">32:45</button>
       <button data-v="3:4">3:4</button>
       <button data-v="1:1">1:1</button>
       <button data-v="4:3">4:3</button>
@@ -341,11 +355,13 @@
     <div class="rd-cover" id="rdCoverBox">
       <img id="rdCover" alt="">
     </div>
-    <h3 id="rdTitle"></h3>
-    <div class="rd-author" id="rdAuthor"></div>
-    <div class="rd-tags" id="rdTags"></div>
-    <button id="rdEdit" class="rd-edit" type="button" title="编辑收藏标签与公开状态">编辑收藏</button>
-    <a id="rdLink" target="_blank" rel="noopener">在 pixiv 打开 →</a>
+    <div class="rd-side-inner">
+      <h3 id="rdTitle"></h3>
+      <div class="rd-author" id="rdAuthor"></div>
+      <div class="rd-tags" id="rdTags"></div>
+      <button id="rdEdit" class="rd-edit" type="button" title="编辑收藏标签与公开状态">编辑收藏</button>
+      <a id="rdLink" target="_blank" rel="noopener">在 pixiv 打开 →</a>
+    </div>
   </aside>
   <div class="rd-body" id="rdBody"></div>
   <button class="lb-btn lb-close" id="rdClose" title="关闭 (Esc)">✕</button>

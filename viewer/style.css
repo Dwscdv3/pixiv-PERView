@@ -850,9 +850,45 @@ body {
 
 .af-refresh:hover { color: var(--text); border-color: var(--muted); }
 .af-refresh:disabled { opacity: .4; cursor: default; }
-.af-refresh.busy { animation: af-spin 1s linear infinite; }
+/* 只转箭头本身：按钮边框跟着转的话，方形边框会甩成菱形，看着像整颗按钮在抖 */
+.af-refresh .af-icon { display: inline-block; line-height: 1; }
+.af-refresh.busy .af-icon { animation: af-spin 1s linear infinite; }
 
 @keyframes af-spin { to { transform: rotate(360deg); } }
+
+/* 更新关注列表：作者面板里的一行进度（只在跑的时候出现）。
+   公开关注先翻、悄悄关注后翻，进度条各占一半。 */
+.follows-sync {
+  padding: 4px 8px 0;
+  font-size: 11px;
+  color: var(--muted);
+  user-select: none;
+}
+
+.follows-sync[hidden] { display: none; }
+
+.follows-sync .fs-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+
+.follows-sync .fs-bar {
+  height: 2px;
+  margin-top: 4px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, .07);
+  overflow: hidden;
+}
+
+.follows-sync .fs-fill {
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width .2s ease-out;
+}
 
 /* 后台自动抓取：比上面那行更矮更淡，只在作者面板出现。
    平时就是一行字加一个小按钮；正在抓时文字换成主题色，暂停后整行压暗。 */
@@ -1345,8 +1381,9 @@ body {
 }
 
 /* 行尾的清除按钮：只有一枚图标，删什么写在 tooltip 里。
-   22px 见方 —— 16px 太小，鼠标要瞄半天 */
-.dl-media-clean {
+   22px 见方 —— 16px 太小，鼠标要瞄半天。详情面板的媒体行共用这套样式 */
+.dl-media-clean,
+.media-clean {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1361,7 +1398,8 @@ body {
   transition: color .15s, background .15s;
 }
 
-.dl-media-clean:hover:not(:disabled) { color: var(--danger); background: var(--panel-2); }
+.dl-media-clean:hover:not(:disabled),
+.media-clean:hover:not(:disabled) { color: var(--danger); background: var(--panel-2); }
 .dl-media-clean:disabled { opacity: .28; cursor: not-allowed; }
 
 /* 媒体任务跑着的时候整块压暗：按钮是重画出来的，用类名统一锁，别逐个记状态 */
@@ -1476,6 +1514,9 @@ body {
   grid-template-columns: 1fr 1fr;
   gap: 6px;
 }
+
+/* 「抓取作者信息」单独占一整行：六个字塞进三分之一宽度会折行 */
+.dl-sync .dl-sync-wide { grid-column: 1 / -1; }
 
 /* 队列标题行右边那枚「清空」：边角料按钮，只处理排队，不做强调 */
 .queue-head-main {
@@ -1689,6 +1730,9 @@ body {
 
 .card .frame img.loaded { opacity: 1; }
 
+/* 小说封面一律整张显示，不裁切（默认 32:45、自定义任意比例都按 contain 处理） */
+.card .frame img.novel-cover { object-fit: contain; }
+
 .card .placeholder {
   position: absolute;
   inset: 0;
@@ -1768,7 +1812,8 @@ body {
 .card .card-bm:hover { transform: scale(1.08); }
 .card .card-bm.on { color: #ff4d6d; }
 .card .card-bm .bm-heart { filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .7)); }
-.card .card-bm .lock { position: absolute; right: 2px; bottom: 2px; color: #fff; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .8)); }
+/* 锁和红心共用 32×32 视框，铺满按钮即可让锁落在官网那个右下角位置 */
+.card .card-bm .lock { position: absolute; inset: 0; }
 
 /* ---------- 星级评分 ---------- */
 
@@ -2092,6 +2137,10 @@ body.overlay-info .card .card-tag.own {
 
 .seg button:hover { color: var(--text); }
 .seg button.on { background: var(--accent); color: #0b1220; font-weight: 600; }
+
+/* 封面比例多一档 32:45（= 640×900，小说封面 master 尺寸），六列要挤一挤 */
+.seg.seg-ratio { grid-template-columns: repeat(6, 1fr); }
+.seg-ratio button { font-size: 10px; letter-spacing: -0.2px; }
 
 /* 滑块 */
 .pop-field input[type="range"] {
@@ -2534,26 +2583,32 @@ body.right-open .edge-right { right: var(--side-right); }
   inset: 0;
   background: var(--bg);
   z-index: 60;
-  display: flex;
+  /* 左栏吃剩余空间，正文固定上限、两边等宽 —— 正文正好落在窗口中间 */
+  display: grid;
+  grid-template-columns: minmax(300px, 1fr) minmax(0, 900px) minmax(0, 1fr);
 }
 
 .reader[hidden] { display: none; }
 
 .rd-side {
-  flex: 0 0 300px;
   padding: 32px 22px;
   border-right: 1px solid var(--line);
   overflow-y: auto;
   background: var(--panel);
 }
 
+/* 左栏变宽只加在背景上，内容仍按原来的 256px 排（300 - 左右 padding） */
+.rd-side-inner { width: 256px; }
+
 .rd-cover {
-  width: 100%;
-  aspect-ratio: 3 / 4;
+  /* 占满左栏整宽（连侧栏 padding 一起），但高度封顶：
+     封面比例再长也不会把侧栏的垂直空间吃光 */
+  width: calc(100% + 44px);
+  height: clamp(160px, 36vh, 360px);
+  margin: 0 -22px 16px;
   border-radius: 10px;
   overflow: hidden;
   background: var(--panel-2);
-  margin-bottom: 16px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2561,7 +2616,7 @@ body.right-open .edge-right { right: var(--side-right); }
   font-size: 12px;
 }
 
-.rd-cover img { width: 100%; height: 100%; object-fit: cover; }
+.rd-cover img { width: 100%; height: 100%; object-fit: contain; display: block; }
 
 .rd-side h3 {
   margin: 0 0 6px;
@@ -2608,7 +2663,8 @@ body.right-open .edge-right { right: var(--side-right); }
 .rd-side a:hover { text-decoration: underline; }
 
 .rd-body {
-  flex: 1 1 auto;
+  grid-column: 2;
+  width: 100%;
   overflow-y: auto;
   padding: 40px 56px 80px;
   font-size: 15px;
@@ -2820,11 +2876,69 @@ body.right-open .edge-right { right: var(--side-right); }
   background: rgba(0, 0, 0, .22);
 }
 
+/* 媒体版本两行：和「存储空间」同一套路数 —— 色点 / 名称 / 备注 / 大小 / 行内删除。
+   数字右对齐、等宽，本地有没有不看文字也能对上。 */
 .media-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
   font-size: 11px;
   line-height: 1.7;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.media-row {
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr) auto 54px 22px;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+}
+
+/* 不在本地的那一版整行压暗：大小可能是库里记的，别让它看起来像还占着地方 */
+.media-row.dim { opacity: .55; }
+
+.media-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+}
+
+.media-dot.blank { background: transparent; }
+
+.media-row-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+}
+
+.media-row-note {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.media-row-size {
+  text-align: right;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.media-row-act {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* 「未下载」「未压缩」这种缺省标记：小号描边标签，不抢尺寸数字的注意力 */
+.media-tag {
+  padding: 0 4px;
+  border: 1px solid rgba(255, 255, 255, .22);
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--muted);
 }
 
 .media-actions {
@@ -4109,13 +4223,6 @@ body.booting::after {
   border-color: rgba(232, 144, 144, .5);
   background: rgba(232, 144, 144, .08);
 }
-
-.media-actions.media-danger {
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px dashed rgba(255, 255, 255, .1);
-}
-.media-actions.media-danger button { color: #d99; }
 
 /* ---------- 右栏：媒体维护与动图 ---------- */
 
