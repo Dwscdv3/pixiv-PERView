@@ -13,7 +13,11 @@ import os
 import struct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VIEWER = os.path.join(os.path.dirname(HERE), "viewer")
+_ROOT = os.path.dirname(HERE)
+# 2026-12-06 起前端目录是 web/；旧的 viewer/ 仍认，免得脚本对着空目录写文件
+VIEWER = os.path.join(_ROOT, "web")
+if not os.path.isdir(VIEWER):
+    VIEWER = os.path.join(_ROOT, "viewer")
 
 spec = importlib.util.spec_from_file_location("ml", os.path.join(HERE, "make-logo.py"))
 ml = importlib.util.module_from_spec(spec)

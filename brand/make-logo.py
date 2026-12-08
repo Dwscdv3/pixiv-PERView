@@ -57,7 +57,7 @@ def shade(rgb, k):
 
 # ---------------------------------------------------------------- 字形
 
-def glyph_path(weight=900):
+def glyph_path(weight=900, char=None):
     """返回 (path_d, bounds)。
 
     思源宋体里同一个字的笔画是会互相重叠的（横画压在竖画上）。
@@ -68,7 +68,7 @@ def glyph_path(weight=900):
     if "fvar" in font:
         font = instantiateVariableFont(font, {"wght": weight}, inplace=False)
     gs = font.getGlyphSet()
-    name = font.getBestCmap()[ord(CHAR)]
+    name = font.getBestCmap()[ord(char or CHAR)]
 
     path = pathops.Path()
     gs[name].draw(path.getPen())
@@ -212,7 +212,7 @@ def squircle(size, n=4.5, pad=0.0, samples=240):
 
 def build_icon(size=1024, radius=224, n=7, glyph_h=0.655, weight=900, seed=77,
                sat=1.06, light=1.10, clear=False, edge_scale=1.035, tint=0.0, edge_rot=-1.6,
-               milk=0.0, seam=5.5):
+               milk=0.0, seam=5.5, char=None, label="色廊"):
     rng = random.Random(seed)
     tris = colorize(build_mesh(size, n, seed=seed, jitter=0.34), size, rng,
                     sat=sat, light=light, seed=seed + 3)
@@ -220,7 +220,7 @@ def build_icon(size=1024, radius=224, n=7, glyph_h=0.655, weight=900, seed=77,
     # 边缘那条窄带里不能出现铅条缝，否则成了沿边一圈黑色虚线
     body_flat = mesh_svg(tris, (None, 0), bevel=False)
 
-    d, (x0, y0, x1, y1) = glyph_path(weight)
+    d, (x0, y0, x1, y1) = glyph_path(weight, char)
     gw, gh = x1 - x0, y1 - y0
     s = glyph_h * size / gh
     tx = size / 2.0 - s * (x0 + x1) / 2.0
@@ -279,7 +279,7 @@ def build_icon(size=1024, radius=224, n=7, glyph_h=0.655, weight=900, seed=77,
             "    </g>\n" % (mag_edge, body if clear else body_flat, size, size)
         )
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}" role="img" aria-label="色廊">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}" role="img" aria-label="{label}">
   <defs>
     <clipPath id="card"><path d="{sq}"/></clipPath>
     <clipPath id="cut"><path d="{d}" transform="{tg}"/></clipPath>
