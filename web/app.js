@@ -42,7 +42,10 @@ const DEFAULT_SETTINGS = {
   // 作者 / 标签 / 搜索是一次性的，跟着存只会在下次打开时把人锁在某个作者里。
   filterSources: [],
   filterTypes: [],
-  followedOnly: false, // 作者面板：只显示当前账号关注的作者
+  // 「只看关注」也算默认筛选的一部分（2026-12-08 用户要求）：
+  // 只有钉住（settings.filterFollowed）才跨会话记住，临时切换和来源 / 类型一样不保留。
+  filterFollowed: false,
+  followedOnly: false, // 顶栏那颗「只看关注」的当前状态：网格与左栏一起收窄到关注作者
   authorSort: 'count', // 作者面板排序：count（收藏数）| score（按评分分组）
 };
 
@@ -293,6 +296,9 @@ function singleSource() {
 function scopeParams(target = new URLSearchParams()) {
   target.set('sources', activeSources().join(','));
   target.set('types', activeTypes().join(','));
+  // 「只看关注」也是一条范围：服务端把它当作 follow:yes 并进 selectRecords 的过滤链，
+  // 和搜索框里手打 follow:yes 完全同一条路径 —— 别在服务端另写一套关注判定。
+  if (settings.followedOnly) target.set('follow', 'yes');
   return target;
 }
 
@@ -302,7 +308,9 @@ function isFiltered() {
   const sourcesAll = state.filters.sources.size === 0;
   const typesAll = state.filters.types.size === 0 || state.filters.types.size === FILTER_TYPES.length;
   const all = sourcesAll && typesAll;
-  return !all || Boolean(state.tag) || Boolean(state.authorId) || Boolean(state.query) ||
+  // 「只看关注」也算收窄：它一开，池子就只剩关注作者的作品了
+  return !all || Boolean(settings.followedOnly) || Boolean(state.tag) || Boolean(state.authorId) ||
+    Boolean(state.query) ||
     Boolean(settings.filterEnabled && String(settings.defaultFilter ?? '').trim());
 }
 
@@ -318,7 +326,7 @@ for (const id of [
   'artistProfileStart', 'artistProfileMeta', 'artistProfileBar', 'artistProfileFill',
   'artistFetchModal', 'afClose', 'afCancel', 'afGo', 'afSkip', 'afCountFiltered', 'afCountAll',
   'reload', 'sideLeft', 'sideTabs', 'scopeBar', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
-  'authorFilter', 'followedOnly', 'followedCount', 'followsRefresh', 'authorSort',
+  'authorFilter', 'followsRefresh', 'authorSort',
   'followsSyncWrap', 'followsSyncText', 'followsSyncFill',
   'autoFetchBar', 'autoFetchState', 'autoFetchToggle',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
@@ -1330,32 +1338,37 @@ function formatStamp(iso) {
 }
 
 /**
- * 当前筛选是否正好等于「已存为默认」的那一组。
+ * 当前筛选是否正好等于「已钉住」的那一组。
  *
- * 存的是空数组 = 没存过，这时候永远算「不是」，否则全选状态下按钮会一直显示已保存。
+ * 三样都要对上：来源、类型、只看关注（2026-12-08 起关注开关也归这里管）。
+ * 存的全是「不限」= 没存过，这时候永远算「不是」，否则钉子会一直亮着、点下去却是清空。
  */
 function filterDefaultMatches() {
   const savedSources = settings.filterSources ?? [];
   const savedTypes = settings.filterTypes ?? [];
-  // 「没筛」有两种写法：来源一个都没选，或类型全选。两者都等于不限，
-  // 这时候不该显示成「已存默认」，否则星标一直亮着、点下去却是清空。
+  const savedFollowed = Boolean(settings.filterFollowed);
+  // 「没筛」有几种写法：来源一个都没选、类型全选、关注开关关着。三样都等于不限才叫没存过。
   const sourcesAll = savedSources.length === 0;
   const typesAll = savedTypes.length === 0 || savedTypes.length === FILTER_TYPES.length;
-  if (sourcesAll && typesAll) return false;
+  if (sourcesAll && typesAll && !savedFollowed) return false;
   const same = (saved, set) => saved.length === set.size && saved.every((value) => set.has(value));
-  return same(savedSources, state.filters.sources) && same(savedTypes, state.filters.types);
+  return same(savedSources, state.filters.sources) &&
+    same(savedTypes, state.filters.types) &&
+    savedFollowed === Boolean(settings.followedOnly);
 }
 
 /**
- * 把当前两组选择存成默认（再点一次取消）。
+ * 把当前筛选钉住（再点一次取消）。
  *
  * 存「全选」等于没筛选，所以这种情况直接清空默认值 —— 否则下次打开会以为
- * 有个默认筛选在生效，其实什么都没有。
+ * 有个默认筛选在生效，其实什么都没有。取消只清「存下来的那一份」，
+ * 不改当前画面上已有的选择（和来源 / 类型的行为一致）。
  */
 function saveFilterDefault() {
   if (filterDefaultMatches()) {
     settings.filterSources = [];
     settings.filterTypes = [];
+    settings.filterFollowed = false;
     saveSettings();
     renderFilters();
     toast('已取消默认筛选');
@@ -1364,13 +1377,44 @@ function saveFilterDefault() {
 
   const sources = [...state.filters.sources];
   const types = [...state.filters.types];
-  // 来源不限 = 一个都没选（二选一里两个都不选）；类型全选也等于不限
-  const isAll = sources.length === 0 && (types.length === 0 || types.length === FILTER_TYPES.length);
+  // 来源不限 = 一个都没选（二选一里两个都不选）；类型全选也等于不限；
+  // 关注开关单独看 —— 只有它关着才算「全部」
+  const isAll = sources.length === 0 && (types.length === 0 || types.length === FILTER_TYPES.length) &&
+    !settings.followedOnly;
   settings.filterSources = isAll ? [] : sources;
   settings.filterTypes = isAll ? [] : types;
+  settings.filterFollowed = isAll ? false : Boolean(settings.followedOnly);
   saveSettings();
   renderFilters();
   toast(isAll ? '当前是全部，默认筛选已清空' : '已存为默认筛选，下次打开自动套用');
+}
+
+/**
+ * 顶栏「存为默认」的大头针。
+ *
+ * 2026-12-08 从星号换成针：星在这套界面里是评分，含义打架；「把筛选钉住」用针更直白。
+ * 已钉住用实心、未钉住用描边 —— **形状本身能区分**，别只靠颜色。
+ */
+const PIN_PATH =
+  'M5.6 2h4.8l.9 3.3h.7v1.6H4V5.3h.7zM7.2 6.9h1.6v6.3h.9L8 14.8l-1.7-1.6h.9z';
+const ICON_PIN = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="${PIN_PATH}"/></svg>`;
+const ICON_PIN_OFF = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" d="${PIN_PATH}"/></svg>`;
+
+/**
+ * 顶栏的「只看关注」（2026-12-08 从作者面板挪上来）。
+ *
+ * 它只管「看什么」：网格按关注关系筛（`follow=yes`，查询层现成的 `follow:`），
+ * 左栏作者列表跟着收窄。抓取范围那边的收敛照旧读同一个 settings.followedOnly。
+ * 三个刷新都上来 —— 网格、左栏、右栏标题（isFiltered）都看这个状态。
+ */
+function toggleFollowedOnly() {
+  settings.followedOnly = !settings.followedOnly;
+  saveSettings();
+  renderFilters();
+  syncSortUI(); // 右栏「当前筛选 / 全部收藏」与收藏顺序档位的可用性都看 isFiltered()
+  reloadAll();
+  // 左栏收起时不用重拉（展开时补刷，见 btnLeft 的处理）；开着才跟着收回列表并定位
+  if (settings.leftOpen) loadSidePanel({ locateAuthor: true });
 }
 
 function renderFilters() {
@@ -1380,6 +1424,7 @@ function renderFilters() {
   ];
 
   const saved = filterDefaultMatches();
+  const followed = Boolean(settings.followedOnly);
 
   // 来源是三态，光看按钮看不出「两个都不选 = 全部作品」，提示里说清楚
   const hintOf = (dim, on) => {
@@ -1391,6 +1436,8 @@ function renderFilters() {
 
   // 两组各一块，看着就是「来源一组、类型一组」；不给组名也不给数字，
   // 顶栏一行要省地方，按钮上的数也一直在变，看着反而吵。
+  // 「只看关注」自己一枚、不进任何 .sc-group：它不是第三档筛选，
+  // 而是让整块范围收窄到关注的人，所以单独一圈边。
   els.scopeBar.innerHTML =
     groups
       .map(
@@ -1406,9 +1453,13 @@ function renderFilters() {
             .join('')}</div>`,
       )
       .join('') +
+    `<button type="button" class="sc-follow${followed ? ' on' : ''}" aria-pressed="${followed}"
+       title="${followed ? '只看关注作者：网格与左栏都已收窄，点一下取消' : '只列出你在 pixiv 关注了的作者：网格与左栏一起收窄（来源不限时含未收藏的作品）'}"
+       >只看关注</button>` +
     `<button type="button" class="sc-save${saved ? ' on' : ''}" aria-pressed="${saved ? 'true' : 'false'}"
-       title="${saved ? '已存为默认，再点一次取消' : '把当前的来源 / 类型选择存为默认，下次打开自动套用'}"
-       >${saved ? '★' : '☆'}</button>`;
+       title="${saved ? '已钉住当前筛选，再点一次取消' : '把当前的来源 / 类型 / 只看关注钉住，下次打开自动套用'}"
+       aria-label="${saved ? '已钉住当前筛选' : '把当前筛选钉住'}"
+       >${saved ? ICON_PIN : ICON_PIN_OFF}</button>`;
 }
 
 /**
@@ -1438,12 +1489,6 @@ function toggleFilter(dim, value) {
   // 拉回来之后把它滚回中间（列表里没有这个人就保持不动）
   if (settings.leftOpen) loadSidePanel({ locateAuthor: true });
 }
-
-els.followedOnly.addEventListener('click', () => {
-  settings.followedOnly = !settings.followedOnly;
-  saveSettings();
-  loadSidePanel();
-});
 
 /**
  * 更新关注列表。
@@ -1505,7 +1550,6 @@ function renderFollowsSync(job) {
   }
 
   state.followsTotal = Number(job.total) || state.followsTotal;
-  if (els.followedCount) els.followedCount.textContent = String(state.followsTotal);
   toast(
     `关注列表已更新：${job.total} 位（公开 ${job.publicCount} / 悄悄 ${job.privateCount}）`,
     'ok',
@@ -1541,6 +1585,11 @@ els.followsRefresh.addEventListener('click', async () => {
 els.scopeBar.addEventListener('click', (event) => {
   if (event.target.closest('.sc-save')) {
     saveFilterDefault();
+    return;
+  }
+  // 「只看关注」是单独的开关，不是第三个筛选维度：网格和左栏一起收窄
+  if (event.target.closest('.sc-follow')) {
+    toggleFollowedOnly();
     return;
   }
   const btn = event.target.closest('.sc-btn');
@@ -1586,9 +1635,6 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
   els.autoFetchBar.hidden = panel !== 'authors';
   els.followsSyncWrap.hidden = panel !== 'authors' || !followsRunning;
   if (panel === 'authors') renderAuthorSort();
-  els.followedOnly.classList.toggle('on', Boolean(settings.followedOnly));
-  els.followedOnly.setAttribute('aria-pressed', settings.followedOnly ? 'true' : 'false');
-  els.followedCount.textContent = String(state.followsTotal);
   els.tagIncludeWork.checked = settings.tagIncludeWork;
   els.onlyGroups.checked = settings.onlyGroups;
   els.hidePopularTags.checked = settings.hidePopularTags;
@@ -8985,7 +9031,6 @@ async function loadState() {
   const params = new URLSearchParams(location.search);
 
   state.followsTotal = Number(data.artists?.followed) || 0;
-  if (els.followedCount) els.followedCount.textContent = String(state.followsTotal);
 
   // 旧书签里可能还是 ?source=illustPublic 这种单来源写法，认一下并翻成新口径
   const fromUrl = params.get('source');
@@ -9023,6 +9068,10 @@ async function loadState() {
     const saved = (settings.filterTypes ?? []).filter((v) => FILTER_TYPES.some((item) => item.v === v));
     if (saved.length > 0) state.filters.types = new Set(saved);
   }
+
+  // 「只看关注」跟来源 / 类型一个口径：只认钉住的那一份（settings.filterFollowed），
+  // 临时切换不跨会话保留。链接里没有这个维度，所以同样只看 !fromUrl。
+  if (!fromUrl) settings.followedOnly = Boolean(settings.filterFollowed);
 
   const qParam = params.get('q');
   if (qParam) {

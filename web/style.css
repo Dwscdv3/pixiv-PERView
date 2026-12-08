@@ -248,9 +248,35 @@ body {
 .sc-btn:hover { color: var(--text); }
 .sc-btn.on { background: var(--accent); color: #0b1220; font-weight: 600; }
 
-/* 「存为默认」缩成一枚星：功能还在，但不占顶栏的地方 */
+/* 顶栏的「只看关注」：单独一枚开关，不并进「来源 / 类型」那两个维度组 ——
+   它不是第三档筛选，是让整块范围收窄到关注的人，所以自己一圈边、自己一块高亮。
+   （2026-12-08 从作者面板挪上来，那边原来那颗 .af-toggle 已删。） */
+.sc-follow {
+  display: inline-flex;
+  align-items: center;
+  height: var(--ctl-h);
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background .15s, color .15s, border-color .15s;
+}
+
+.sc-follow:hover { color: var(--text); border-color: var(--muted); }
+.sc-follow.on { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
+
+/* 「存为默认」缩成一枚大头针：功能还在，但不占顶栏的地方。
+   2026-12-08 从星号换成针 —— 星在这套界面里是评分，钉住筛选用针更直白。 */
 .sc-save {
-  margin-left: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 0;
   background: transparent;
   color: var(--muted);
@@ -259,7 +285,6 @@ body {
   border-radius: 6px;
   cursor: pointer;
   font: inherit;
-  font-size: 13px;
   line-height: 1;
   padding: 0;
   transition: color .15s, background .15s;
@@ -778,40 +803,6 @@ body {
 }
 
 .author-filter[hidden] { display: none; }
-
-/* 「只看关注」：和旁边的排序下拉、刷新按钮同高同圆角。
-   胶囊（radius 999px）在这个面板里没别处用过，看着像另一个界面借来的。 */
-.af-toggle {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel-2);
-  color: var(--muted);
-  cursor: pointer;
-  font: inherit;
-  font-size: 11px;
-  line-height: 1;
-  transition: background .15s, color .15s, border-color .15s;
-}
-
-.af-toggle:hover { color: var(--text); border-color: var(--muted); }
-
-.af-toggle.on {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-}
-
-.af-toggle .n {
-  font-size: 10px;
-  opacity: .75;
-  font-variant-numeric: tabular-nums;
-}
 
 /* 作者面板的排序下拉：和顶栏 .filters select 同一身衣服，只是压小一号 */
 .af-select {

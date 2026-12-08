@@ -6965,7 +6965,7 @@ function selectParamsKey(params) {
   // 筛选结果直接端给新账号（2 秒窗口内）。
   // sort 也要算：recent 档会剔除没看过的作品，和别的档位不是同一份列表。
   const parts = [state.uid];
-  for (const key of ['sources', 'types', 'q', 'f', 'r', 'special', 'tag', 'author_id', 'removed', 'missing', 'sort']) {
+  for (const key of ['sources', 'types', 'q', 'f', 'follow', 'r', 'special', 'tag', 'author_id', 'removed', 'missing', 'sort']) {
     parts.push(params.get(key) ?? '');
   }
   return parts.join('\u0000');
@@ -6976,6 +6976,9 @@ function selectRecords(params, timing = null) {
   const queryText = (params.get('q') ?? '').trim();
   // 默认过滤器（f）：与 q 各自编译后 AND，避免 `a OR b` 被外层 AND 改掉优先级
   const filterText = (params.get('f') ?? '').trim();
+  // 「只看关注」（顶栏那颗开关）：同样单独编译再 AND，不拼进 f ——
+  // f 里可能写着 `a OR b`，拼字符串会把优先级改掉。
+  const followText = params.get('follow') === 'yes' ? 'follow:yes' : '';
   // 评分筛选（r）：前端数字按钮拼出来的 `7/10` 或 `(7/10 OR 9/10)`
   const ratingText = (params.get('r') ?? '').trim();
   // 特殊筛选（special）：左栏那两个开关拼出来的 `is:unrated` / `(is:unrated AND is:untagged)`
@@ -7035,9 +7038,9 @@ function selectRecords(params, timing = null) {
     isPrivateFollow: (record) => state.privateFollows.has(String(record.author_id ?? '')),
   };
 
-  // 四个条件各自编译后 AND。分开打点：搜索慢的时候要能看出是哪个词扫得久，
+  // 几条条件各自编译后 AND。分开打点：搜索慢的时候要能看出是哪个词扫得久，
   // 以及每个词过滤之后还剩多少（命中率低 = 后面的词还要扫满整个池子）。
-  for (const [label, text] of [['query', queryText], ['filter', filterText], ['rating', ratingText], ['special', specialText]]) {
+  for (const [label, text] of [['query', queryText], ['filter', filterText], ['follow', followText], ['rating', ratingText], ['special', specialText]]) {
     if (!text) continue;
     const ast = compileQuery(text, { groups });
     if (!ast) continue;
