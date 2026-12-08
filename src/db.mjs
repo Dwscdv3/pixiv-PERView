@@ -71,7 +71,7 @@ const LEGACY_DB_FORMATS = new Set(['dollery/db/1', 'perview/db/1']);
  * 版本比代码新（用户装回了旧版）时直接报错，而不是让 `CREATE TABLE IF NOT EXISTS`
  * 悄悄跳过、然后读到一堆缺列的行。
  */
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 
 /**
  * 结构升级：键是「升到第几版」，按顺序跑。
@@ -79,6 +79,9 @@ const SCHEMA_VERSION = 11;
  * 只做能安全重复执行的改动（先查再改），失败也不至于把库弄坏。
  */
 const MIGRATIONS = {
+  // 12：新表 share_log（账号 × 作品 → 每次分享的留痕）。表由 SCHEMA 的
+  // CREATE TABLE IF NOT EXISTS 建好，老库没有旧数据要搬，空壳占位。
+  12() {},
   // 11：小说封面地址。列表接口里小说的 `url` 就是封面图（novel-cover-master），
   // 以前归一化时被覆盖成作品页地址、白白丢掉。存量由「媒体维护 → 补齐封面」现填。
   11(db) {
@@ -338,6 +341,25 @@ CREATE TABLE IF NOT EXISTS artwork_views (
   viewed_at INTEGER NOT NULL,
   PRIMARY KEY (account, pid)
 ) WITHOUT ROWID;
+
+-- 分享记录：每次分享到 Telegram 追加一行，不覆盖。
+--
+-- 为什么不放进 bookmarks 加一列：
+--   · 作者页里没收藏的作品也能分享，而它们没有 bookmarks 行（凭空收藏不合适）；
+--   · 用户要的是「每次」，包括分享目标 —— 一列只能留最后一次，且放不下目标和页数。
+-- 没有主键：同一条作品可以有很多行，靠 (account, pid, at) 取最近一次。
+CREATE TABLE IF NOT EXISTS share_log (
+  account TEXT NOT NULL,
+  pid     TEXT NOT NULL,
+  at      INTEGER NOT NULL,
+  -- 分享目标（@频道 或 -100…），记的是当时生效的那一个
+  target  TEXT,
+  -- 1 基页码的 JSON 数组；NULL = 当时按默认「前 10 页」发的
+  pages   TEXT,
+  sent    INTEGER,
+  omitted INTEGER
+);
+CREATE INDEX IF NOT EXISTS share_log_recent ON share_log(account, pid, at);
 
 -- 每页原图的字节数。下载原图时记一次，之后即使把原图删了也留着。
 --
@@ -705,6 +727,50 @@ export function recordView(db, account, pid, at = Date.now()) {
      ON CONFLICT(account, pid) DO UPDATE SET viewed_at = excluded.viewed_at`,
   ).run(String(account), String(pid), Math.round(Number(at) || 0));
   return true;
+}
+
+/* ── 分享记录 ─────────────────────────────────────────────── */
+
+/**
+ * 记一次分享。追加，不覆盖 —— 同一条作品可以分享很多次，
+ * 每次的时间和目标都要留痕（用户明确要「每次，包括分享目标」）。
+ */
+export function logShare(db, { account, pid, at = Date.now(), target = null, pages = null, sent = 0, omitted = 0 }) {
+  if (!db || !account || !pid) return false;
+  db.prepare(
+    `INSERT INTO share_log (account, pid, at, target, pages, sent, omitted)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    String(account),
+    String(pid),
+    Math.round(Number(at) || 0),
+    target ? String(target) : null,
+    Array.isArray(pages) && pages.length > 0 ? JSON.stringify(pages) : null,
+    Math.round(Number(sent) || 0),
+    Math.round(Number(omitted) || 0),
+  );
+  return true;
+}
+
+/** 最近一次分享；没分享过返回 null。前端据此决定要不要先拦一下。 */
+export function lastShare(db, account, pid) {
+  if (!db || !account || !pid) return null;
+  const row = db.prepare(
+    `SELECT at, target, pages, sent, omitted FROM share_log
+      WHERE account = ? AND pid = ?
+      ORDER BY at DESC, rowid DESC LIMIT 1`,
+  ).get(String(account), String(pid));
+  if (!row) return null;
+
+  const out = { at: row.at, target: row.target, sent: row.sent, omitted: row.omitted };
+  if (row.pages) {
+    try {
+      out.pages = JSON.parse(row.pages);
+    } catch {
+      /* 坏行就当没记页数，不影响「分享过」这个判断 */
+    }
+  }
+  return out;
 }
 
 /* ── 读 ─────────────────────────────────────────────────────── */

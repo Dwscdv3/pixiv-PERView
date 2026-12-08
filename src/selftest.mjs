@@ -47,8 +47,10 @@ import {
   counts,
   createWriter,
   inTransaction,
+  lastShare,
   loadArtists,
   loadFollows,
+  logShare,
   loadLooseArtworks,
   loadLooseByArtist,
   loadPageOrigSize,
@@ -78,6 +80,7 @@ import { applyRating, findRating, parseRatingTag, stripRating } from './rating.m
 import { keepPreviousMeta, syncKind, SyncAbort } from './sync.mjs';
 import { RequestPacer } from './pacer.mjs';
 import { withDefaults } from './config.mjs';
+import { buildCaption, normalizePages, parseChannel } from './telegram.mjs';
 import { RateLimiter } from './http.mjs';
 import { planTagConversion } from './tag-convert.mjs';
 import { dueArtists, nextCheckSchedule, periodDays, scorePenalty } from './artist-schedule.mjs';
@@ -2230,6 +2233,26 @@ await test('评分 ≤ 7 按亚指数惩罚延长间隔，8 分及以上不受�
   assert.ok(Math.abs(low.intervalDays - high.intervalDays * low.penalty) < 1e-9);
 });
 
+await test('未评分按 5 分档算：与 5 分同间隔，惩罚 1.5³', () => {
+  const unrated = nextCheckSchedule({ published: scheduleSample, now: scheduleNow, random: () => 0.5 });
+  const five = nextCheckSchedule({ published: scheduleSample, score: 5, now: scheduleNow, random: () => 0.5 });
+  assert.equal(unrated.scoreUsed, 5, '未评分归一成 5');
+  assert.equal(five.scoreUsed, 5);
+  assert.equal(unrated.penalty, Math.pow(1.5, 3));
+  assert.equal(unrated.intervalDays, five.intervalDays);
+  assert.equal(unrated.next, five.next);
+  // 与「不罚」的老口径要拉开距离：相对 8 分档 ×3.375
+  const eight = nextCheckSchedule({ published: scheduleSample, score: 8, now: scheduleNow, random: () => 0.5 });
+  assert.ok(Math.abs(unrated.intervalDays / eight.intervalDays - 3.375) < 1e-9);
+  // 兜底表那条路也一致：作品不足时未评分与 5 分都是 14 天
+  const thin = ['2026-01-07T00:00:00+09:00', '2026-01-09T00:00:00+09:00'];
+  const thinNow = latestWork + 12 * 60 * 60 * 1000;
+  const a = nextCheckSchedule({ published: thin, now: thinNow, random: () => 0.5 });
+  const b = nextCheckSchedule({ published: thin, score: 5, now: thinNow, random: () => 0.5 });
+  assert.equal(a.intervalDays, 14);
+  assert.equal(a.next, b.next);
+});
+
 await test('作品太少时退回分档表，起算点仍是最新作品', () => {
   const published = ['2026-01-07T00:00:00+09:00', '2026-01-09T00:00:00+09:00'];
   const now = latestWork + 12 * 60 * 60 * 1000;
@@ -2623,6 +2646,55 @@ await test('封面地址：不是 novel-cover 的一律当没有', () => {
   assert.equal(novelCoverUrl('https://i.pximg.net/c/600x600/img-master/img/x.jpg'), '', '插画图不是封面');
   assert.equal(novelCoverUrl('https://example.com/x.jpg'), '', '站外地址');
   assert.equal(novelCoverUrl('https://www.pixiv.net/novel/show.php?id=1'), '', '作品页地址');
+});
+
+console.log('\n分享到 Telegram —— 页码、文案与分享记录\n');
+
+await test('页码：不传就是前 10 页，传了按 1 基转 0 基', () => {
+  const quick25 = Array.from({ length: 10 }, (_, i) => i);
+  assert.deepEqual(normalizePages(undefined, 25), quick25, '25 页默认发前 10 页');
+  assert.deepEqual(normalizePages(undefined, 3), [0, 1, 2], '不足 10 页就全发');
+  assert.deepEqual(normalizePages([2, 3], 10), [1, 2], '1 基页码转成 0 基索引');
+  assert.deepEqual(normalizePages([10, 9, 8], 10), [7, 8, 9], '去重并升序');
+  assert.deepEqual(normalizePages([], 10), quick25, '空数组按「没指定」处理');
+  // 传了页码但一个都不合法 = 调用方算错了，必须报错，不能悄悄退回「前 10 页」
+  assert.throws(() => normalizePages([0, 11], 10), /没有可分享的页码/, '全是非法页码要报错');
+});
+
+await test('文案：没发出去的页数写进折叠块', () => {
+  const record = { pid: '1', type: 'illust', title: '标题', author: '作者', author_id: '2' };
+  const partial = buildCaption(record, { omitted: 88 });
+  assert.ok(partial.includes('<blockquote expandable>'), '有折叠块');
+  assert.ok(partial.includes('另有 88 页未分享'), '带「另有 N 页未分享」');
+
+  const full = buildCaption(record);
+  assert.ok(!full.includes('未分享'), '发全了不提这句');
+  assert.ok(full.includes('https://www.pixiv.net/artworks/1'), '标题指向作品页');
+});
+
+await test('频道地址：三种写法与本地换算', () => {
+  assert.equal(parseChannel('@some_channel'), '@some_channel', '公开频道原样');
+  assert.equal(parseChannel('-1001234567890'), '-1001234567890', '负号 id 原样');
+  assert.equal(parseChannel('https://t.me/c/1234567890/17'), '-1001234567890', '私有链接补 -100');
+  assert.equal(parseChannel('https://t.me/some_channel'), '@some_channel', '公开链接取用户名');
+  assert.equal(parseChannel('随便写的'), null, '看不懂就 null');
+  assert.equal(parseChannel(''), null, '空串 null');
+});
+
+await test('分享记录：追加不覆盖、取最近一次、按账号隔离', () => {
+  const db = freshDb();
+  assert.equal(lastShare(db, 'A', '1'), null, '没分享过返回 null');
+
+  logShare(db, { account: 'A', pid: '1', at: 1000, target: '@chan_x', pages: [1, 2], sent: 2, omitted: 0 });
+  logShare(db, { account: 'A', pid: '1', at: 2000, target: '@chan_y', pages: [3], sent: 1, omitted: 1 });
+
+  const last = lastShare(db, 'A', '1');
+  assert.equal(last.at, 2000, '取时间最近的一条');
+  assert.equal(last.target, '@chan_y', '记下了分享目标');
+  assert.deepEqual(last.pages, [3], '记下了页码');
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM share_log').get().c, 2, '两次都在，不是覆盖');
+  assert.equal(lastShare(db, 'B', '1'), null, '别的账号看不到');
+  db.close();
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

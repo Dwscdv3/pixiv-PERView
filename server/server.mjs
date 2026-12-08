@@ -24,8 +24,8 @@
  *
  * 三个关键决定：
  *   1. 记录全部预加载进内存（约 1.5 万条 / 十几 MB），换掉每次请求读盘的延迟。
- *   2. 缩略图由 ImageMagick 现场转成 360px JPEG 并落盘缓存。AVIF 解码比 JPEG 慢 3~5 倍，
- *      网格里直接铺原图会让滚动卡住，这一步是必做的而不是优化。
+ *   2. 缩略图由 ImageMagick 转成短边 512 的 AVIF(q40) 并落盘缓存。全尺寸图解码太重，
+ *      网格里直接铺大图会让滚动掉帧，这一步是必做的而不是优化。
  *   3. 只服务 web 目录下的白名单静态文件，且路径经过校验 —— 本地服务也不能留穿越漏洞。
  */
 import http from 'node:http';
@@ -37,6 +37,13 @@ import { spawn } from 'node:child_process';
 
 import { sweepTempFiles } from '../src/store.mjs';
 import { createLiveDocs } from '../src/live-docs.mjs';
+import {
+  loadTelegramSettings,
+  parseChannel,
+  saveTelegramSettings,
+  probeTelegram,
+  shareRecord as shareToTelegram,
+} from '../src/telegram.mjs';
 import {
   accountsInDb,
   applyDelta,
@@ -56,6 +63,8 @@ import {
   UGOIRA_ORIG_PAGE,
   inTransaction,
   loadFollows,
+  lastShare,
+  logShare,
   loadLooseArtworks,
   loadLooseByArtist,
   loadPrivateFollows,
@@ -98,7 +107,7 @@ import { dueArtists, nextCheckSchedule } from '../src/artist-schedule.mjs';
 import { fetchArtistWorks, resolveMode, shouldSkipArtist } from '../src/artist-fetch.mjs';
 import { localDateString, syncKind } from '../src/sync.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
-import { createMediaStore, ORIG_EXTENSIONS } from './media.mjs';
+import { createMediaStore, ORIG_EXTENSIONS, LEGACY_QUALITY } from './media.mjs';
 import { encodeUgoira, resolveFfmpeg } from './ugoira.mjs';
 import { translateWithGoogle, AiError } from '../src/ai.mjs';
 import { htmlToText } from '../src/html-text.mjs';
@@ -309,6 +318,7 @@ const CONFIG_FIELDS = [
 
   // 下载
   { path: 'download.avifQuality', group: '下载', label: 'AVIF 质量', type: 'int', min: 1, max: 100, effect: 'live', def: 50 },
+  { path: 'download.thumbQuality', group: '下载', label: '缩略图质量', type: 'int', min: 1, max: 100, effect: 'live', def: 50, help: '缩略图是短边 512 的 AVIF；改质量后旧缩略图自动失效，浏览时或点「补齐缩略图」重建' },
   { path: 'download.imageIntervalMs', group: '下载', label: '图片请求间隔（毫秒）', type: 'int', min: 0, max: 600000, step: 100, effect: 'live', def: 1000, help: '参考：PPD 默认 150ms + 1 秒随机，Fanbox 版为每文件 1 秒；本项目 1000ms 已偏保守，低于 200ms 风险明显上升' },
   { path: 'download.keepOriginal', group: '下载', label: '保留原图', type: 'bool', effect: 'live', def: false, help: '开启后新下载只存原图、不压 AVIF，显示时优先原图；已有压缩版的作品可在详情面板按需补原图' },
 
@@ -344,6 +354,12 @@ const CONFIG_FIELDS = [
   { path: 'ai.apiKey', group: 'AI', label: 'API Key', type: 'text', effect: 'live', help: 'Google AI Studio → Get API Key。留空时读环境变量 GEMINI_API_KEY / GOOGLE_API_KEY' },
   { path: 'ai.model', group: 'AI', label: '模型名称', type: 'string', effect: 'live', def: 'gemma-4-31b-it', help: '默认 gemma-4-31b-it（Gemma 4 31B 指令版）；也可填 gemini-2.5-flash 等' },
   { path: 'ai.targetLang', group: 'AI', label: '翻译目标语言', type: 'string', effect: 'live', def: '简体中文' },
+
+  // 分享：走 Telegram Bot API 的发送接口（不轮询，见 src/telegram.mjs 开头）
+  // Token 单独存在 .secrets/telegram.json，这里只是借配置面板当输入框
+  { path: 'telegram.enabled', group: '分享', label: '启用分享到 Telegram', type: 'bool', effect: 'live', def: false, help: '开启后作品右键菜单和详情页会出现「分享到 Telegram」' },
+  { path: 'telegram.token', group: '分享', label: 'Bot Token', type: 'string', effect: 'live', help: '找 @BotFather 发的那个（形如 123456789:ABC…）。只写进 .secrets/telegram.json，不进 config.json，也不进仓库' },
+  { path: 'telegram.channel', group: '分享', label: '频道', type: 'string', effect: 'live', help: '三种写法都行：@公开频道名、-1001234567890、https://t.me/c/1234567890/17。Bot 必须是频道管理员且有「发布消息」权限' },
 ];
 
 /**
@@ -570,7 +586,7 @@ async function scanImages() {
   for (const { name, size } of stats) {
     if (size < MIN_VALID_BYTES) continue; // 0 字节或截断，视为没下载
 
-    const pageMatch = name.match(/^(\d+)_p(\d+)\.avif$/);
+    const pageMatch = name.match(/^(\d+)_p(\d+)(?:_q\d+)?\.avif$/);
     if (pageMatch) {
       const pid = pageMatch[1];
       const page = Number(pageMatch[2]);
@@ -839,14 +855,16 @@ async function loadArtistsIntoState() {
 }
 
 /**
- * 调度规则换过一次（2026-12-04：从按评分分档改成按作品更新节奏 + 低分惩罚）。
+ * 调度规则换过两次：
+ *   · 2026-12-04：从按评分分档改成按作品更新节奏 + 低分惩罚；
+ *   · 2026-12-07：未评分按 5 分档算（原先按「不罚」），存量排期要跟着 ×3.375。
  *
  * 存量的 `next_check_at` 是旧规则算的，不重算的话最久要等三个月才轮到它们。
  * 用 meta 记住版本，只在第一次启动新版本时重写一遍；之后排期照常跟着抓取走。
  * 没抓过的作者不动 —— 他们本来就没有自动排期。
  */
 const ARTIST_SCHEDULE_META = 'artist_schedule_version';
-const ARTIST_SCHEDULE_VERSION = '3';
+const ARTIST_SCHEDULE_VERSION = '4';
 
 function rescheduleArtistsOnce() {
   if (readMetaValue(state.db, ARTIST_SCHEDULE_META) === ARTIST_SCHEDULE_VERSION) return;
@@ -1396,7 +1414,7 @@ function indexDownloadedFiles(files) {
   for (const file of files) {
     const name = path.basename(file);
 
-    const pageMatch = name.match(/^(\d+)_p(\d+)\.avif$/);
+    const pageMatch = name.match(/^(\d+)_p(\d+)(?:_q\d+)?\.avif$/);
     if (pageMatch) {
       const pid = pageMatch[1];
       const entry = state.imageIndex.get(pid) ?? { pages: new Set(), ugoira: false };
@@ -1637,8 +1655,8 @@ async function downloadPageNow(pid, page, { fast = true, totalPages = 1, onBytes
     // 源文件交给编码任务，临时原图也归它清（见 finishPageEncode）
     keepOriginal: true,
     // 压缩统一走编码队列；快速车道的页插到队首，用户点开的作品得尽快能看
-    compress: ({ srcFile, target }) =>
-      deferPageEncode({ pid, page, srcFile, target, quality, totalPages, version: 'avif', priority: fast }),
+    compress: ({ srcFile, target, width, height }) =>
+      deferPageEncode({ pid, page, srcFile, target, quality, totalPages, version: 'avif', width, height, priority: fast }),
   });
 
   // 这一页此刻还不算「已下载」：收尾全在编码任务那边
@@ -1652,8 +1670,8 @@ async function downloadPageNow(pid, page, { fast = true, totalPages = 1, onBytes
  * 收尾（索引、缩略图、临时原图、额度）全在 finishPageEncode 里做，
  * 失败则把错误记回下载队列那一行的 key，卡片上能看到哪一页没成。
  */
-function deferPageEncode({ pid, page, srcFile, target, quality, totalPages, version, priority = false }) {
-  const task = pushEncode({ kind: 'avif-src', pid, page, srcFile, target, quality }, { priority });
+function deferPageEncode({ pid, page, srcFile, target, quality, totalPages, version, width = 0, height = 0, priority = false }) {
+  const task = pushEncode({ kind: 'avif-src', pid, page, srcFile, target, quality, width, height }, { priority });
 
   // 同一页已经有别的活排在编码队列里（比如大图那边也在压）：这一份源文件是多余的
   if (task.srcFile !== srcFile) {
@@ -1714,7 +1732,7 @@ async function finishPageEncode({ pid, page, srcFile, target, quality, totalPage
     /* 读不到大小就只记文件数 */
   }
 
-  state.media?.setCompressed(pid, page, { quality, bytes });
+  state.media?.setCompressed(pid, page, { quality, bytes, file: path.basename(target) });
   mediaStatsCache.at = 0;
 
   notePageProgress(pid, page, totalPages ?? 1);
@@ -1809,7 +1827,12 @@ async function downloadOriginalNow(pid, page, { fast = false, onBytes = null } =
   entry.pages.add(page);
   state.imageIndex.set(key, entry);
 
-  void generateThumbLevels(key, page);
+  thumbSkip.delete(`${key}#p${page}`);
+  void generateThumb(key, page, {
+    sourcePath: filePath,
+    width: pages[page].width,
+    height: pages[page].height,
+  });
   return { filePath, bytes: res.buffer.length, ext };
 }
 
@@ -1821,14 +1844,13 @@ async function compressPage(pid, page, quality, onProgress = null) {
   const resolved = state.media.resolve(pid, page);
   if (!resolved.hasOriginal) throw new Error('这一页没有原图，无法压缩');
 
-  const target = path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
+  const target = path.join(IMAGES_DIR, `${pid}_p${page}_q${quality}.avif`);
 
-  // 旧缩略图先清掉，压完一起重建 —— 否则界面上还是旧画质的缓存
-  for (const size of THUMB_SIZES) {
-    await fsp.rm(thumbPath(pid, page, size), { force: true }).catch(() => {});
-  }
+  // 当前质量档的缩略图先清掉，压完用新的 AVIF 重建；更低档留给存储面板统一清理
+  await fsp.rm(thumbPath(pid, page), { force: true }).catch(() => {});
+  thumbSkip.delete(`${pid}#p${page}`);
 
-  const weight = encodeWeights(THUMB_SIZES.length);
+  const weight = encodeWeights(true);
   // -monitor 让 magick 把「写到第几行 / 共几行」打到 stderr，进度条靠它
   await runProcess('magick', [resolved.origPath, '-monitor', '-quality', String(quality), target], {
     onStderr: (text) => {
@@ -1839,21 +1861,20 @@ async function compressPage(pid, page, quality, onProgress = null) {
   onProgress?.(weight.main);
 
   const stat = await fsp.stat(target).catch(() => null);
-  state.media.setCompressed(pid, page, { quality, bytes: stat?.size ?? 0 });
+  state.media.setCompressed(pid, page, { quality, bytes: stat?.size ?? 0, file: path.basename(target) });
   mediaStatsCache.at = 0; // 统计缓存作废，右栏下次轮询就能看到新数字
 
-  // 两档缩略图也是这一条任务的活：以前它们跑在任务之外，进度条先在压制结束时
+  // 缩略图也是这一条任务的活：以前它跑在任务之外，进度条先在压制结束时
   // 冲到 100%，任务却还要再磨一会儿，看着像卡住。现在压完只是走完大头。
   let ratio = weight.main;
-  for (const size of THUMB_SIZES) {
-    try {
-      await ensureThumbSize(pid, page, size);
-    } catch {
-      /* 单档失败不影响其他档，也不该把整页判失败 */
-    }
-    ratio += weight.thumb;
-    onProgress?.(ratio);
+  try {
+    // 源用当前最高质量的 AVIF（这次可能是升级，也可能只是手动重压了更低一档）
+    await ensureThumb(pid, page);
+  } catch {
+    /* 缩略图失败不该把整页判失败 */
   }
+  ratio += weight.thumb;
+  onProgress?.(ratio);
   onProgress?.(1);
 
   return target;
@@ -1867,11 +1888,16 @@ async function compressPage(pid, page, quality, onProgress = null) {
  * downloadPageNow 在压缩完成后照旧做，这里只管把文件压出来。
  */
 async function compressSrcToAvif(task, onProgress = null) {
-  const { pid, page, srcFile, target, quality } = task;
+  const { pid, page, srcFile, target, quality, width, height } = task;
 
-  // 新下的这一页通常两档缩略图都没有，一并算进这一条的进度
-  const gaps = THUMB_SIZES.filter((size) => !fs.existsSync(thumbPath(pid, page, size)));
-  const weight = encodeWeights(gaps.length);
+  // 已知短边不比目标大（≤512）就不排缩略图的时间，进度直接算给主编码
+  const hasThumb = !(
+    Number(width) > 0 &&
+    Number(height) > 0 &&
+    Math.min(Number(width), Number(height)) <= THUMB_SHORT_SIDE
+  );
+  const weight = encodeWeights(hasThumb);
+  thumbSkip.delete(`${pid}#p${page}`);
 
   await runProcess('magick', [srcFile, '-monitor', '-quality', String(quality), target], {
     onStderr: (text) => {
@@ -1882,11 +1908,12 @@ async function compressSrcToAvif(task, onProgress = null) {
   onProgress?.(weight.main);
 
   let ratio = weight.main;
-  for (const size of gaps) {
+  if (weight.thumb > 0) {
     try {
-      await ensureThumbSize(pid, page, size);
+      // 正常下载用刚落盘的原图压，比拿 q50 的 AVIF 再压少一层损失
+      await ensureThumb(pid, page, { sourcePath: srcFile, width, height });
     } catch {
-      /* 同上：缩略图失败不连累成品 */
+      /* 缩略图失败不连累成品 */
     }
     ratio += weight.thumb;
     onProgress?.(ratio);
@@ -1960,7 +1987,7 @@ async function finishCoverEncode({ pid, srcFile, target, quality }) {
     /* 读不到大小就只记文件数 */
   }
 
-  state.media?.setCompressed(key, 'cover', { quality, bytes });
+  state.media?.setCompressed(key, 'cover', { quality, bytes, file: path.basename(target) });
   state.coverPending.delete(key);
   mediaStatsCache.at = 0;
   pushRecent(queue.coverDone, key);
@@ -1973,16 +2000,39 @@ async function finishCoverEncode({ pid, srcFile, target, quality }) {
   return { bytes };
 }
 
-/** 编码队列里的封面任务：临时原图 → AVIF。 */
+/** 编码队列里的封面任务：临时原图 → AVIF，顺手从原图生成封面缩略图。 */
 async function compressCoverSrc(task, onProgress = null) {
-  const { srcFile, target, quality } = task;
+  const { pid, srcFile, target, quality } = task;
   await runProcess('magick', [srcFile, '-monitor', '-quality', String(quality), target], {
     onStderr: (text) => {
       const progress = lastMagickProgress(text);
       if (progress) onProgress?.(progress.ratio);
     },
   });
+  coverThumbSkip.delete(String(pid));
+  try {
+    await ensureCoverThumb(pid, { sourcePath: srcFile });
+  } catch {
+    /* 封面缩略图失败不连累封面本身 */
+  }
   onProgress?.(1);
+}
+
+/** 用原图把封面重新压到指定质量；批量升级用。 */
+async function compressCoverFromOriginal(pid, quality) {
+  const key = String(pid);
+  const resolved = resolveCover(key);
+  if (!resolved?.hasOriginal) throw new Error('封面没有原图，无法升级');
+  const target = path.join(IMAGES_DIR, `${key}_cover_q${quality}.avif`);
+  await runProcess('magick', [resolved.origPath, '-quality', String(quality), target]);
+  const stat = await fsp.stat(target).catch(() => null);
+  state.media.setCompressed(key, 'cover', { quality, bytes: stat?.size ?? 0, file: path.basename(target) });
+  mediaStatsCache.at = 0;
+  coverThumbSkip.delete(key);
+  // 封面主图升级后，当前缩略图可能还是旧图压的：删掉重建，源用最高质量封面
+  await fsp.rm(coverThumbPath(key), { force: true }).catch(() => {});
+  await generateCoverThumb(key).catch(() => {});
+  return { bytes: stat?.size ?? 0 };
 }
 
 /**
@@ -2043,11 +2093,13 @@ async function ensureCoverDownload(pid, { fast = false, record = null, coverUrl 
       state.media.setOriginal(key, 'cover', { ext, bytes: res.buffer.length });
       mediaStatsCache.at = 0;
       pushRecent(queue.coverDone, key);
+      coverThumbSkip.delete(key);
+      void generateCoverThumb(key, { sourcePath: target });
       return { bytes: res.buffer.length };
     }
 
     const quality = Math.min(100, Math.max(1, Number(state.config?.download?.avifQuality) || 50));
-    const target = path.join(IMAGES_DIR, `${key}_cover.avif`);
+    const target = path.join(IMAGES_DIR, `${key}_cover_q${quality}.avif`);
     state.coverPending.add(key);
     const task = pushEncode(
       { kind: 'cover-avif', pid: key, srcFile: tempFile, target, quality },
@@ -2496,23 +2548,83 @@ async function removeFile(filePath) {
 }
 
 function mediaEntriesOf(kind) {
+  const targetQuality = Math.min(100, Math.max(1, Number(state.config?.download?.avifQuality) || 50));
   const out = [];
   for (const entry of state.media.list()) {
-    const match = entry.key.match(/^(\d+)_p(\d+)$/);
-    if (!match) continue;
-    const pid = match[1];
-    const page = Number(match[2]);
-    const resolved = state.media.resolve(pid, page);
-    if (kind === 'backfill' && resolved.hasCompressed && !resolved.hasOriginal) {
-      out.push({ pid, page });
+    const pageMatch = entry.key.match(/^(\d+)_p(\d+)$/);
+    if (pageMatch) {
+      const pid = pageMatch[1];
+      const page = Number(pageMatch[2]);
+      const resolved = state.media.resolve(pid, page);
+      if (kind === 'backfill' && resolved.hasCompressed && !resolved.hasOriginal) {
+        out.push({ pid, page });
+      }
+      // 有原图、但最高压缩档还低于目标：批量升级到目标质量
+      if (kind === 'compress' && resolved.hasOriginal && !(resolved.avifQuality >= targetQuality)) {
+        out.push({ pid, page });
+      }
+      // 清理原图只删「已经有压缩版」的页：删完还能看，不会把作品删成缺页
+      if (kind === 'cleanup' && resolved.hasCompressed && resolved.hasOriginal) {
+        out.push({ pid, page, origPath: resolved.origPath });
+      }
+      continue;
     }
-    // 只补「有原图、没压缩」的页；压缩是派生动作，绝不能拿压缩版再压压缩版
-    if (kind === 'compress' && resolved.hasOriginal && !resolved.hasCompressed) {
-      out.push({ pid, page });
+
+    if (kind === 'compress') {
+      const coverMatch = entry.key.match(/^(\d+)_cover$/);
+      if (!coverMatch) continue;
+      const pid = coverMatch[1];
+      const resolved = state.media.resolve(pid, 'cover');
+      if (resolved?.hasOriginal && !(resolved.avifQuality >= targetQuality)) out.push({ pid, cover: true });
     }
-    // 清理原图只删「已经有压缩版」的页：删完还能看，不会把作品删成缺页
-    if (kind === 'cleanup' && resolved.hasCompressed && resolved.hasOriginal) {
-      out.push({ pid, page, origPath: resolved.origPath });
+  }
+  return out;
+}
+
+/**
+ * 「补齐缩略图」的目标：现有缩略图质量低于目标、或根本没有缩略图的插画页、小说封面与动图封面。
+ *
+ * 不在这里 identify：短边不比目标大（≤512）的页 / 封面会在生成时跳过并记入 skip，
+ * 下一次点按钮就不再列出来。更低质量的旧档留给存储面板统一清理。
+ */
+async function thumbEntries() {
+  const target = thumbQuality();
+
+  const out = [];
+  for (const entry of state.media.list()) {
+    const pageMatch = entry.key.match(/^(\d+)_p(\d+)$/);
+    if (pageMatch) {
+      const pid = pageMatch[1];
+      const page = Number(pageMatch[2]);
+      if (thumbSkip.has(`${pid}#p${page}`)) continue;
+      // 用 bestThumb 而不是索引里的档位：文件被手动 purge 后索引会过期
+      const best = await bestThumb(`${pid}_p${page}`);
+      if (best && best.quality >= target) continue;
+      const resolved = state.media.resolve(pid, page);
+      if (!resolved.hasCompressed && !resolved.hasOriginal) continue;
+      out.push({ pid, page });
+      continue;
+    }
+
+    const coverMatch = entry.key.match(/^(\d+)_cover$/);
+    if (coverMatch) {
+      const pid = coverMatch[1];
+      if (coverThumbSkip.has(pid)) continue;
+      const best = await bestThumb(`${pid}_cover`);
+      if (best && best.quality >= target) continue;
+      if (!hasLocalCover(pid)) continue;
+      out.push({ pid, cover: true });
+      continue;
+    }
+
+    // 动图首帧封面：视频在、海报不在就算缺一张。短的视频（单帧）也照样抽，
+    // 不设「太小跳过」那套 —— 首帧是卡片唯一的预览，没有替代品。
+    const ugoiraMatch = entry.key.match(/^(\d+)_ugoira$/);
+    if (ugoiraMatch) {
+      const pid = ugoiraMatch[1];
+      if (!fs.existsSync(ugoiraVideoPath(pid))) continue;
+      if (fs.existsSync(ugoiraPosterPath(pid))) continue;
+      out.push({ pid, ugoira: true });
     }
   }
   return out;
@@ -2804,6 +2916,164 @@ async function runCoverMaintenance() {
   mediaJob.running = false;
 }
 
+/**
+ * 批量生成缩略图：插画页与小说封面都算。
+ *
+ * 两个 worker 对着 withThumbSlot 的两个槽位跑；源走「最高质量压缩版、否则原图」，
+ * 短边 ≤640 的 ensureThumb 会直接跳过（返回 null），也算这一条处理完。
+ * 只补/升级到目标质量；更低质量的旧档留给存储面板的「清理低质量版本」。
+ */
+async function runThumbMaintenance(targets) {
+  mediaJob.total = targets.length;
+  let next = 0;
+  const nameOf = (target) =>
+    target.cover ? `${target.pid} 封面`
+      : target.ugoira ? `${target.pid} 动图封面`
+        : `${target.pid} 第 ${target.page + 1} 页`;
+
+  const worker = async () => {
+    for (;;) {
+      if (mediaJob.stopRequested) return;
+      const index = next;
+      next += 1;
+      if (index >= targets.length) return;
+      const target = targets[index];
+      mediaJob.current = nameOf(target);
+      mediaJob.phase = 'thumb';
+      try {
+        const got = target.cover
+          ? await ensureCoverThumb(target.pid)
+          : target.ugoira
+            ? await ensureUgoiraPoster(target.pid)
+            : await ensureThumb(target.pid, target.page);
+        if (got) {
+          const stat = await fsp.stat(got).catch(() => null);
+          mediaJob.bytes += stat?.size ?? 0;
+        }
+        mediaJob.done += 1;
+      } catch (err) {
+        mediaJob.failed += 1;
+        mediaJob.lastError = `${nameOf(target)}：${err.message}`;
+      }
+    }
+  };
+
+  await Promise.all([worker(), worker()]);
+}
+
+/**
+ * 批量补作者头像：一位作者两次请求（/ajax/user 拿地址 + 下那张小图），
+ * 都走普通车道，不并发。抓不到的分两种处理 ——
+ *   · 查无此人（404 / 明确说不存在）：记进失败清单，以后不再问；
+ *   · 网络、限速、偶发错误：只算这条失败，下次点还会试，别把临时故障当成永久事实。
+ */
+async function runAvatarMaintenance(ids) {
+  mediaJob.total = ids.length;
+  mediaJob.phase = 'avatar';
+
+  for (const id of ids) {
+    if (mediaJob.stopRequested) break;
+    const name = state.artists.get(String(id))?.name;
+    mediaJob.current = name ? `${name}（${id}）` : `#${id}`;
+    try {
+      const got = await fetchAvatarFile(id, { fast: false });
+      if (!got) {
+        // 接口给了、但没有头像地址：这个人真没头像，记下来别再来问
+        markAvatarMissing(id, '没有头像地址');
+        mediaJob.failed += 1;
+      } else {
+        const stat = await fsp.stat(got).catch(() => null);
+        mediaJob.bytes += stat?.size ?? 0;
+        mediaJob.done += 1;
+      }
+    } catch (err) {
+      mediaJob.failed += 1;
+      mediaJob.lastError = `${id}：${err.message}`;
+      if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') {
+        mediaJob.stopRequested = true;
+        break;
+      }
+      if (isGoneUser(err)) markAvatarMissing(id, err.message);
+    }
+    // 一位作者一次接口请求，和「抓取作者信息」同一套记账口径；那张小图本身不计
+    await bumpQuota({ requests: 1 });
+  }
+}
+
+/**
+ * 清理低质量版本：每个页面/封面只保留最高质量的主图和缩略图，删掉其余。
+ * 不会删唯一一份；更低档只有在存在更高档时才会进清理列表。
+ */
+async function runLowQualityCleanup() {
+  const mainTargets = [];
+  for (const entry of state.media.list()) {
+    let pid = '';
+    let page = null;
+    const pageMatch = entry.key.match(/^(\d+)_p(\d+)$/);
+    if (pageMatch) {
+      pid = pageMatch[1];
+      page = Number(pageMatch[2]);
+    } else {
+      const coverMatch = entry.key.match(/^(\d+)_cover$/);
+      if (!coverMatch) continue;
+      pid = coverMatch[1];
+      page = 'cover';
+    }
+    const resolved = state.media.resolve(pid, page);
+    if (resolved.avifVersions.length > 1) {
+      mainTargets.push({ pid, page, drop: resolved.avifVersions.slice(1) });
+    }
+  }
+
+  const index = await getThumbIndex();
+  const thumbTargets = [];
+  for (const [key, byRank] of index) {
+    const sorted = [...byRank.values()].sort((a, b) => b.rank - a.rank);
+    const keep = sorted.find((item) => fs.existsSync(path.join(THUMB_DIR, item.file)));
+    if (!keep) continue;
+    const drop = sorted.filter(
+      (item) => item !== keep && fs.existsSync(path.join(THUMB_DIR, item.file)),
+    );
+    if (drop.length > 0) thumbTargets.push({ key, drop });
+  }
+
+  mediaJob.total = mainTargets.length + thumbTargets.length;
+  mediaJob.phase = 'cleanup';
+
+  for (const target of mainTargets) {
+    if (mediaJob.stopRequested) break;
+    mediaJob.current = target.page === 'cover' ? `${target.pid} 封面` : `${target.pid} 第 ${target.page + 1} 页`;
+    try {
+      for (const version of target.drop) {
+        mediaJob.bytes += await removeFile(version.path);
+        state.media.removeCompressed(target.pid, target.page, version.quality);
+      }
+      mediaJob.done += 1;
+    } catch (err) {
+      mediaJob.failed += 1;
+      mediaJob.lastError = `${target.pid}：${err.message}`;
+    }
+  }
+
+  for (const target of thumbTargets) {
+    if (mediaJob.stopRequested) break;
+    mediaJob.current = `${target.key} 缩略图`;
+    try {
+      for (const item of target.drop) {
+        mediaJob.bytes += await removeFile(path.join(THUMB_DIR, item.file));
+        const byRank = index.get(target.key);
+        if (byRank?.get(item.rank)?.file === item.file) byRank.delete(item.rank);
+      }
+      mediaJob.done += 1;
+    } catch (err) {
+      mediaJob.failed += 1;
+      mediaJob.lastError = `${target.key}：${err.message}`;
+    }
+  }
+
+  mediaStatsCache.at = 0;
+}
+
 async function runMediaJob(kind, preset = null) {
   // 补齐封面有自己的两段式流程（先核对地址、再补文件），不走下面的 target 循环
   if (kind === 'covers') {
@@ -2818,8 +3088,47 @@ async function runMediaJob(kind, preset = null) {
     return;
   }
 
+  // 补齐缩略图同样是独立的批量流程：页、封面与动图首帧都走这两条 worker
+  if (kind === 'thumbs') {
+    try {
+      await runThumbMaintenance(preset ?? (await thumbEntries()));
+    } finally {
+      mediaStatsCache.at = 0;
+      mediaJob.running = false;
+      mediaJob.current = null;
+    }
+    return;
+  }
+
+  // 补齐作者头像同样是独立的批量流程：一位作者两条请求，不走 mediaEntries 那套
+  if (kind === 'avatars') {
+    try {
+      await runAvatarMaintenance(preset ?? avatarTargets());
+    } catch (err) {
+      mediaJob.lastError = err.message;
+    } finally {
+      mediaStatsCache.at = 0;
+      mediaJob.running = false;
+      mediaJob.current = null;
+    }
+    return;
+  }
+
+  // 清理低质量版本：主图与缩略图都按「保留最高档」处理
+  if (kind === 'cleanup-low-quality') {
+    try {
+      await runLowQualityCleanup();
+    } finally {
+      mediaStatsCache.at = 0;
+      mediaJob.running = false;
+      mediaJob.current = null;
+    }
+    return;
+  }
+
   /** 进度行上的名字：动图按作品算，静态图按页算。 */
-  const nameOf = (target) => (target.page === undefined ? target.pid : `${target.pid} 第 ${target.page + 1} 页`);
+  const nameOf = (target) =>
+    target.cover ? `${target.pid} 封面` : target.page === undefined ? target.pid : `${target.pid} 第 ${target.page + 1} 页`;
 
   // preset 由调用方算好（点按钮时就能把「一共几条」告诉界面），这里不再重复扫一遍索引
   let targets = [];
@@ -2855,12 +3164,19 @@ async function runMediaJob(kind, preset = null) {
         await bumpQuota({ files: 1, bytes: got.bytes });
         mediaJob.bytes += got.bytes ?? 0;
       } else if (kind === 'compress') {
-        // 排进共用的编码队列，一个一个等：优先级低的排后面，用户当场点的照样插队
         const quality = Math.min(100, Math.max(1, Number(state.config?.download?.avifQuality) || 50));
-        const task = pushEncode({ kind: 'avif', pid: target.pid, page: target.page, quality });
-        await waitEncode(task);
-        const stat = await fsp.stat(path.join(IMAGES_DIR, `${target.pid}_p${target.page}.avif`)).catch(() => null);
-        mediaJob.bytes += stat?.size ?? 0;
+        if (target.cover) {
+          const got = await compressCoverFromOriginal(target.pid, quality);
+          mediaJob.bytes += got.bytes ?? 0;
+        } else {
+          // 排进共用的编码队列，一个一个等：优先级低的排后面，用户当场点的照样插队
+          const task = pushEncode({ kind: 'avif', pid: target.pid, page: target.page, quality });
+          await waitEncode(task);
+          const stat = await fsp
+            .stat(path.join(IMAGES_DIR, `${target.pid}_p${target.page}_q${quality}.avif`))
+            .catch(() => null);
+          mediaJob.bytes += stat?.size ?? 0;
+        }
       } else if (kind === 'cleanup-ugoira') {
         mediaJob.bytes += await removeFile(ugoiraZipPath(target.pid));
         // 索引里的 ugoira 标记不动：有视频就算「有图可看」，和启动扫描的口径保持一致
@@ -2904,10 +3220,14 @@ async function deletePageMedia(pid, page, what) {
     bytes += await removeFile(resolved.origPath);
   }
   if (what === 'compressed' || what === 'all') {
-    bytes += await removeFile(resolved.avifPath);
-    for (const size of THUMB_SIZES) {
-      bytes += await removeFile(path.join(THUMB_DIR, `${key}_p${page}_${size}s.jpg`));
+    for (const version of resolved.avifVersions) {
+      bytes += await removeFile(version.path);
+      state.media.removeCompressed(key, page, version.quality);
     }
+    // 兜底：索引没记到的无后缀老文件
+    bytes += await removeFile(path.join(IMAGES_DIR, `${key}.avif`));
+    bytes += await removeAllThumbsFor(`${key}_p${page}`);
+    thumbSkip.delete(`${key}#p${page}`);
   }
 
   const stillOrig = what === 'orig' || what === 'all' ? false : resolved.hasOriginal;
@@ -2948,13 +3268,16 @@ async function deleteWorkMedia(pid) {
   bytes += await removeFile(ugoiraPosterPath(key));
   state.media.forgetUgoira(key);
 
-  // 小说封面：压缩版 / 原图（含旧版 images/<pid>_cover.jpg）和它的缩略图
+  // 小说封面：所有质量版本的压缩版 / 原图（含旧版 images/<pid>_cover.jpg）和它的缩略图
+  const coverResolved = resolveCover(key);
+  for (const version of coverResolved?.avifVersions ?? []) bytes += await removeFile(version.path);
   bytes += await removeFile(path.join(IMAGES_DIR, `${key}_cover.avif`));
   for (const ext of ORIG_EXTENSIONS) bytes += await removeFile(path.join(ORIG_DIR, `${key}_cover.${ext}`));
   for (const ext of ['jpg', 'jpeg', 'png', 'webp', 'gif']) {
     bytes += await removeFile(path.join(IMAGES_DIR, `${key}_cover.${ext}`));
   }
-  for (const size of THUMB_SIZES) bytes += await removeFile(coverThumbPath(key, size));
+  bytes += await removeAllThumbsFor(`${key}_cover`);
+  coverThumbSkip.delete(key);
   state.media.forget(key, 'cover');
 
   if (entry) {
@@ -3051,6 +3374,118 @@ async function computeMediaStats() {
     return result;
   }
 
+  /** 扫主图 AVIF 的所有质量版本，按页/封面分别汇总。 */
+  async function scanAvifVersions(dir) {
+    const pageAll = new Map(); // key -> [{ quality, bytes }]
+    const coverAll = new Map(); // pid -> [{ quality, bytes }]
+    let names = [];
+    try {
+      names = await fsp.readdir(dir);
+    } catch {
+      /* 目录还没建 */
+    }
+    const matched = [];
+    for (const name of names) {
+      let m = name.match(/^(\d+)_p(\d+)_q(\d+)\.avif$/);
+      if (m) {
+        matched.push(['page', `${m[1]}_p${m[2]}`, Number(m[3]), name]);
+        continue;
+      }
+      m = name.match(/^(\d+)_p(\d+)\.avif$/);
+      if (m) {
+        matched.push(['page', `${m[1]}_p${m[2]}`, LEGACY_QUALITY, name]);
+        continue;
+      }
+      m = name.match(/^(\d+)_cover_q(\d+)\.avif$/);
+      if (m) {
+        matched.push(['cover', m[1], Number(m[2]), name]);
+        continue;
+      }
+      m = name.match(/^(\d+)_cover\.avif$/);
+      if (m) matched.push(['cover', m[1], LEGACY_QUALITY, name]);
+    }
+
+    for (let i = 0; i < matched.length; i += 64) {
+      const slice = matched.slice(i, i + 64);
+      const stats = await Promise.all(
+        slice.map(([, , , name]) => fsp.stat(path.join(dir, name)).catch(() => null)),
+      );
+      slice.forEach(([kind, key, quality], index) => {
+        const stat = stats[index];
+        if (!stat) return;
+        const map = kind === 'page' ? pageAll : coverAll;
+        const list = map.get(key) ?? [];
+        list.push({ quality, bytes: stat.size });
+        map.set(key, list);
+      });
+    }
+
+    const summarize = (all) => {
+      const best = new Map();
+      const byKey = new Map();
+      let totalBytes = 0;
+      let files = 0;
+      let redundantBytes = 0;
+      let redundantFiles = 0;
+      for (const [key, list] of all) {
+        list.sort((a, b) => b.quality - a.quality);
+        byKey.set(key, list);
+        best.set(key, list[0].bytes);
+        totalBytes += list.reduce((sum, item) => sum + item.bytes, 0);
+        files += list.length;
+        for (let i = 1; i < list.length; i += 1) {
+          redundantBytes += list[i].bytes;
+          redundantFiles += 1;
+        }
+      }
+      return { best, byKey, totalBytes, files, redundantBytes, redundantFiles };
+    };
+
+    return { pages: summarize(pageAll), covers: summarize(coverAll) };
+  }
+
+  /** 扫缩略图的所有质量档，按 key 求最高档与可清理量。 */
+  async function scanThumbQuality() {
+    const all = new Map(); // key -> Map<rank, { quality, rank, bytes, file }>
+    let names = [];
+    try {
+      names = await fsp.readdir(THUMB_DIR);
+    } catch {
+      return { best: new Map(), redundantFiles: 0, redundantBytes: 0 };
+    }
+    const matched = [];
+    for (const name of names) {
+      const info = parseThumbName(name);
+      if (info) matched.push([name, info]);
+    }
+    for (let i = 0; i < matched.length; i += 64) {
+      const slice = matched.slice(i, i + 64);
+      const stats = await Promise.all(
+        slice.map(([name]) => fsp.stat(path.join(THUMB_DIR, name)).catch(() => null)),
+      );
+      slice.forEach(([name, info], index) => {
+        const stat = stats[index];
+        if (!stat) return;
+        const byRank = all.get(info.key) ?? new Map();
+        byRank.set(info.rank, { ...info, bytes: stat.size, file: name });
+        all.set(info.key, byRank);
+      });
+    }
+
+    const best = new Map();
+    let redundantFiles = 0;
+    let redundantBytes = 0;
+    for (const [key, byRank] of all) {
+      const sorted = [...byRank.values()].sort((a, b) => b.rank - a.rank);
+      best.set(key, sorted[0]);
+      for (let i = 1; i < sorted.length; i += 1) {
+        redundantFiles += 1;
+        redundantBytes += sorted[i].bytes;
+      }
+    }
+    return { best, redundantFiles, redundantBytes };
+  }
+
   // 页级：静态图的压缩版 / 原图，key 都是 pid_pN
   const pageKey = (pattern) => (name) => {
     const match = name.match(pattern);
@@ -3062,27 +3497,30 @@ async function computeMediaStats() {
     return match ? match[1] : null;
   };
 
-  const [avif, orig, zip, video] = await Promise.all([
-    scanDir(IMAGES_DIR, pageKey(/^(\d+)_p(\d+)\.avif$/)),
+  const [avifScan, thumbQualityScan, orig, zip, video] = await Promise.all([
+    scanAvifVersions(IMAGES_DIR),
+    scanThumbQuality(),
     scanDir(ORIG_DIR, pageKey(/^(\d+)_p(\d+)\.([a-z0-9]+)$/i)),
     scanDir(IMAGES_DIR, pidKey(/^(\d+)_ugoira\.zip$/)),
     scanDir(IMAGES_DIR, pidKey(/^(\d+)_ugoira\.mp4$/)),
   ]);
+  const avif = avifScan.pages.best;
 
-  // 小说封面是作品级的：压缩版在 images/，原图在 orig/，旧数据还有 images/<pid>_cover.jpg
-  const [coverAvif, coverOrig, coverLegacy] = await Promise.all([
-    scanDir(IMAGES_DIR, pidKey(/^(\d+)_cover\.avif$/)),
+  // 小说封面原图 / 旧版封面（压缩版的所有质量档在 avifScan.covers 里）
+  const [coverOrig, coverLegacy] = await Promise.all([
     scanDir(ORIG_DIR, pidKey(/^(\d+)_cover\.([a-z0-9]+)$/i)),
     scanDir(IMAGES_DIR, pidKey(/^(\d+)_cover\.(jpe?g|png|webp|gif)$/i)),
   ]);
 
-  /* 缩略图有三种命名并存：`pid_p0_256s.jpg`（现在的）、`pid_p0.jpg` / `pid_p0_256.jpg`
-   * （早期两版）、`ugoira-pid.jpg`（动图海报）。只认第一种会把老文件漏在统计外面，
-   * 而它们占了 2 GB 量级，漏掉这一块整根堆叠条都是错的。
-   * 小说封面的缩略图是 `pid_cover_256s.jpg`，也归这里。 */
+  /* 缩略图命名并存：新的 `pid_p0_512.avif` / `pid_cover_512.avif`，
+   * 旧的 `pid_p0.jpg` / `pid_p0_256.jpg` / `pid_p0_256s.jpg` / `pid_p0_512s.jpg`，
+   * 以及 `ugoira-pid.jpg`（动图海报）。旧文件占了 2 GB 量级，
+   * 只认新命名会把它们漏在统计外面，整根堆叠条都是错的。 */
   const thumbPid = (name) => {
-    const match = name.match(/^(?:(\d+)_p\d+(?:_\d+s?)?|ugoira-(\d+)|(\d+)_cover_\d+s?)\.jpg$/);
-    return match ? match[1] ?? match[2] ?? match[3] : null;
+    const match = name.match(
+      /^(?:(\d+)_p\d+_\d+(?:q\d+)?\.avif|(\d+)_p\d+(?:_\d+s?)?\.jpg|ugoira-(\d+)\.jpg|(\d+)_cover_\d+(?:q\d+)?\.avif|(\d+)_cover_\d+s?\.jpg)$/,
+    );
+    return match ? match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] : null;
   };
   const novelPid = (name) => {
     const match = name.match(/^(\d+)\.txt$/);
@@ -3113,7 +3551,9 @@ async function computeMediaStats() {
     entry.files += 1;
     coversByPid.set(pid, entry);
   };
-  for (const [pid, size] of coverAvif) addCoverFile(pid, size);
+  for (const [pid, list] of avifScan.covers.byKey) {
+    for (const version of list) addCoverFile(pid, version.bytes);
+  }
   for (const [pid, size] of coverOrig) addCoverFile(pid, size);
   for (const [pid, size] of coverLegacy) addCoverFile(pid, size);
 
@@ -3214,13 +3654,15 @@ async function computeMediaStats() {
     let files = 0;
 
     // 页级 map 的 key 是 `pid_pN`，作品级（zip / 视频）的 key 就是 pid
-    for (const [key, size] of avif) {
+    for (const [key, list] of avifScan.pages.byKey) {
       const pid = key.slice(0, key.lastIndexOf('_p'));
       if (bookmarked.has(pid)) continue;
       works.add(pid);
       pages.add(key);
-      bytes += size;
-      files += 1;
+      for (const version of list) {
+        bytes += version.bytes;
+        files += 1;
+      }
     }
     for (const [key, size] of orig) {
       const pid = key.slice(0, key.lastIndexOf('_p'));
@@ -3264,10 +3706,48 @@ async function computeMediaStats() {
     unbookmarked = { works: works.size, pages: pages.size, files, bytes };
   }
 
+  const targetAvif = Math.min(100, Math.max(1, Number(state.config?.download?.avifQuality) || 50));
+  const targetThumb = thumbQuality();
+  let upgradeMainWithOriginal = 0;
+  let upgradeMainNeedsOriginal = 0;
+  for (const [key, list] of avifScan.pages.byKey) {
+    if (list[0].quality >= targetAvif) continue;
+    if (orig.has(key)) upgradeMainWithOriginal += 1;
+    else upgradeMainNeedsOriginal += 1;
+  }
+  for (const key of orig.keys()) {
+    if (!avifScan.pages.byKey.has(key)) upgradeMainWithOriginal += 1;
+  }
+  let upgradeCoverWithOriginal = 0;
+  for (const [pid, list] of avifScan.covers.byKey) {
+    if (list[0].quality >= targetAvif) continue;
+    if (coverOrig.has(pid) || coverLegacy.has(pid)) upgradeCoverWithOriginal += 1;
+  }
+  for (const pid of new Set([...coverOrig.keys(), ...coverLegacy.keys()])) {
+    if (!avifScan.covers.byKey.has(pid)) upgradeCoverWithOriginal += 1;
+  }
+
+  let upgradeThumbKeys = 0;
+  for (const key of new Set([...avifScan.pages.byKey.keys(), ...orig.keys()])) {
+    const match = key.match(/^(\d+)_p(\d+)$/);
+    if (match && thumbSkip.has(`${match[1]}#p${match[2]}`)) continue;
+    const best = thumbQualityScan.best.get(key);
+    if (!best || best.quality < targetThumb) upgradeThumbKeys += 1;
+  }
+  for (const pid of new Set([...avifScan.covers.byKey.keys(), ...coverOrig.keys(), ...coverLegacy.keys()])) {
+    if (coverThumbSkip.has(pid)) continue;
+    const best = thumbQualityScan.best.get(`${pid}_cover`);
+    if (!best || best.quality < targetThumb) upgradeThumbKeys += 1;
+  }
+
+  /* 作者头像：缓存文件也在 .thumbs 里，但它是单独一份，不算进上面的缩略图统计。
+   * 缺口口径和「补齐作者头像」的目标完全一致，按钮上的数字才和实际处理数对得上。 */
+  const avatars = await avatarStatus();
+
   const data = {
     static: {
       originals: { pages: orig.size, bytes: sum(orig) },
-      compressed: { pages: avif.size, bytes: sum(avif) },
+      compressed: { pages: avif.size, bytes: avifScan.pages.totalBytes },
       missingOriginals,
       missingCompressed,
       missingSizes,
@@ -3280,8 +3760,29 @@ async function computeMediaStats() {
       // estimatedPages > 0 表示总量里还有靠压缩率反推的页，界面会在数字前加 ~
       cleanedOriginals: { pages: cleanedPages, bytes: cleanedOrigBytes, estimatedPages: cleanedEstimatedPages },
     },
-    // 缩略图是派生档，删了会在浏览时按需重建；2 GB 量级，必须单独报出来
-    thumbs: { files: thumbs.files, bytes: thumbs.bytes },
+    // 缩略图是派生档，删了要靠「补齐缩略图」重建；2 GB 量级，必须单独报出来
+    thumbs: {
+      files: thumbs.files,
+      bytes: thumbs.bytes,
+      redundant: { files: thumbQualityScan.redundantFiles, bytes: thumbQualityScan.redundantBytes },
+    },
+    // 作者头像：authors 是全部作者数，missing 是「补齐作者头像」还要处理几位
+    avatars,
+    // 多质量档：可清理的低质量旧版本 + 低于目标的待升级数量
+    quality: {
+      target: targetAvif,
+      thumbTarget: targetThumb,
+      redundantMain: { files: avifScan.pages.redundantFiles, bytes: avifScan.pages.redundantBytes },
+      redundantCover: { files: avifScan.covers.redundantFiles, bytes: avifScan.covers.redundantBytes },
+      redundantThumbs: { files: thumbQualityScan.redundantFiles, bytes: thumbQualityScan.redundantBytes },
+      upgradeMain: {
+        pages: upgradeMainWithOriginal + upgradeMainNeedsOriginal,
+        withOriginal: upgradeMainWithOriginal,
+        needsOriginal: upgradeMainNeedsOriginal,
+      },
+      upgradeCover: { pages: upgradeCoverWithOriginal },
+      upgradeThumbs: { keys: upgradeThumbKeys },
+    },
     ugoira: {
       zips: { files: zip.size, bytes: sum(zip) },
       videos: { files: video.size, bytes: sum(video) },
@@ -4986,7 +5487,7 @@ async function runVerify() {
   }
 
   const targets = names
-    .filter((name) => /^\d+_p\d+\.avif$/.test(name))
+    .filter((name) => /^\d+_p\d+(?:_q\d+)?\.avif$/.test(name))
     .map((name) => ({ name, dir: IMAGES_DIR, label: name }));
 
   // 原图也一起查：留着原图的页，坏在原图上这一页照样是废的
@@ -5008,7 +5509,7 @@ async function runVerify() {
       verifyState.broken.push(target.label);
       // 压缩版坏了就从索引里摘掉 —— 下次浏览时它会被当作「未下载」重新排队
       if (target.dir === IMAGES_DIR) {
-        const match = target.name.match(/^(\d+)_p(\d+)\.avif$/);
+        const match = target.name.match(/^(\d+)_p(\d+)(?:_q\d+)?\.avif$/);
         if (match) {
           const entry = state.imageIndex.get(match[1]);
           if (entry) {
@@ -5079,43 +5580,247 @@ async function withThumbSlot(task) {
 }
 
 /**
- * 缩略图级别。下载时就把 256 / 512 两档生成好并永久保存；
- * 请求时按目标宽度挑不小于它的最小级别，都不够就直接给原图（原图是最高层级）。
+ * 缩略图：只有一档，短边 512、长边按比例，AVIF q40。
  *
- * 关键是按**短边**缩放（`256x256^`）：网格用的是 object-fit: cover，
- * 只保证长边够大时短边会被放大而发虚，所以要让短边达到目标尺寸。
- * 文件名带 `s` 后缀标记新算法，旧缓存自然失效、按需重建。
+ * 网格缩放交给浏览器的三线性过滤，不需要多档；缩略图只为降低解码和显存带宽开销。
+ * 源图短边不比目标大（≤512）时不再生成 —— 再缩也缩不掉多少，直接回退到大图。
+ * 2026-12-07 之前判据写的是 640，把一批 640×900 的小说封面正好卡掉了
+ * （短边等于 640 被当成「太小」），封面缩略图因此大片缺失。
+ * 极端比例先居中裁到 2:1 / 1:2，避免 512×几千的长条缩略图把显存拉爆。
+ * 缩小用 Lanczos，ImageMagick 里质量最好的一档。
  */
-const THUMB_SIZES = [256, 512];
+const THUMB_SHORT_SIDE = 512;
+const THUMB_MAX_RATIO = 2;
+const THUMB_DEFAULT_QUALITY = 50;
 
-/** 一页编码里「压制 AVIF」占的进度份额，其余按缺口缩略图平分。 */
+/**
+ * /api/avatar/ 没缓存时最多陪前端等多久。
+ *
+ * 短到不至于占满浏览器的 6 条同源连接，又够一次 ajax + 一张小图的往返；
+ * 超时就回占位，前端按 X-Avatar: pending 退避重试。
+ */
+const AVATAR_WAIT_MS = 2500;
+
+/** 缩略图质量走配置；运行时现读，改完不用重启。 */
+function thumbQuality() {
+  const q = Math.round(Number(state.config?.download?.thumbQuality));
+  return Number.isFinite(q) ? Math.min(100, Math.max(1, q)) : THUMB_DEFAULT_QUALITY;
+}
+
+/** 文件名带质量后缀：改质量后旧档自动失效，按 legacy 处理。 */
+function thumbFileTag() {
+  return `${THUMB_SHORT_SIDE}q${thumbQuality()}`;
+}
+
+/** 前端缓存版本号，跟着质量走。 */
+function thumbUrlVersion() {
+  return thumbFileTag();
+}
+
+/** 缩略图质量排名：AVIF 按质量，旧 JPEG 排在 AVIF 后面（512 > 256 > 其他）。 */
+function thumbRankOf(quality, ext) {
+  return ext === 'avif' ? 1000 + Number(quality || 0) : Number(quality || 0);
+}
+
+/** 从缩略图文件名解析出逻辑 key 与质量。 */
+function parseThumbName(name) {
+  let m = name.match(/^(\d+)_p(\d+)_512q(\d+)\.avif$/);
+  if (m) {
+    const quality = Number(m[3]);
+    return { key: `${m[1]}_p${m[2]}`, quality, ext: 'avif', rank: thumbRankOf(quality, 'avif') };
+  }
+  m = name.match(/^(\d+)_p(\d+)_512\.avif$/);
+  if (m) return { key: `${m[1]}_p${m[2]}`, quality: 40, ext: 'avif', rank: thumbRankOf(40, 'avif') };
+  m = name.match(/^(\d+)_cover_512q(\d+)\.avif$/);
+  if (m) {
+    const quality = Number(m[2]);
+    return { key: `${m[1]}_cover`, quality, ext: 'avif', rank: thumbRankOf(quality, 'avif') };
+  }
+  m = name.match(/^(\d+)_cover_512\.avif$/);
+  if (m) return { key: `${m[1]}_cover`, quality: 40, ext: 'avif', rank: thumbRankOf(40, 'avif') };
+  m = name.match(/^(\d+)_p(\d+)(?:_(\d+))?s?\.jpg$/);
+  if (m) {
+    const size = Number(m[3] ?? 0);
+    const rank = size >= 512 ? 30 : size >= 256 ? 20 : 10;
+    return { key: `${m[1]}_p${m[2]}`, quality: 0, ext: 'jpg', rank };
+  }
+  m = name.match(/^(\d+)_cover_(?:(\d+))s?\.jpg$/);
+  if (m) {
+    const size = Number(m[2] ?? 0);
+    const rank = size >= 512 ? 30 : size >= 256 ? 20 : 10;
+    return { key: `${m[1]}_cover`, quality: 0, ext: 'jpg', rank };
+  }
+  return null;
+}
+
+/** key -> Map<rank, { quality, ext, rank, file }>；启动后第一次用到时扫一遍目录。 */
+let thumbIndex = null;
+let thumbIndexPromise = null;
+
+async function getThumbIndex() {
+  if (thumbIndex) return thumbIndex;
+  if (!thumbIndexPromise) {
+    thumbIndexPromise = (async () => {
+      const map = new Map();
+      let names = [];
+      try {
+        names = await fsp.readdir(THUMB_DIR);
+      } catch {
+        /* 还没有缩略图目录 */
+      }
+      for (const name of names) {
+        const info = parseThumbName(name);
+        if (!info) continue;
+        const byRank = map.get(info.key) ?? new Map();
+        const prev = byRank.get(info.rank);
+        if (!prev || info.rank > prev.rank) byRank.set(info.rank, { ...info, file: name });
+        map.set(info.key, byRank);
+      }
+      thumbIndex = map;
+      thumbIndexPromise = null;
+      return map;
+    })().catch((err) => {
+      thumbIndexPromise = null;
+      throw err;
+    });
+  }
+  return thumbIndexPromise;
+}
+
+/** 这个 key 下质量最高、且文件还在的那一张。 */
+async function bestThumb(key) {
+  const index = await getThumbIndex();
+  const byRank = index.get(key);
+  if (!byRank) return null;
+  const sorted = [...byRank.values()].sort((a, b) => b.rank - a.rank);
+  for (const item of sorted) {
+    const filePath = path.join(THUMB_DIR, item.file);
+    if (fs.existsSync(filePath)) return { ...item, path: filePath };
+  }
+  return null;
+}
+
+function rememberThumb(key, info) {
+  if (!thumbIndex) return;
+  const byRank = thumbIndex.get(key) ?? new Map();
+  byRank.set(info.rank, { ...info, key });
+  thumbIndex.set(key, byRank);
+}
+
+async function removeAllThumbsFor(key) {
+  const index = await getThumbIndex();
+  const byRank = index.get(key);
+  if (!byRank) return 0;
+  let bytes = 0;
+  for (const item of byRank.values()) bytes += await removeFile(path.join(THUMB_DIR, item.file));
+  index.delete(key);
+  return bytes;
+}
+
+/** 短边不足、确定不生成的页/封面记下来，别每次请求都重新 identify。 */
+const thumbSkip = new Set();
+const coverThumbSkip = new Set();
+
+/** 一页编码里「压制 AVIF」占的进度份额，其余给缩略图。 */
 const ENCODE_MAIN_WEIGHT = 0.7;
 
-function encodeWeights(gaps) {
-  if (!(gaps > 0)) return { main: 1, thumb: 0 };
-  return { main: ENCODE_MAIN_WEIGHT, thumb: (1 - ENCODE_MAIN_WEIGHT) / gaps };
+function encodeWeights(hasThumb) {
+  return hasThumb ? { main: ENCODE_MAIN_WEIGHT, thumb: 1 - ENCODE_MAIN_WEIGHT } : { main: 1, thumb: 0 };
 }
 
-function thumbPath(pid, page, size) {
-  return path.join(THUMB_DIR, `${pid}_p${page}_${size}s.jpg`);
+/** magick identify -ping：只读头部，比解整张图快得多。 */
+function identifySize(filePath) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('magick', ['identify', '-ping', '-format', '%w %h', filePath], { windowsHide: true });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (chunk) => {
+      out += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      err += chunk.toString('utf8');
+    });
+    child.on('error', (e) => reject(new Error(`magick identify 启动失败: ${e.message}`)));
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`magick identify 退出码 ${code}: ${err.slice(0, 200)}`));
+      const [width, height] = out.trim().split(/\s+/).map(Number);
+      if (!(width > 0 && height > 0)) return reject(new Error('magick identify 没返回尺寸'));
+      resolve({ width, height });
+    });
+  });
 }
 
-async function ensureThumbSize(pid, page, size) {
-  const target = thumbPath(pid, page, size);
-  if (fs.existsSync(target)) return target;
+function thumbPath(pid, page) {
+  return path.join(THUMB_DIR, `${pid}_p${page}_${thumbFileTag()}.avif`);
+}
 
-  // 缩略图源：有压缩版用压缩版，只有原图就压原图 —— 双版本之后不能再假定 avif 一定在
+/**
+ * 生成一页的缩略图。
+ *
+ * 正常下载把源原图和宽高直接带进来，省一次 identify；重制/按需时走压缩版优先。
+ */
+async function ensureThumb(pid, page, { sourcePath = null, width = 0, height = 0 } = {}) {
+  const target = thumbPath(pid, page);
+  const indexKey = `${pid}_p${page}`;
+  if (fs.existsSync(target)) {
+    rememberThumb(indexKey, {
+      quality: thumbQuality(),
+      ext: 'avif',
+      rank: thumbRankOf(thumbQuality(), 'avif'),
+      file: path.basename(target),
+    });
+    return target;
+  }
+
+  const skipKey = `${pid}#p${page}`;
+  if (thumbSkip.has(skipKey)) return null;
+
+  const jobKey = `${pid}#p${page}`;
+  if (state.thumbJobs.has(jobKey)) return state.thumbJobs.get(jobKey);
+
   const resolved = state.media?.resolve(pid, page);
-  const source = resolved?.avifPath ?? resolved?.origPath ?? path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
+  const source = sourcePath ?? resolved?.avifPath ?? resolved?.origPath ?? path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
   if (!fs.existsSync(source)) return null;
 
-  const jobKey = `${pid}_${page}_${size}s`;
-  if (state.thumbJobs.has(jobKey)) return state.thumbJobs.get(jobKey);
+  let w = Number(width) || 0;
+  let h = Number(height) || 0;
+  if (!(w > 0 && h > 0)) {
+    const size = await identifySize(source);
+    w = size.width;
+    h = size.height;
+  }
+
+  if (Math.min(w, h) <= THUMB_SHORT_SIDE) {
+    thumbSkip.add(skipKey);
+    return null;
+  }
 
   const job = withThumbSlot(async () => {
     await fsp.mkdir(THUMB_DIR, { recursive: true });
-    // ^ 表示「填满」：短边缩到 size，长边按比例更大
-    await runProcess('magick', [source, '-thumbnail', `${size}x${size}^`, '-quality', '82', target]);
+    const args = [source];
+    // 极端比例先居中裁到 2:1 / 1:2；卡片用 cover，裁掉的边缘本来就看不到
+    if (h > w * THUMB_MAX_RATIO) {
+      args.push('-gravity', 'center', '-crop', `${w}x${Math.round(w * THUMB_MAX_RATIO)}+0+0`, '+repage');
+    } else if (w > h * THUMB_MAX_RATIO) {
+      args.push('-gravity', 'center', '-crop', `${Math.round(h * THUMB_MAX_RATIO)}x${h}+0+0`, '+repage');
+    }
+    args.push(
+      '-filter',
+      'Lanczos',
+      '-resize',
+      `${THUMB_SHORT_SIDE}x${THUMB_SHORT_SIDE}^`,
+      '-quality',
+      String(thumbQuality()),
+      target,
+    );
+    await runProcess('magick', args);
+    rememberThumb(indexKey, {
+      quality: thumbQuality(),
+      ext: 'avif',
+      rank: thumbRankOf(thumbQuality(), 'avif'),
+      file: path.basename(target),
+    });
+    mediaStatsCache.at = 0;
     return target;
   }).finally(() => state.thumbJobs.delete(jobKey));
 
@@ -5123,27 +5828,36 @@ async function ensureThumbSize(pid, page, size) {
   return job;
 }
 
-/** 把一张图的所有级别都生成好。下载完成后调用，这样后续请求全部命中缓存。 */
-async function generateThumbLevels(pid, page) {
-  for (const size of THUMB_SIZES) {
-    try {
-      await ensureThumbSize(pid, page, size);
-    } catch {
-      /* 单档失败不影响其他档 */
-    }
+/** 下载完成后预生成；失败不影响成品。 */
+async function generateThumb(pid, page, opts) {
+  try {
+    return await ensureThumb(pid, page, opts);
+  } catch {
+    return null;
   }
 }
 
-/** 按目标宽度选级别；都不够就退回原图。 */
-async function pickThumb(pid, page, wantWidth) {
-  for (const size of THUMB_SIZES) {
-    if (size < wantWidth) continue;
-    const got = await ensureThumbSize(pid, page, size);
-    if (got) return { filePath: got, contentType: 'image/jpeg' };
-  }
+/** 有缩略图就给现有最高质量那张；一张都没有时才现场生成。低档不在浏览时升级。 */
+async function pickThumb(pid, page) {
+  const best = await bestThumb(`${pid}_p${page}`);
+  if (best) return { filePath: best.path, contentType: contentTypeOfPath(best.path) };
 
-  const original = path.join(IMAGES_DIR, `${pid}_p${page}.avif`);
-  if (fs.existsSync(original)) return { filePath: original, contentType: 'image/avif' };
+  let got = null;
+  try {
+    got = await ensureThumb(pid, page);
+  } catch {
+    /* 生成失败也走大图兜底 */
+  }
+  if (got) return { filePath: got, contentType: 'image/avif' };
+
+  const resolved = state.media?.resolve(pid, page);
+  const full =
+    resolved?.origPath && fs.existsSync(resolved.origPath)
+      ? resolved.origPath
+      : resolved?.avifPath && fs.existsSync(resolved.avifPath)
+        ? resolved.avifPath
+        : null;
+  if (full) return { filePath: full, contentType: contentTypeOfPath(full) };
   return null;
 }
 
@@ -5152,8 +5866,8 @@ async function pickThumb(pid, page, wantWidth) {
  * 缩略图放在 .thumbs 下、文件名带 _cover。下载走同一条图片限速 + 编码队列。
  */
 
-function coverThumbPath(pid, size) {
-  return path.join(THUMB_DIR, `${pid}_cover_${size}s.jpg`);
+function coverThumbPath(pid) {
+  return path.join(THUMB_DIR, `${pid}_cover_${thumbFileTag()}.avif`);
 }
 
 /** 封面此刻在本地有什么。没有就全是 null。 */
@@ -5166,20 +5880,65 @@ function hasLocalCover(pid) {
   return Boolean(resolved && (resolved.hasOriginal || resolved.hasCompressed));
 }
 
-async function ensureCoverThumbSize(pid, size) {
-  const target = coverThumbPath(pid, size);
-  if (fs.existsSync(target)) return target;
+/**
+ * 封面缩略图同样只有短边 512 一档，但封面在卡片里是 contain 显示，
+ * 不做比例裁切，免得把封面内容裁掉。
+ */
+async function ensureCoverThumb(pid, { sourcePath = null, width = 0, height = 0 } = {}) {
+  const target = coverThumbPath(pid);
+  const indexKey = `${pid}_cover`;
+  if (fs.existsSync(target)) {
+    rememberThumb(indexKey, {
+      quality: thumbQuality(),
+      ext: 'avif',
+      rank: thumbRankOf(thumbQuality(), 'avif'),
+      file: path.basename(target),
+    });
+    return target;
+  }
+
+  const skipKey = String(pid);
+  if (coverThumbSkip.has(skipKey)) return null;
+
+  const jobKey = `${pid}#cover`;
+  if (state.coverThumbJobs.has(jobKey)) return state.coverThumbJobs.get(jobKey);
 
   const resolved = resolveCover(pid);
-  const source = resolved?.avifPath ?? resolved?.origPath;
-  if (!source) return null;
+  const source = sourcePath ?? resolved?.avifPath ?? resolved?.origPath;
+  if (!source || !fs.existsSync(source)) return null;
 
-  const jobKey = `${pid}_cover_${size}s`;
-  if (state.coverThumbJobs.has(jobKey)) return state.coverThumbJobs.get(jobKey);
+  let w = Number(width) || 0;
+  let h = Number(height) || 0;
+  if (!(w > 0 && h > 0)) {
+    const size = await identifySize(source);
+    w = size.width;
+    h = size.height;
+  }
+
+  if (Math.min(w, h) <= THUMB_SHORT_SIDE) {
+    coverThumbSkip.add(skipKey);
+    return null;
+  }
 
   const job = withThumbSlot(async () => {
     await fsp.mkdir(THUMB_DIR, { recursive: true });
-    await runProcess('magick', [source, '-thumbnail', `${size}x${size}^`, '-quality', '82', target]);
+    await runProcess('magick', [
+      source,
+      '-filter',
+      'Lanczos',
+      '-resize',
+      `${THUMB_SHORT_SIDE}x${THUMB_SHORT_SIDE}^`,
+      '-quality',
+      String(thumbQuality()),
+      target,
+    ]);
+    rememberThumb(indexKey, {
+      quality: thumbQuality(),
+      ext: 'avif',
+      rank: thumbRankOf(thumbQuality(), 'avif'),
+      file: path.basename(target),
+    });
+    mediaStatsCache.at = 0;
     return target;
   }).finally(() => state.coverThumbJobs.delete(jobKey));
 
@@ -5187,17 +5946,34 @@ async function ensureCoverThumbSize(pid, size) {
   return job;
 }
 
-/** 按目标宽度挑封面缩略图；都不够就直接给本地封面文件（avif / 原图）。 */
-async function pickCover(pid, wantWidth) {
-  for (const size of THUMB_SIZES) {
-    if (size < wantWidth) continue;
-    const got = await ensureCoverThumbSize(pid, size);
-    if (got) return { filePath: got, contentType: 'image/jpeg' };
+async function generateCoverThumb(pid, opts) {
+  try {
+    return await ensureCoverThumb(pid, opts);
+  } catch {
+    return null;
   }
+}
+
+/** 有缩略图就给现有最高质量那张；一张都没有时才现场生成。低档不在浏览时升级。 */
+async function pickCover(pid) {
+  const best = await bestThumb(`${pid}_cover`);
+  if (best) return { filePath: best.path, contentType: contentTypeOfPath(best.path) };
+
+  let got = null;
+  try {
+    got = await ensureCoverThumb(pid);
+  } catch {
+    /* 生成失败也走大图兜底 */
+  }
+  if (got) return { filePath: got, contentType: 'image/avif' };
 
   const resolved = resolveCover(pid);
-  if (resolved?.avifPath) return { filePath: resolved.avifPath, contentType: 'image/avif' };
-  if (resolved?.origPath) return { filePath: resolved.origPath, contentType: contentTypeOfPath(resolved.origPath) };
+  if (resolved?.avifPath && fs.existsSync(resolved.avifPath)) {
+    return { filePath: resolved.avifPath, contentType: 'image/avif' };
+  }
+  if (resolved?.origPath && fs.existsSync(resolved.origPath)) {
+    return { filePath: resolved.origPath, contentType: contentTypeOfPath(resolved.origPath) };
+  }
   return null;
 }
 
@@ -5287,12 +6063,13 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-function sendFile(res, filePath, contentType, cacheControl = 'no-cache') {
+function sendFile(res, filePath, contentType, cacheControl = 'no-cache', extraHeaders = null) {
   const stat = fs.statSync(filePath);
   res.writeHead(200, {
     'Content-Type': contentType,
     'Content-Length': stat.size,
     'Cache-Control': cacheControl,
+    ...extraHeaders,
   });
   fs.createReadStream(filePath).pipe(res);
 }
@@ -5347,13 +6124,78 @@ function serveVideo(req, res, url) {
   fs.createReadStream(filePath, { start, end }).pipe(res);
 }
 
-/** 动图封面（首帧）。编码时顺手生成，网格与视频 poster 都用它。 */
-function serveUgoiraPoster(res, url) {
+/**
+ * 抽动图首帧当封面。
+ *
+ * 首帧原本**只在编码那一刻**生成（`encodeUgoira()` 里 ffmpeg `-frames:v 1`），
+ * 于是加这个特性之前编的老视频、或者海报被存储面板清过的那批，永久 404，
+ * 网格上一直挂着占位图。这里按需补：mp4 在、海报不在就现场抽一帧并落盘。
+ *
+ * 并发用 `state.thumbJobs` 去重 —— 卡片和视频 poster 会同时要这张图。
+ */
+
+// ffmpeg 路径探测要跑子进程，按「配置值」缓存：批量补 173 张海报不该探测 173 次。
+// 配置面板改路径后配置值变了，下次自然重探。
+let ffmpegPathCache = { configured: null, path: '' };
+
+async function ugoiraFfmpegPath() {
+  const configured = String(state.config?.video?.ffmpegPath ?? '');
+  if (ffmpegPathCache.configured === configured && ffmpegPathCache.path) return ffmpegPathCache.path;
+  const { path: found } = await resolveFfmpeg(configured);
+  ffmpegPathCache = { configured, path: found };
+  return found;
+}
+
+async function ensureUgoiraPoster(pid) {
+  const key = String(pid);
+  if (!/^\d+$/.test(key)) return null;
+
+  const target = ugoiraPosterPath(key);
+  if (fs.existsSync(target)) return target;
+  if (!fs.existsSync(ugoiraVideoPath(key))) return null;
+
+  const jobKey = `poster:${key}`;
+  const inFlight = state.thumbJobs.get(jobKey);
+  if (inFlight) return inFlight;
+
+  const job = withThumbSlot(async () => {
+    // 排队期间可能已经被别的请求补上了
+    if (fs.existsSync(target)) return target;
+    const ffmpegPath = await ugoiraFfmpegPath();
+    await fsp.mkdir(THUMB_DIR, { recursive: true });
+    // 参数与编码时那一次保持一致，两处产物才不会有画质差异
+    await runProcess(ffmpegPath, [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      ugoiraVideoPath(key),
+      '-frames:v',
+      '1',
+      '-q:v',
+      '4',
+      target,
+    ]);
+    return fs.existsSync(target) ? target : null;
+  })
+    .catch(() => null)
+    .finally(() => state.thumbJobs.delete(jobKey));
+
+  state.thumbJobs.set(jobKey, job);
+  return job;
+}
+
+/**
+ * 动图封面（首帧）。编码时顺手生成过就直接发；没有的话现场抽一帧再发，
+ * 老视频不必重新编码一遍。
+ */
+async function serveUgoiraPoster(res, url) {
   const pid = url.split('?')[0].split('/').pop();
   if (!/^\d+$/.test(pid ?? '')) return sendJson(res, 400, { error: 'pid 不合法' });
 
-  const filePath = ugoiraPosterPath(pid);
-  if (!fs.existsSync(filePath)) return sendJson(res, 404, { error: '还没有封面' });
+  const filePath = await ensureUgoiraPoster(pid);
+  if (!filePath) return sendJson(res, 404, { error: '还没有封面' });
   return sendFile(res, filePath, 'image/jpeg', 'public, max-age=604800');
 }
 
@@ -5431,6 +6273,17 @@ async function ensureNovel(pid) {
 /** 抓过但确实没有简介的作品（作者没写）。只在内存里记，重启后重新确认一轮。 */
 const descEmpty = new Set();
 
+/**
+ * 上次抓简介失败的作品：pid → { at, message }。同样只在内存里。
+ *
+ * 只用来把「还没获取」和「抓失败了」分开显示；界面上那句失败原因就来自它。
+ * 失败**不进** `descEmpty` —— 那是「确定没有」，混进去就再也不会重试了。
+ */
+const descFailed = new Map();
+
+/** 失败后多久内不再自动重抓（用户点刷新不受这个限制）。 */
+const DESC_RETRY_AFTER_MS = 30 * 1000;
+
 /** 这条记录算不算「简介已经有着落」：有内容，或者已经确认过确实没有。 */
 function hasDescription(pid, record) {
   if (record?.description) return true;
@@ -5447,6 +6300,28 @@ function hasDescription(pid, record) {
  */
 function cleanDescription(raw) {
   return htmlToText(raw);
+}
+
+/**
+ * 从详情响应里取简介文本。
+ *
+ * pixiv 上「简介」写 `description`、caption 写 `illustComment`，两者常常一个空一个满。
+ * **必须用 `||` 回退**：`??` 只挡 null / undefined，`illustComment` 是空字符串时
+ * 根本不会去看 `description` —— 这就是「网站上有简介、本地说没有」的根因。
+ */
+function descriptionTextOf(body) {
+  return cleanDescription(body?.illustComment || body?.description || '');
+}
+
+/**
+ * 这个响应算不算「有效」。
+ *
+ * 只有有效响应才能得出「确定没有简介」这个结论；`{}`、`{ error: true }` 这类
+ * 一律当失败，让它停在「还没获取」，下次还能重试。
+ */
+function isDescriptionPayload(body) {
+  if (!body || typeof body !== 'object' || body.error) return false;
+  return 'illustComment' in body || 'description' in body;
 }
 
 /**
@@ -5486,15 +6361,29 @@ async function ensureDescription(pid, { fast = true } = {}) {
 
   const job = (async () => {
     // fast：用户正在看这一条（走快速车道）；批量补简介传 false，老实排队
-    const body = await state.client.ajax(`/ajax/illust/${key}`, { lang: 'zh' }, { fast });
-    const text = cleanDescription(body.illustComment ?? body.description ?? '');
+    let body;
+    try {
+      body = await state.client.ajax(`/ajax/illust/${key}`, { lang: 'zh' }, { fast });
+    } catch (err) {
+      descFailed.set(key, { at: Date.now(), message: err?.message ?? String(err) });
+      throw err;
+    }
 
+    // 响应不完整：当失败处理，**不写 descEmpty**，下次还能重试
+    if (!isDescriptionPayload(body)) {
+      const message = '详情接口返回的数据不完整';
+      descFailed.set(key, { at: Date.now(), message });
+      throw new Error(message);
+    }
+    descFailed.delete(key);
+
+    const text = descriptionTextOf(body);
     if (text) {
       record.description = text;
       // 简介是抓来的，不是用户输入：只写这一条，不重写整份
       saveArtworkFields(record);
     } else {
-      // 空简介也是结论：记下来，别在每轮「全部下载」里反复请求同一个作品
+      // 空简介也是结论 —— 但只在「响应有效」时才敢这么下结论
       descEmpty.add(key);
     }
 
@@ -5586,17 +6475,32 @@ async function runDescriptionJob(pids) {
  *
  * 现在立刻回 pending，后台去抓；前端过一秒再来问一次。抓到的那一秒里
  * 界面本来就是空的，等一个来回和等一秒，观感没差别，但连接不堵了。
+ *
+ * 返回的 `state` 才是界面该信的东西（2026-12-07 起）：
+ *   · `have`    —— 有简介
+ *   · `empty`   —— 确定没有（响应有效、两个字段都空；小说与失效作品也归这里）
+ *   · `pending` —— 正在抓
+ *   · `error`   —— 上次抓失败了，`message` 里带原因
+ * `pending: true/false` 保留着，给还没跟着改的旧前端用。
  */
 function descriptionNow(pid) {
   const key = String(pid);
   const record = state.byPid.get(key);
-  if (!record) return { pid: key, description: '', pending: false };
+  if (!record) return { pid: key, state: 'error', description: '', pending: false, message: '没有这件作品' };
 
-  if (record.description) return { pid: key, description: record.description, pending: false };
-  // 确认过没有简介，或者压根不适用（小说、已失效）
-  if (descEmpty.has(key)) return { pid: key, description: '', pending: false };
+  if (record.description) {
+    return { pid: key, state: 'have', description: record.description, pending: false };
+  }
+  if (descEmpty.has(key)) return { pid: key, state: 'empty', description: '', pending: false };
   if (record.type === 'novel' || record.status === 'unavailable') {
-    return { pid: key, description: '', pending: false };
+    return { pid: key, state: 'empty', description: '', pending: false };
+  }
+
+  // 刚失败过的：直接照实回报，别把刚到手的错误立刻又抹成 pending；
+  // 过了 30 秒说明网络状况可能变了，允许再试一次。
+  const failed = descFailed.get(key);
+  if (failed && Date.now() - failed.at < DESC_RETRY_AFTER_MS) {
+    return { pid: key, state: 'error', description: '', pending: false, message: failed.message };
   }
 
   // 已经在抓了就共用那一次请求：descJobs 里有就直接回 pending
@@ -5605,7 +6509,205 @@ function descriptionNow(pid) {
       console.warn(`[简介] ${key} 抓取失败：${err.message}`);
     });
   }
-  return { pid: key, description: '', pending: true };
+  return { pid: key, state: 'pending', description: '', pending: true };
+}
+
+/**
+ * 强制重取一次简介（详情页那个刷新按钮）。
+ *
+ * 清掉「确定没有」和「上次失败」两个记忆，直接向 pixiv 要一次 —— 不走 descJobs，
+ * 那个可能正是上一轮卡住的那次。
+ *
+ * 三条保证（用户明确要求的）：
+ *   · 拿到**非空且有效**的简介 → 写库，回 have；
+ *   · 站点上确实空了：本地有就**保留旧文本**（回 have 带一句 note），本地也没有才记 empty；
+ *   · 报错 / 响应无效 → 回 error，**本地简介一个字都不动**。
+ */
+async function refreshDescription(pid) {
+  const key = String(pid);
+  const record = state.byPid.get(key);
+  if (!record) return { state: 'error', description: '', message: '没有这件作品' };
+  if (record.type === 'novel') {
+    // 小说的简介随列表入库，这里没有可重取的东西
+    return record.description
+      ? { state: 'have', description: record.description }
+      : { state: 'empty', description: '' };
+  }
+
+  descEmpty.delete(key);
+  descFailed.delete(key);
+
+  let body;
+  try {
+    body = await state.client.ajax(`/ajax/illust/${key}`, { lang: 'zh' }, { fast: true });
+  } catch (err) {
+    const message = err?.message ?? String(err);
+    descFailed.set(key, { at: Date.now(), message });
+    return { state: 'error', description: '', message };
+  }
+
+  if (!isDescriptionPayload(body)) {
+    const message = '详情接口返回的数据不完整';
+    descFailed.set(key, { at: Date.now(), message });
+    return { state: 'error', description: '', message };
+  }
+
+  const text = descriptionTextOf(body);
+  if (text) {
+    record.description = text;
+    saveArtworkFields(record);
+    return { state: 'have', description: text };
+  }
+
+  if (record.description) {
+    // 站点上把简介删了/换成占位符：本地这份留着，别拿空值盖掉
+    return {
+      state: 'have',
+      description: record.description,
+      note: '站点上已经看不到这段简介了，保留的是本地已有版本',
+    };
+  }
+
+  descEmpty.add(key);
+  return { state: 'empty', description: '' };
+}
+
+/* ── 作者头像：缓存、失败清单、批量补齐 ─────────────────────
+ * 头像存 `.cache/thumbs/avatar-<uid>.jpg`，浏览时按需拉，永久复用。
+ *
+ * `artists.avatar` 这一列在库里一直是空的（关注接口没往下存地址），所以头像只能
+ * 逐位问 `/ajax/user/{uid}` 拿 imageBig 再下那张小图 —— 批量补齐也走这条路。
+ */
+
+/* 注销 / 查无此人的作者永远拿不到头像，全库几千位里这类不少；不记的话每点一次
+ * 「补齐作者头像」都要把它们重新问一遍。记的是 uid → { at, reason }；
+ * 浏览时 ensureAvatar 也先看它，命中就只给占位。想重试就删掉 data/avatar-missing.json。 */
+const AVATAR_MISSING_PATH = path.join(ROOT, 'data', 'avatar-missing.json');
+const avatarMissing = new Map();
+let avatarMissingWriteChain = Promise.resolve();
+
+async function loadAvatarMissing() {
+  try {
+    const parsed = JSON.parse(await fsp.readFile(AVATAR_MISSING_PATH, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    for (const [uid, info] of Object.entries(parsed)) {
+      if (!/^\d+$/.test(uid)) continue;
+      avatarMissing.set(uid, { at: String(info?.at ?? ''), reason: String(info?.reason ?? '') });
+    }
+  } catch {
+    /* 没有这份文件就是还没失败过 */
+  }
+}
+
+/** 写清单：一条串行链，两次改动挨得再近也不会交叉写坏。 */
+function saveAvatarMissing() {
+  const payload = {};
+  for (const [uid, info] of avatarMissing) payload[uid] = info;
+  const run = avatarMissingWriteChain.then(async () => {
+    await fsp.mkdir(path.dirname(AVATAR_MISSING_PATH), { recursive: true });
+    const tmp = `${AVATAR_MISSING_PATH}.tmp`;
+    await fsp.writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    await fsp.rename(tmp, AVATAR_MISSING_PATH);
+  });
+  avatarMissingWriteChain = run.catch(() => {});
+  return run;
+}
+
+function markAvatarMissing(uid, reason) {
+  const key = String(uid);
+  if (avatarMissing.has(key)) return;
+  avatarMissing.set(key, { at: new Date().toISOString(), reason: String(reason ?? '') });
+  void saveAvatarMissing().catch(() => {});
+}
+
+function clearAvatarMissing(uid) {
+  if (!avatarMissing.delete(String(uid))) return;
+  void saveAvatarMissing().catch(() => {});
+}
+
+/** 「这位作者没了」：注销 / 查无此人。私密、限速、网络错误都不算 —— 那种下次还要试。 */
+function isGoneUser(err) {
+  if (!err) return false;
+  if (Number(err.status) === 404) return true;
+  return /not found|不存在|見つかりません|削除され/i.test(String(err.message ?? ''));
+}
+
+/** 「全部作者」：作者索引 ∪ 库里有作品的作者（索引偶尔漏一两位，两边合起来才不漏）。 */
+function allArtistIds() {
+  const ids = new Set();
+  for (const id of state.artists.keys()) {
+    if (id !== '0') ids.add(String(id));
+  }
+  for (const record of state.byPid.values()) {
+    const id = String(record.author_id ?? '').trim();
+    if (id && id !== '0') ids.add(id);
+  }
+  return [...ids];
+}
+
+/** 补齐作者头像的目标：还没缓存、也没被记进失败清单的作者。 */
+function avatarTargets() {
+  return allArtistIds().filter((id) => !avatarPathOf(id) && !avatarMissing.has(id));
+}
+
+/** 头像缺口：作者总数 − 已有 − 已记失败，和「补齐作者头像」的目标同一口径。 */
+async function avatarStatus() {
+  const cachedSet = new Set();
+  try {
+    for (const name of await fsp.readdir(THUMB_DIR)) {
+      const match = name.match(/^avatar-(\d+)\.jpg$/);
+      if (match) cachedSet.add(match[1]);
+    }
+  } catch {
+    /* 目录还没建 */
+  }
+  const ids = allArtistIds();
+  let cached = 0;
+  let failed = 0;
+  for (const id of ids) {
+    if (cachedSet.has(id)) cached += 1;
+    else if (avatarMissing.has(id)) failed += 1;
+  }
+  return {
+    authors: ids.length,
+    cached,
+    failed,
+    missing: Math.max(0, ids.length - cached - failed),
+  };
+}
+
+/**
+ * 只取头像：写 `.thumbs/avatar-{uid}.jpg`，不碰作者资料（批量补齐用）。
+ *
+ * 和 ensureAvatar 只差一条：**不带 full=1**。用户定的口径是「补齐头像 = 只补头像」，
+ * 简介和联系方式归「抓取作者信息」那颗按钮，别在这里顺手改库。
+ * 返回落盘路径；这个作者压根没有头像（地址为空）时返回 null。
+ */
+async function fetchAvatarFile(uid, { fast = false } = {}) {
+  const key = String(uid);
+  if (!/^\d+$/.test(key)) return null;
+
+  const body = await state.client.ajax(`/ajax/user/${key}`, { lang: 'zh' }, { fast });
+  const url = body?.imageBig ?? body?.image;
+  if (!url) return null;
+
+  const res = await state.imageLimiter.run(
+    () =>
+      httpsGetWithRetry(url, {
+        proxy: state.config?.proxy,
+        binary: true,
+        timeoutMs: 30000,
+        headers: { Referer: 'https://www.pixiv.net/', 'User-Agent': 'Mozilla/5.0' },
+      }),
+    { fast },
+  );
+  if (res.status !== 200) return null;
+
+  await fsp.mkdir(THUMB_DIR, { recursive: true });
+  const target = path.join(THUMB_DIR, `avatar-${key}.jpg`);
+  await fsp.writeFile(target, res.buffer);
+  clearAvatarMissing(key);
+  return target;
 }
 
 /** 作者头像：按需拉一次，存到 .thumbs/avatar-{uid}.jpg 永久复用。 */
@@ -5654,6 +6756,9 @@ async function ensureAvatar(uid) {
   const known = state.artists.get(key);
   // 头像有、资料也抓过：直接给。头像有但资料空着时仍要问一次接口 —— 只补资料，不重下图。
   if (cached && (!known || known.profile_at)) return cached;
+  // 上次已经确认这人没有头像（注销 / 查无此人）：只给占位，别再一遍遍问。
+  // 想重试就删掉 data/avatar-missing.json。
+  if (!cached && avatarMissing.has(key)) return null;
 
   const target = path.join(THUMB_DIR, `avatar-${key}.jpg`);
 
@@ -5689,6 +6794,8 @@ async function ensureAvatar(uid) {
 
     await fsp.mkdir(THUMB_DIR, { recursive: true });
     await fsp.writeFile(target, res.buffer);
+    // 浏览时抓到了，说明之前记的「没头像」不作数了
+    clearAvatarMissing(key);
     return target;
   }).finally(() => state.thumbJobs.delete(jobKey));
 
@@ -5697,7 +6804,7 @@ async function ensureAvatar(uid) {
 }
 
 /** 拿不到头像时给个灰色人形占位，避免列表里出现破图。 */
-function serveFallbackAvatar(res, { noStore = false } = {}) {
+function serveFallbackAvatar(res, { noStore = false, headers = null } = {}) {
   const svg =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' +
     '<rect width="64" height="64" fill="#2b3038"/>' +
@@ -5708,6 +6815,7 @@ function serveFallbackAvatar(res, { noStore = false } = {}) {
   res.writeHead(200, {
     'Content-Type': 'image/svg+xml',
     'Cache-Control': noStore ? 'no-store' : 'public, max-age=3600',
+    ...headers,
   });
   res.end(svg);
 }
@@ -6037,16 +7145,41 @@ async function handleApi(req, res, url) {
     // 命中缓存就立刻给。侧栏一屏可能有二十个作者，每个都同步等 pixiv 的话，
     // 浏览器的 6 个连接会被这串慢请求占满，连本地已缓存的图都挤不进来。
     const cached = avatarPathOf(uid);
-    if (cached) return sendFile(res, cached, 'image/jpeg', 'public, max-age=86400');
+    if (cached) return sendFile(res, cached, 'image/jpeg', 'public, max-age=86400', { 'X-Avatar': 'ready' });
 
-    // 没缓存：先给占位，后台慢慢抓；下次渲染时自然就有了（占位响应不被缓存）
-    ensureAvatar(uid).catch(() => {});
-    return serveFallbackAvatar(res, { noStore: true });
+    // 没缓存：短暂等一会儿（≤2.5 秒），抓到了就直接发真图，省得前端先画个灰人再自己重试。
+    // 上限必须短 —— 浏览器同源连接只有 6 条，一屏二十个未缓存作者都占着等，
+    // 会把本地已缓存的图一起挤住（这正是当初改成「先占位、后台慢慢抓」的原因）。
+    // 并发请求共用 ensureAvatar 的 avatar:<uid> job，不会重复抓。
+    const ready = await Promise.race([
+      ensureAvatar(uid).catch(() => null),
+      sleep(AVATAR_WAIT_MS).then(() => null),
+    ]);
+    if (ready) return sendFile(res, ready, 'image/jpeg', 'public, max-age=86400', { 'X-Avatar': 'ready' });
+
+    // 超时：抓取还在后台跑。占位响应带 X-Avatar: pending，前端据此退避重试。
+    return serveFallbackAvatar(res, { noStore: true, headers: { 'X-Avatar': 'pending' } });
   }
 
   // 简介：按需从详情接口补一条
   if (url.startsWith('/api/description/')) {
-    const pid = url.replace(/^\/api\/description\//, '').split('?')[0];
+    const rest = url.replace(/^\/api\/description\//, '').split('?')[0];
+
+    // 刷新（POST）：清掉「确定没有 / 上次失败」，强制向 pixiv 重取一次。
+    // 必须排在下面的普通分支前面 —— 它也 startsWith 同一个前缀。
+    if (rest.endsWith('/refresh')) {
+      const pid = rest.slice(0, -'/refresh'.length);
+      if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
+      if (req.method !== 'POST') return sendJson(res, 405, { error: '刷新简介只接受 POST' });
+      const result = await refreshDescription(pid);
+      if (result.state === 'error') {
+        const message = result.message ?? '刷新失败';
+        return sendJson(res, 502, { pid, error: message, message, ...result });
+      }
+      return sendJson(res, 200, { pid, ...result });
+    }
+
+    const pid = rest;
     if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
     // 不等网络：命中就给，没命中就回 pending 然后后台抓
     return sendJson(res, 200, descriptionNow(pid));
@@ -6150,31 +7283,23 @@ async function handleApi(req, res, url) {
     }
   }
 
-  // 封面：小说用本地封面（压缩版 / 原图，带 w 时给缩略图），插画退回首图缩略图
+  // 封面：小说一律先给 512 缩略图，短边不足或没生成时自动回退本地封面；
+  // 插画退回首图缩略图。旧的 ?w= 参数继续接受但忽略。
   if (url.startsWith('/api/cover/')) {
     const pid = url.replace(/^\/api\/cover\//, '').split('?')[0];
     if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
 
     if (hasLocalCover(pid)) {
-      const wantWidth = Number(params.get('w') ?? 0) || 0;
-      if (wantWidth > 0) {
-        try {
-          const picked = await pickCover(pid, wantWidth);
-          if (picked) return sendFile(res, picked.filePath, picked.contentType, 'public, max-age=86400');
-        } catch (err) {
-          return sendJson(res, 500, { error: err.message });
-        }
-      }
-      const resolved = resolveCover(pid);
-      const full = resolved.avifPath ?? resolved.origPath;
       try {
-        return sendFile(res, full, contentTypeOfPath(full), 'public, max-age=86400');
-      } catch {
-        return sendJson(res, 404, { error: '没有封面' });
+        const picked = await pickCover(pid);
+        if (picked) return sendFile(res, picked.filePath, picked.contentType, 'public, max-age=86400');
+      } catch (err) {
+        return sendJson(res, 500, { error: err.message });
       }
+      return sendJson(res, 404, { error: '没有封面' });
     }
 
-    const picked = await pickThumb(pid, 0, 512);
+    const picked = await pickThumb(pid, 0);
     if (picked) return sendFile(res, picked.filePath, picked.contentType, 'public, max-age=86400');
     return sendJson(res, 404, { error: '没有封面' });
   }
@@ -6602,9 +7727,17 @@ async function handleApi(req, res, url) {
    * 跨站风险：服务只监听 127.0.0.1，且这是 application/json 的 POST（会触发预检），
    * 我们的响应不带 CORS 头，所以别处的网页发不过来。
    */
+  // 缩略图的缓存版本号（跟配置的质量走），前端启动时取一次
+  if (url === '/api/thumb-config' && req.method === 'GET') {
+    return sendJson(res, 200, { version: thumbUrlVersion(), quality: thumbQuality() });
+  }
+
   if (url === '/api/config' || url.startsWith('/api/config?')) {
     if (req.method !== 'POST') {
-      return sendJson(res, 200, { config: state.config, fields: configFieldsForClient() });
+      // telegram.* 存在 .secrets/telegram.json，读盘时补进返回体：
+      // 面板还是照同一份字段表渲染，不用为它单独写一套控件
+      const telegram = await loadTelegramSettings(ROOT);
+      return sendJson(res, 200, { config: { ...state.config, telegram }, fields: configFieldsForClient() });
     }
 
     const body = await readBody(req);
@@ -6623,6 +7756,7 @@ async function handleApi(req, res, url) {
     const touched = [];
     const livePacer = {};
     const liveGuard = {};
+    const telegramPatch = {};
 
     try {
       for (const [dotted, raw] of Object.entries(patch)) {
@@ -6630,6 +7764,14 @@ async function handleApi(req, res, url) {
         if (!field) return sendJson(res, 400, { error: `未知配置项：${dotted}` });
 
         const value = coerceConfigValue(field, raw);
+
+        // telegram.* 不落 config.json：token 属于密钥，只能待在自己的 .secrets 文件里
+        if (dotted.startsWith('telegram.')) {
+          telegramPatch[dotted.slice('telegram.'.length)] = value;
+          touched.push(field);
+          continue;
+        }
+
         configSet(next, dotted, value);
         touched.push(field);
 
@@ -6651,6 +7793,36 @@ async function handleApi(req, res, url) {
      * 原则是「改不动的才需要重启」——现在只剩 launch.port（要重新监听）。 */
     const applied = [];
     const touchedPaths = new Set(touched.map((field) => field.path));
+
+    // 分享：写完 .secrets 顺手探一次，直接告诉用户「通没通、频道能不能发」
+    if (Object.keys(telegramPatch).length > 0) {
+      const saved = await saveTelegramSettings(ROOT, telegramPatch);
+      state.config.telegram = saved;
+      applied.push('分享');
+
+      if (saved.enabled && saved.token) {
+        try {
+          const probe = await probeTelegram({
+            token: saved.token,
+            channel: saved.channel,
+            proxy: state.config.proxy,
+          });
+          if (probe.bot) applied.push(`已连通 ${probe.bot}`);
+          if (probe.chat) {
+            applied.push(probe.canPost === false
+              ? `频道「${probe.chat}」没有发帖权限`
+              : `频道「${probe.chat}」可发帖`);
+          } else if (probe.chatError) {
+            applied.push(`频道探测失败：${probe.chatError}`);
+          } else if (!saved.channel) {
+            applied.push('还没填频道');
+          }
+        } catch (err) {
+          // 探不通不影响保存：token 可能是刚建的、代理可能刚好断了
+          applied.push(`连通性检查失败：${err.description || err.message}`);
+        }
+      }
+    }
 
     if (Object.keys(livePacer).length > 0 && state.pacer) {
       state.pacer.applySettings(livePacer);
@@ -6684,8 +7856,10 @@ async function handleApi(req, res, url) {
 
     if (
       touchedPaths.has('download.avifQuality') ||
+      touchedPaths.has('download.thumbQuality') ||
       touchedPaths.has('download.keepOriginal')
     ) {
+      mediaStatsCache.at = 0;
       applied.push('下载');
     }
 
@@ -6742,6 +7916,75 @@ async function handleApi(req, res, url) {
 
     const { exists, data } = await readViewerSettings();
     return sendJson(res, 200, { exists, settings: publicSettings(data) });
+  }
+
+  /* 分享到 Telegram：同步等待上传完成再答。一次最多几十秒（十几页要转码 + 上传），
+   * 但比起挂一套任务队列，这样最简单，前端也只需要一个「正在上传」的提示。 */
+  if (url === '/api/telegram/share' && req.method === 'POST') {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      return sendJson(res, 400, { error: '请求体不是合法 JSON' });
+    }
+
+    const pid = String(body?.pid ?? '');
+    if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
+
+    const record = state.byPid?.get(pid) ?? findRecord(pid, body?.source ?? '');
+    if (!record) return sendJson(res, 404, { error: '找不到这条作品' });
+
+    const settings = await loadTelegramSettings(ROOT);
+    if (!settings.enabled) return sendJson(res, 400, { error: '分享还没启用：配置 → 分享' });
+
+    // 分享过就先拦一下：前端拿到 409 会提示「再点一次确认」，第二次带 force 过来。
+    // 判断放服务端而不是只放前端 —— 前端刷新一次状态就没了，库里的记录才是真的。
+    if (!body?.force) {
+      const last = lastShare(state.db, state.uid, pid);
+      if (last) {
+        return sendJson(res, 409, {
+          code: 'SHARED_BEFORE',
+          error: '这个作品之前分享过',
+          lastAt: last.at,
+          target: last.target,
+          sent: last.sent,
+          omitted: last.omitted,
+        });
+      }
+    }
+
+    try {
+      const result = await shareToTelegram({
+        record,
+        media: state.media,
+        settings,
+        proxy: state.config?.proxy ?? '',
+        // 1 基页码；不传 = 快速分享（前 10 页）
+        pages: Array.isArray(body?.pages) ? body.pages : undefined,
+      });
+
+      // 发成功了才记 —— 失败还留痕的话，下次会拦一个根本没发出去的作品
+      logShare(state.db, {
+        account: state.uid,
+        pid,
+        target: parseChannel(settings.channel),
+        pages: Array.isArray(body?.pages) ? body.pages : null,
+        sent: result.sent,
+        omitted: result.omitted,
+      });
+
+      const bits = [`已分享 ${result.sent} 页`];
+      if (result.omitted > 0) bits.push(`另有 ${result.omitted} 页未发`);
+      if (result.skipped > 0) bits.push(`${result.skipped} 页本地缺失已跳过`);
+      return sendJson(res, 200, {
+        ok: true,
+        ...result,
+        message: `${bits.join('，')}（Telegram）`,
+      });
+    } catch (err) {
+      console.error(`[telegram] 分享 ${pid} 失败：${err.description || err.message}`);
+      return sendJson(res, 502, { error: err.description || err.message });
+    }
   }
 
   if (url.startsWith('/api/state')) {
@@ -7206,7 +8449,7 @@ async function handleApi(req, res, url) {
     }
   }
 
-  /* ── 媒体维护：补原图 / 补压缩 / 清理原图 / 清理动图 zip / 清理未收藏 / 删除 ──
+  /* ── 媒体维护：补原图 / 补压缩 / 补缩略图 / 补作者头像 / 清理原图 / 清理动图 zip / 清理未收藏 / 删除 ──
    * 批量任务同一时间只允许一个，进度靠 /api/media/job 轮询。
    */
   if (url === '/api/media/job' && req.method === 'GET') {
@@ -7262,6 +8505,46 @@ async function handleApi(req, res, url) {
   if (url === '/api/media/covers' && req.method === 'POST') {
     try {
       const job = startMediaJob('covers');
+      return sendJson(res, 200, { ok: true, job });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  // 补齐缩略图：给已有本地文件、但还没生成新 AVIF 缩略图的页与小说封面补档，
+  // 动图那边补的是首帧海报（`<pid>_ugoira` 目标）
+  if (url === '/api/media/thumbs' && req.method === 'POST') {
+    try {
+      const targets = await thumbEntries();
+      if (targets.length === 0) return sendJson(res, 200, { ok: true, queued: 0 });
+      const job = startMediaJob('thumbs', targets);
+      return sendJson(res, 200, { ok: true, queued: targets.length, job });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  // 补齐作者头像：一位作者两条请求（问地址、下小图），抓不到的记进失败清单
+  if (url === '/api/media/avatars' && req.method === 'POST') {
+    try {
+      await state.guard.assertAllowed();
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+    try {
+      const targets = avatarTargets();
+      if (targets.length === 0) return sendJson(res, 200, { ok: true, queued: 0 });
+      const job = startMediaJob('avatars', targets);
+      return sendJson(res, 200, { ok: true, queued: targets.length, job });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  // 清理低质量版本：每个页面/封面只保留最高质量的主图与缩略图
+  if (url === '/api/media/cleanup-low-quality' && req.method === 'POST') {
+    try {
+      const job = startMediaJob('cleanup-low-quality');
       return sendJson(res, 200, { ok: true, job });
     } catch (err) {
       return sendJson(res, 409, { error: err.message });
@@ -8225,9 +9508,9 @@ async function serveImage(req, res, url, kind) {
   const page = Number(pageText);
 
   if (kind === 'thumb') {
-    const wantWidth = Number(searchParams(url).get('w') ?? 0) || 256;
+    // 只有一档 512；旧的 ?w= 参数继续接受但忽略
     try {
-      const picked = await pickThumb(pid, page, wantWidth);
+      const picked = await pickThumb(pid, page);
       if (!picked) return sendJson(res, 404, { error: '尚无原图' });
       return sendFile(res, picked.filePath, picked.contentType, 'public, max-age=604800');
     } catch (err) {
@@ -8320,7 +9603,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.startsWith('/api/video/')) return serveVideo(req, res, url);
-    if (url.startsWith('/api/ugoira/poster/')) return serveUgoiraPoster(res, url);
+    if (url.startsWith('/api/ugoira/poster/')) return await serveUgoiraPoster(res, url);
 
     if (url.startsWith('/api/')) {
       return await handleApi(req, res, url);
@@ -8372,6 +9655,11 @@ function findMediaFile(pid, page) {
   const safePage = Math.max(0, Number(page) || 0);
   if (!safePid) return null;
 
+  const resolved = state.media?.resolve(safePid, safePage);
+  if (resolved?.avifPath) return { filePath: resolved.avifPath, kind: 'compressed' };
+  if (resolved?.origPath) return { filePath: resolved.origPath, kind: 'original' };
+
+  // 兜底：索引没记到的老文件
   const avif = path.join(IMAGES_DIR, `${safePid}_p${safePage}.avif`);
   if (fs.existsSync(avif)) return { filePath: avif, kind: 'compressed' };
 
@@ -8922,6 +10210,7 @@ async function main() {
   await loadRecords();
   await loadArtistsIntoState();
   await loadFollowsIntoState();
+  await loadAvatarMissing();
   await refreshIndex();
 
   // 索引里记着每一页原图的字节数（老版本就有），把它们灌进库。

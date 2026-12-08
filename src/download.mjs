@@ -285,7 +285,7 @@ async function downloadOneInner(client, record, ctx) {
     const url = pages[index]?.urls?.original;
     if (!url) continue;
 
-    const target = path.join(outDir, `${record.pid}_p${index}.avif`);
+    const target = path.join(outDir, `${record.pid}_p${index}_q${quality}.avif`);
     if (await fileExists(target)) {
       result.skipped += 1;
       continue;
@@ -513,7 +513,7 @@ async function downloadSinglePageInner(client, options) {
   const url = pages[page].urls?.original;
   if (!url) throw new DownloadError(`第 ${page} 页没有原图地址`);
 
-  const target = path.join(outDir, `${pid}_p${page}.avif`);
+  const target = path.join(outDir, `${pid}_p${page}_q${quality}.avif`);
   const tempFile = path.join(tmpDir, `${pid}_p${page}.${extensionOf(url)}`);
 
   const res = await imageLimiter.run(
@@ -540,6 +540,8 @@ async function downloadSinglePageInner(client, options) {
         srcFile: tempFile,
         target,
         quality,
+        width: pages[page].width,
+        height: pages[page].height,
         onProgress: (ratio) =>
           onBytes?.({
             pid: String(pid),

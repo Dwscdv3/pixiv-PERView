@@ -25,11 +25,13 @@
  *   · 指数分布下 q95 = λ⁻¹·ln20，取 λ = ln2 / 中位间隔，即 4.32 × 中位间隔；
  *   · 起算点是这位作者**最新一件作品的发布时间**，不是上次抓取的时间；
  *   · 评分 ≤ 7 的作者再乘 1.5^(8−score) —— 分越低查得越少，8 分正好是 1 倍；
+ *     **未评分按 5 分算**（2026-12-07 改）：没打分当兴趣不大，系数 1.5³ = 3.375；
  *   · 比一天还频繁的作者不按小时排：周期夹到 1 天，并在 1～1.5 天之间随机；
  *   · 其余作者到点再做一次小抖动（±5%），否则几百个作者会在同一分钟一起出门。
  *
  * 作品太少（少于 4 件可解析的）时不估计分布，退回旧的分档表（periodDays），
- * 起算点仍然用最新作品时间。那张表本身已经按评分拉开差距，不再叠加惩罚。
+ * 起算点仍然用最新作品时间。那张表本身已经按评分拉开差距，不再叠加惩罚；
+ * 未评分在表里也是 5 分那一档（14 天），两边口径一致。
  *
  * 评分是**跨账号取最高**再算周期的：切账号不该让查的频率跟着抖。
  */
@@ -43,6 +45,7 @@ const PERIODS = [
   { min: 1, days: 90 },
 ];
 
+// 未评分归一成 5 分后必然命中 PERIODS 的 min:5 档（也是 14 天），这里只是防御性兜底
 const UNRATED_DAYS = 14;
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -65,9 +68,23 @@ const MAX_FLOOR_MS = 2 * DAY;
 /** 更早的 published 是失效作品的 1970 占位，不能当真实发布时间。 */
 const EARLIEST_MS = Date.parse('2000-01-01T00:00:00.000Z');
 
-/** 评分对应的天数。0 / 空 / 非法值都按「未评分」算。 */
+/** 未评分当作 5 分算：没打分 = 兴趣不大，但不像低分那样一罚到底。 */
+export const UNRATED_AS_SCORE = 5;
+
+/**
+ * 算周期时用的评分：未评分 / 0 / 非法值统一按 UNRATED_AS_SCORE 处理。
+ *
+ * 归一化只在算排期的地方做，**不要塞进 scorePenalty()** —— 那个是
+ * 「评分 → 惩罚系数」的纯函数，未评分在它那里仍然是「不罚」，自测直接断言它。
+ */
+export function effectiveScore(score) {
+  const value = Number(score);
+  return Number.isFinite(value) && value > 0 ? value : UNRATED_AS_SCORE;
+}
+
+/** 评分对应的天数。0 / 空 / 非法值都按「未评分」算（即 5 分那一档，14 天）。 */
 export function periodDays(score) {
-  const value = Number(score) || 0;
+  const value = effectiveScore(score);
   for (const item of PERIODS) {
     if (value >= item.min) return item.days;
   }
@@ -79,6 +96,9 @@ export function periodDays(score) {
  *
  * 系数是 1.5^(8 − score)：7 分 1.5 倍、6 分 2.25 倍、4 分约 5.1 倍、1 分约 17.1 倍。
  * 0 分表示「未评分」（评分 0 会被删掉），单独按 1 处理。
+ *
+ * 这里的「未评分不罚」是纯函数语义；排期里未评分会先被 effectiveScore()
+ * 归一成 5 分再传进来，所以实际系数是 3.375。改口径时改 effectiveScore()。
  */
 export function scorePenalty(score) {
   const value = Number(score);
@@ -114,6 +134,8 @@ export function nextCheckSchedule({
 } = {}) {
   const times = publishTimes(published);
   const latest = times.length > 0 ? times[times.length - 1] : 0;
+  // 未评分按 5 分算：主路径与兜底表用同一个分数，口径不分叉
+  const scoreUsed = effectiveScore(score);
 
   const gaps = [];
   for (let i = 1; i < times.length; i += 1) gaps.push(times[i] - times[i - 1]);
@@ -128,13 +150,13 @@ export function nextCheckSchedule({
     const sorted = [...recent].sort((a, b) => a - b);
     const mid = sorted.length >> 1;
     const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-    penalty = scorePenalty(score);
+    penalty = scorePenalty(scoreUsed);
     intervalMs = median * Q95_FACTOR * penalty;
     samples = recent.length;
     fallback = false;
   } else {
     penalty = 1;
-    intervalMs = periodDays(score) * DAY;
+    intervalMs = periodDays(scoreUsed) * DAY;
   }
 
   // 更新比一天还频繁的作者不按小时排：周期夹到 1 天，再随机延长 0～0.5 天，
@@ -159,6 +181,8 @@ export function nextCheckSchedule({
     penalty,
     samples,
     fallback,
+    // 实际参与计算的评分（未评分已归一成 5），排查「怎么排这么远」时看这个
+    scoreUsed,
   };
 }
 

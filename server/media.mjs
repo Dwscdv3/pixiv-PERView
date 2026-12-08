@@ -73,7 +73,7 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
   const origDir = path.join(imagesDir, 'orig');
   const indexPath = path.join(imagesDir, 'media.json');
 
-  /** key -> { ext?, quality?, origBytes?, avifBytes?, origAt?, avifAt? } */
+  /** key -> { ext?, avifVersions?: { "<质量>": { file, bytes?, at? } }, origBytes?, origAt? } */
   let files = {};
   let saveTimer = null;
 
@@ -88,12 +88,30 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     } catch {
       files = {};
     }
+    // 老索引一页只有一个 quality/avifBytes；迁移成质量版本表
+    for (const [key, entry] of Object.entries(files)) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (!entry.avifVersions) entry.avifVersions = {};
+      if (entry.quality != null || entry.avifBytes != null) {
+        const quality = String(entry.quality ?? LEGACY_QUALITY);
+        if (!entry.avifVersions[quality]) {
+          entry.avifVersions[quality] = {
+            file: `${key}.avif`,
+            bytes: entry.avifBytes ?? null,
+            at: entry.avifAt ?? null,
+          };
+        }
+      }
+      delete entry.quality;
+      delete entry.avifBytes;
+      delete entry.avifAt;
+    }
   }
 
   async function saveNow() {
     const tmp = `${indexPath}.tmp`;
     await fsp.mkdir(imagesDir, { recursive: true });
-    await fsp.writeFile(tmp, `${JSON.stringify({ version: 1, files }, null, 2)}\n`, 'utf8');
+    await fsp.writeFile(tmp, `${JSON.stringify({ version: 2, files }, null, 2)}\n`, 'utf8');
     await fsp.rename(tmp, indexPath);
   }
 
@@ -125,34 +143,49 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     }
     const sizes = await readSizes(imagesDir, names);
 
-    for (const name of names) {
-      const match = name.match(/^(\d+)_p(\d+)\.avif$/);
-      if (!match) continue;
-      // 0 字节 / 写到一半断掉的当没下载：以前只按文件名记账，半截文件会一直占着
-      // 「已下载」的位置，下载器也不会再补这一页。
-      if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
-      const key = keyOf(match[1], match[2]);
+    /** key -> { [quality]: { file, tagged } }；同质量优先带后缀的明确版本 */
+    const diskVersions = new Map();
+    const addAvifVersion = (key, quality, file, tagged) => {
+      const byQuality = diskVersions.get(key) ?? {};
+      const prev = byQuality[quality];
+      if (!prev || (!prev.tagged && tagged)) byQuality[quality] = { file, tagged };
+      diskVersions.set(key, byQuality);
       seen.add(key);
-      const entry = files[key] ?? {};
-      files[key] = { ...entry, quality: entry.quality ?? LEGACY_QUALITY };
-    }
+    };
 
-    // 小说封面：压缩版和旧版封面（以前只有 images/<pid>_cover.jpg，没有 orig 目录）
     for (const name of names) {
-      const compressed = name.match(/^(\d+)_cover\.avif$/);
-      if (compressed) {
+      let match = name.match(/^(\d+)_p(\d+)_q(\d+)\.avif$/);
+      if (match) {
         if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
-        const key = keyOf(compressed[1], 'cover');
-        seen.add(key);
-        files[key] = { ...(files[key] ?? {}), quality: files[key]?.quality ?? LEGACY_QUALITY };
+        addAvifVersion(keyOf(match[1], match[2]), Number(match[3]), name, true);
         continue;
       }
-      const legacy = name.match(/^(\d+)_cover\.(jpe?g|png|webp|gif)$/i);
-      if (legacy) {
+      match = name.match(/^(\d+)_p(\d+)\.avif$/);
+      if (match) {
+        // 0 字节 / 写到一半断掉的当没下载
         if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
-        const key = keyOf(legacy[1], 'cover');
+        addAvifVersion(keyOf(match[1], match[2]), LEGACY_QUALITY, name, false);
+        continue;
+      }
+      match = name.match(/^(\d+)_cover_q(\d+)\.avif$/);
+      if (match) {
+        if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
+        addAvifVersion(keyOf(match[1], 'cover'), Number(match[2]), name, true);
+        continue;
+      }
+      match = name.match(/^(\d+)_cover\.avif$/);
+      if (match) {
+        if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
+        addAvifVersion(keyOf(match[1], 'cover'), LEGACY_QUALITY, name, false);
+        continue;
+      }
+      // 旧版小说封面直接放在 images/ 下（<pid>_cover.jpg），当原图登记
+      match = name.match(/^(\d+)_cover\.(jpe?g|png|webp|gif)$/i);
+      if (match) {
+        if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
+        const key = keyOf(match[1], 'cover');
         seen.add(key);
-        files[key] = { ...(files[key] ?? {}), ext: legacy[2].toLowerCase() };
+        files[key] = { ...(files[key] ?? {}), ext: match[2].toLowerCase() };
       }
     }
 
@@ -200,6 +233,28 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
       files[key] = { ...(files[key] ?? {}) };
     }
 
+    // 用磁盘上的 AVIF 版本重建索引；同质量旧条目保留 bytes/at，只更新文件名
+    for (const [key, byQuality] of diskVersions) {
+      const entry = files[key] ?? {};
+      const versions = {};
+      for (const [quality, info] of Object.entries(byQuality)) {
+        versions[quality] = { ...(entry.avifVersions?.[quality] ?? {}), file: info.file };
+      }
+      entry.avifVersions = versions;
+      files[key] = entry;
+    }
+    for (const [key, entry] of Object.entries(files)) {
+      if (!diskVersions.has(key)) {
+        delete entry.avifVersions;
+        continue;
+      }
+      const byQuality = diskVersions.get(key);
+      for (const quality of Object.keys(entry.avifVersions ?? {})) {
+        if (!byQuality[quality]) delete entry.avifVersions[quality];
+      }
+      if (Object.keys(entry.avifVersions ?? {}).length === 0) delete entry.avifVersions;
+    }
+
     // 手动删过文件的条目要清掉，否则界面会显示一个不存在的版本
     for (const key of Object.keys(files)) {
       if (!seen.has(key)) delete files[key];
@@ -214,10 +269,28 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     const key = keyOf(pid, page);
     const entry = files[key] ?? null;
 
-    const avifPath = path.join(imagesDir, `${key}.avif`);
-    // 不只看存在：0 字节的空壳要当成没有，否则界面会端出一张碎图，
-    // 而索引那边已经把它算成「未下载」了，两边会对不上。
-    const hasCompressed = isUsableFile(avifPath);
+    const versions = [];
+    for (const [qualityText, version] of Object.entries(entry?.avifVersions ?? {})) {
+      const quality = Number(qualityText);
+      const fileName = version?.file ?? `${key}_q${qualityText}.avif`;
+      const candidate = path.join(imagesDir, fileName);
+      // 0 字节的空壳要当成没有，否则界面会端出一张碎图
+      if (!isUsableFile(candidate)) continue;
+      versions.push({
+        quality,
+        file: fileName,
+        path: candidate,
+        bytes: version?.bytes ?? null,
+        at: version?.at ?? null,
+      });
+    }
+    // 兜底：索引里没有、但磁盘还留着无后缀老文件
+    const legacyPath = path.join(imagesDir, `${key}.avif`);
+    if (!versions.some((item) => item.quality === LEGACY_QUALITY) && isUsableFile(legacyPath)) {
+      versions.push({ quality: LEGACY_QUALITY, file: `${key}.avif`, path: legacyPath, bytes: null, at: null });
+    }
+    versions.sort((a, b) => b.quality - a.quality);
+    const best = versions[0] ?? null;
 
     let origPath = null;
     if (entry?.ext) {
@@ -252,19 +325,24 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
 
     return {
       key,
-      hasCompressed,
+      hasCompressed: versions.length > 0,
       hasOriginal: Boolean(origPath),
-      avifPath: hasCompressed ? avifPath : null,
+      avifPath: best?.path ?? null,
+      avifQuality: best?.quality ?? null,
+      avifVersions: versions,
+      avifBytes: best?.bytes ?? null,
+      avifAt: best?.at ?? null,
+      // 兼容旧调用：quality/avifPath 都指最高质量那一档
+      quality: best?.quality ?? null,
       origPath,
       ext: origPath ? path.extname(origPath).slice(1).toLowerCase() : entry?.ext ?? null,
-      quality: entry?.quality ?? (hasCompressed ? LEGACY_QUALITY : null),
     };
   }
 
   /** 文件信息（体积、时间），只对存在的版本 stat。 */
   async function info(pid, page) {
     const resolved = resolve(pid, page);
-    const out = { ...resolved, origBytes: null, avifBytes: null, origAt: null, avifAt: null };
+    const out = { ...resolved, origBytes: null, avifBytes: null, origAt: null, avifAt: null, avifVersions: [] };
 
     if (resolved.origPath) {
       const st = await fsp.stat(resolved.origPath).catch(() => null);
@@ -273,13 +351,20 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
         out.origAt = st.mtimeMs;
       }
     }
-    if (resolved.avifPath) {
-      const st = await fsp.stat(resolved.avifPath).catch(() => null);
-      if (st) {
-        out.avifBytes = st.size;
-        out.avifAt = st.mtimeMs;
-      }
+    const versions = [];
+    for (const version of resolved.avifVersions) {
+      const st = await fsp.stat(version.path).catch(() => null);
+      versions.push({
+        quality: version.quality,
+        file: version.file,
+        bytes: st?.size ?? version.bytes ?? null,
+        at: st?.mtimeMs ?? version.at ?? null,
+      });
     }
+    out.avifVersions = versions;
+    const best = versions[0] ?? null;
+    out.avifBytes = best?.bytes ?? null;
+    out.avifAt = best?.at ?? null;
     return out;
   }
 
@@ -289,9 +374,25 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     save();
   }
 
-  function setCompressed(pid, page, { quality, bytes }) {
+  function setCompressed(pid, page, { quality, bytes, file }) {
     const key = keyOf(pid, page);
-    files[key] = { ...files[key], quality, avifBytes: bytes, avifAt: Date.now() };
+    const q = String(quality);
+    const name = file ?? `${key}_q${quality}.avif`;
+    const entry = files[key] ?? {};
+    entry.avifVersions = {
+      ...(entry.avifVersions ?? {}),
+      [q]: { file: name, bytes, at: Date.now() },
+    };
+    files[key] = entry;
+    save();
+  }
+
+  function removeCompressed(pid, page, quality) {
+    const key = keyOf(pid, page);
+    const entry = files[key];
+    if (!entry?.avifVersions) return;
+    delete entry.avifVersions[String(quality)];
+    if (Object.keys(entry.avifVersions).length === 0) delete entry.avifVersions;
     save();
   }
 
@@ -364,6 +465,7 @@ export function createMediaStore(imagesDir, { log = () => {} } = {}) {
     info,
     setOriginal,
     setCompressed,
+    removeCompressed,
     forget,
     flush: saveNow,
     has: (pid, page) => Boolean(files[keyOf(pid, page)]),

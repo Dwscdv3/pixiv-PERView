@@ -43,6 +43,7 @@ export const DEFAULT_CONFIG = {
   download: {
     dir: 'images',
     avifQuality: 50,
+    thumbQuality: 50,
     imageIntervalMs: 1000,
     keepOriginal: false,
   },
