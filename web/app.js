@@ -329,19 +329,21 @@ for (const id of [
   'tgModal', 'tgTitle', 'tgSub', 'tgClose', 'tgCount', 'tgMembers', 'tgHint',
   'tgSearch', 'tgCandidates', 'tgDissolve', 'tgCancel', 'tgSave',
   'tcModal', 'tcTitle', 'tcClose', 'tcLead', 'tcCancel', 'tcStart',
+  'shareModal', 'shareTitle', 'shareSub', 'shareClose', 'shareGrid', 'shareCount', 'shareHint',
+  'shareInput', 'shareCancel', 'shareGo', 'shareAll', 'shareFirst', 'shareClear',
   'btnFilter', 'filterPill', 'filterEnabled', 'filterBox', 'defaultFilter', 'filterSuggest',
   'grid', 'sentinel', 'guardBanner', 'guardText', 'guardResume',
   'pacerBanner', 'pacerText', 'pacerSkip',
   'dlSummary', 'dlBarDone', 'dlBarMiss', 'dlScope', 'dlQueueRows', 'dlQueueStats', 'dlMedia', 'dlMediaTotal',
   'dlAll', 'dlFirst', 'dlDesc', 'dlDescMeta', 'dlDescBar', 'dlDescFill', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
-  'dlBackfill', 'dlCompressAll', 'dlCovers', 'dlOrigSizes', 'dlOrigSizesWrap', 'dlMaintStatus', 'dlMaintActions', 'dlMaintStop',
+  'dlBackfill', 'dlCompressAll', 'dlCovers', 'dlThumbs', 'dlAvatars', 'dlOrigSizes', 'dlOrigSizesWrap', 'dlMaintStatus', 'dlMaintActions', 'dlMaintStop',
   'dlVerifyStatus',
   'dlEncodeRows', 'dlEncodeStats', 'dlEncodeActions', 'dlEncodeStop',
   'dlUgoiraAll',
   'viewPopover', 'optRatio', 'optWidth', 'optWidthVal', 'optShowOwnTags', 'optShowTags',
   'optShowRating', 'optAutoDownload', 'optOverlayInfo', 'optReset',
   'lightbox', 'lbStage', 'lbImage', 'lbVideo', 'lbEmpty', 'lbPages', 'lbPanel', 'lbPanelBody',
-  'lbClose', 'lbPrev', 'lbNext', 'lbCopy',
+  'lbClose', 'lbPrev', 'lbNext', 'lbCopy', 'lbShare',
   'reader', 'rdCover', 'rdCoverBox', 'rdTitle', 'rdAuthor', 'rdTags', 'rdLink', 'rdBody', 'rdClose', 'rdEdit',
   'bmModal', 'bmClose', 'bmSub', 'bmThumb', 'bmWorkTitle', 'bmWorkAuthor', 'bmTagInput', 'bmTagEntry',
   'bmCount', 'bmHint', 'bmWorkTags', 'bmTagSearch', 'bmMineTags', 'bmMineCount', 'bmFetch', 'bmRestrict',
@@ -869,7 +871,11 @@ const CTX_MENU_GROUPS = [
     { label: '复制作品信息', run: (record) => copyWorkInfo(record) },
     { label: '复制本地文件路径', run: (record, page) => copyLocalPath(record, page) },
   ],
-  [{ label: '在文件夹中显示', run: (record, page) => revealInFolder(record, page) }],
+  [
+    { label: '分享到 Telegram（前 10 页）', run: (record) => shareToTelegram(record) },
+    { label: '分享指定页…', run: (record) => openSharePicker(record) },
+    { label: '在文件夹中显示', run: (record, page) => revealInFolder(record, page) },
+  ],
 ];
 
 const ctx = { record: null, page: 0 };
@@ -892,6 +898,227 @@ async function copyWorkInfo(record) {
   const ok = await copyText(workInfoText(record));
   toast(ok ? '已复制作品信息' : '复制失败', ok ? 'ok' : 'warn');
 }
+
+// ---------- 分享到 Telegram ----------
+
+/** 上传是同步等的（服务器转码 + 上传），所以先挂一条长时效提示，出结果再换掉。 */
+const SHARE_PENDING_MS = 90000;
+
+function dismissToastByText(text) {
+  const el = [...(els.toast?.children ?? [])].find((node) => node.dataset.text === text);
+  if (el) dismissToast(el);
+}
+
+function shareLabel(record, pages) {
+  if (record.type === 'novel') return '小说';
+  if (record.type === 'ugoira') return '动图';
+  // 没指定页码时实际发的是前 10 页，别照着总页数报数
+  const count = pages ? pages.length : Math.min(Number(record.pages) || 1, SHARE_QUICK_PAGES);
+  return count > 1 ? `${count} 页` : '单张';
+}
+
+/** 记着「刚被拦过一次」：这段时间内再点同一作品就带 force 直接发。 */
+const SHARE_ARM_MS = 20000;
+let shareArm = { pid: '', until: 0 };
+
+function shareArmed(pid) {
+  return shareArm.pid === String(pid) && Date.now() < shareArm.until;
+}
+
+/** 分享时间说人话：刚刚 / 12 分钟前 / 3 小时前 / 12-06 23:41。 */
+function formatShareTime(ms) {
+  const at = Number(ms) || 0;
+  if (!at) return '之前';
+  const diff = Date.now() - at;
+  if (diff < 60000) return '刚刚';
+  if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
+  if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`;
+  const d = new Date(at);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/**
+ * 分享一条作品。返回是否真的发出去了 —— 被「分享过」拦下来时返回 false，
+ * 挑页弹窗据此决定要不要留着（不然用户得重新选一遍页）。
+ */
+async function shareToTelegram(record, pages) {
+  if (!record?.pid) return false;
+
+  const force = shareArmed(record.pid);
+  const pending = `正在分享到 Telegram…（${shareLabel(record, pages)}）`;
+  toast(pending, '', SHARE_PENDING_MS);
+
+  const payload = { pid: record.pid };
+  // 1 基页码；不发这个字段就是服务端的「前 10 页」
+  if (pages && pages.length > 0) payload.pages = pages;
+  if (force) payload.force = true;
+
+  try {
+    const data = await postJson('/api/telegram/share', payload);
+    dismissToastByText(pending);
+    toast(data.message || '已分享到 Telegram', 'ok');
+    shareArm = { pid: '', until: 0 };
+    return true;
+  } catch (err) {
+    dismissToastByText(pending);
+
+    if (err.status === 409 && err.data?.code === 'SHARED_BEFORE') {
+      shareArm = { pid: String(record.pid), until: Date.now() + SHARE_ARM_MS };
+      const when = formatShareTime(err.data.lastAt);
+      const where = err.data.target ? `到 ${err.data.target}` : '';
+      toast(`这个作品 ${when} 分享过${where}，再点一次确认`, 'warn');
+    } else {
+      toast(`分享失败：${err.message}`, 'warn');
+    }
+    return false;
+  }
+}
+
+/* ── 挑页弹窗 ───────────────────────────────────────────
+ * 页码一律 1 基（界面上「第 1 页」就是 1），跟参考项目 parsePageSelection 一致。 */
+
+const SHARE_QUICK_PAGES = 10;
+const shareState = { record: null, total: 0, selected: new Set() };
+
+/**
+ * `1,3,5-7` → 页码集合。
+ *
+ * 分隔符和范围写法照抄参考项目：ASCII/全角逗号、顿号、斜杠、空格都认，
+ * 范围超过 200 页直接丢掉（那是手滑写了 1-9999，不是真的要发）。
+ */
+function parsePageSelection(text, total) {
+  const picked = new Set();
+  for (const token of String(text ?? '').split(/[\s,，、/]+/)) {
+    if (!token) continue;
+
+    const single = /^(\d{1,4})$/.exec(token);
+    if (single) {
+      const page = Number(single[1]);
+      if (page >= 1 && page <= total) picked.add(page);
+      continue;
+    }
+
+    const range = /^(\d{1,4})-(\d{1,4})$/.exec(token);
+    if (!range) continue;
+    const from = Number(range[1]);
+    const to = Number(range[2]);
+    if (Math.abs(to - from) > 200) continue;
+    for (let i = Math.min(from, to); i <= Math.max(from, to); i++) {
+      if (i >= 1 && i <= total) picked.add(i);
+    }
+  }
+  return picked;
+}
+
+/** 页码集合 → `1-3,5` 这样的紧凑写法，方便人看也方便再编辑。 */
+function formatPageSelection(pages) {
+  const sorted = [...pages].sort((a, b) => a - b);
+  const out = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const start = sorted[i];
+    let end = start;
+    while (i + 1 < sorted.length && sorted[i + 1] === end + 1) end = sorted[++i];
+    out.push(start === end ? String(start) : `${start}-${end}`);
+  }
+  return out.join(',');
+}
+
+/** 只改勾选状态和计数，不动输入框 —— 边打字边回写会把光标弹到末尾。 */
+function paintShareSelection() {
+  for (const cell of els.shareGrid.querySelectorAll('.share-cell')) {
+    cell.classList.toggle('on', shareState.selected.has(Number(cell.dataset.page)));
+  }
+  els.shareCount.textContent = `${shareState.selected.size} / ${shareState.total}`;
+  els.shareGo.disabled = shareState.selected.size === 0;
+}
+
+function openSharePicker(record) {
+  if (!record?.pid) return;
+
+  const total = Math.max(1, Number(record.pages) || 1);
+  // 没有分页可挑的直接走快速分享：单页作品、小说、动图都不该弹一个只有一格的网格
+  if (record.type === 'novel' || record.type === 'ugoira' || total <= 1) {
+    shareToTelegram(record);
+    return;
+  }
+
+  shareState.record = record;
+  shareState.total = total;
+  shareState.selected = new Set(
+    Array.from({ length: Math.min(total, SHARE_QUICK_PAGES) }, (_, i) => i + 1),
+  );
+
+  els.shareSub.textContent =
+    `${record.title_trans || record.title || record.pid} · 共 ${total} 页`;
+  els.shareGrid.innerHTML = Array.from({ length: total }, (_, i) => {
+    const page = i + 1;
+    const src = `/api/thumb/${record.pid}/${i}?w=200&v=${record._thumbV ?? thumbUrlVersion}`;
+    return `<button type="button" class="share-cell" data-page="${page}" title="第 ${page} 页">` +
+      `<img loading="lazy" src="${src}" alt="">` +
+      `<span>${page}</span></button>`;
+  }).join('');
+
+  els.shareHint.hidden = true;
+  els.shareInput.value = formatPageSelection(shareState.selected);
+  paintShareSelection();
+  els.shareModal.hidden = false;
+}
+
+function closeSharePicker() {
+  els.shareModal.hidden = true;
+  shareState.record = null;
+}
+
+async function submitShare() {
+  const record = shareState.record;
+  if (!record || shareState.selected.size === 0) return;
+  const pages = [...shareState.selected].sort((a, b) => a - b);
+  // 被「分享过」拦下来时把弹窗留着：用户不用重新挑一遍页，再点一次即可
+  if (await shareToTelegram(record, pages)) closeSharePicker();
+}
+
+els.shareGrid.addEventListener('click', (event) => {
+  const cell = event.target.closest('.share-cell');
+  if (!cell) return;
+  const page = Number(cell.dataset.page);
+  if (shareState.selected.has(page)) shareState.selected.delete(page);
+  else shareState.selected.add(page);
+  els.shareInput.value = formatPageSelection(shareState.selected);
+  paintShareSelection();
+});
+
+els.shareInput.addEventListener('input', () => {
+  shareState.selected = parsePageSelection(els.shareInput.value, shareState.total);
+  paintShareSelection();
+});
+
+els.shareFirst.addEventListener('click', () => {
+  const take = Math.min(shareState.total, SHARE_QUICK_PAGES);
+  shareState.selected = new Set(Array.from({ length: take }, (_, i) => i + 1));
+  els.shareInput.value = formatPageSelection(shareState.selected);
+  paintShareSelection();
+});
+
+els.shareAll.addEventListener('click', () => {
+  shareState.selected = new Set(Array.from({ length: shareState.total }, (_, i) => i + 1));
+  els.shareInput.value = formatPageSelection(shareState.selected);
+  paintShareSelection();
+});
+
+els.shareClear.addEventListener('click', () => {
+  shareState.selected = new Set();
+  els.shareInput.value = '';
+  paintShareSelection();
+});
+
+els.shareClose.addEventListener('click', closeSharePicker);
+els.shareCancel.addEventListener('click', closeSharePicker);
+els.shareGo.addEventListener('click', submitShare);
+
+els.shareModal.addEventListener('click', (event) => {
+  if (event.target === els.shareModal) closeSharePicker();
+});
 
 async function copyLocalPath(record, page) {
   try {
@@ -1207,7 +1434,9 @@ function toggleFilter(dim, value) {
   // 展开时统一补刷（见 btnLeft 的点击处理）。
   // reloadAll → loadPage(true) 里已经强制重算页数账，这里不用再补一次
   reloadAll();
-  if (settings.leftOpen) loadSidePanel();
+  // 切来源 / 类型会让左栏整列重拉并回到顶部，把正在看的作者顶出视口 ——
+  // 拉回来之后把它滚回中间（列表里没有这个人就保持不动）
+  if (settings.leftOpen) loadSidePanel({ locateAuthor: true });
 }
 
 els.followedOnly.addEventListener('click', () => {
@@ -1342,8 +1571,12 @@ let sidePanelSeq = 0;
  * `silent` 用于「列表已经有一份、只是补刷」的场合（展开左栏时）：不清空、
  * 不跳回顶部，请求回来直接换数据重画。左栏收起期间我们不再跟着筛选去拉，
  * 所以展开时的那一次刷新用得上这个模式。
+ *
+ * `locateAuthor` 用于「切来源 / 类型」：整列重拉会回到顶部，把当前选中的作者
+ * 顶出视口，所以作者列表画完后把它滚回中间。**别挂到静默刷新上** ——
+ * 抓取完成后的补刷如果也定位，用户在别处浏览会被拽回来。
  */
-async function loadSidePanel({ silent = false } = {}) {
+async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
   const seq = ++sidePanelSeq;
   const panel = state.sidePanel;
 
@@ -1381,6 +1614,8 @@ async function loadSidePanel({ silent = false } = {}) {
       if (seq !== sidePanelSeq) return;
       state.authors = data.authors;
       renderAuthors();
+      // 定位放在并发保护之后，免得对着过期列表滚；找不到这一行（被新范围筛掉）就不动
+      if (locateAuthor && state.authorId) scrollSidebarToAuthor(state.authorId);
     } else {
       const include = settings.tagIncludeWork ? '&include=1' : '';
       // 冷门作品标签的门槛交给服务端过滤：传过去比自己拿回来再筛省一整段传输和解析
@@ -1475,6 +1710,89 @@ function authorRowHtml(a) {
     </div>`;
 }
 
+/**
+ * 作者头像：占位图自己换成真图。
+ *
+ * /api/avatar/ 没缓存时后端最多等 2.5 秒，超时先给灰色占位（`X-Avatar: pending`）。
+ * `<img>` 不会因为磁盘上的文件出现了就自己重取 —— 同一个 src 只会一直画那张占位，
+ * 要等虚拟列表把这一行重建才换。所以这里对还没就绪的头像做退避探测，
+ * 命中后把 src 换成带随机参数的同一地址（**必须换 URL**，否则浏览器直接用那张 no-store 的占位）。
+ *
+ * 探测用 HEAD：后端照常走「等一会儿再回答」的路径，所以每次最多占 2.5 秒连接。
+ * 一屏十几个作者会一起探测，用 3 个槽位排队，别把本地已缓存的图挤掉。
+ */
+const AVATAR_PROBE_DELAYS = [1500, 3000, 6000];
+const AVATAR_PROBE_LIMIT = 3;
+const avatarProbeState = { active: 0, waiting: [], ready: new Set(), pending: new Set() };
+
+function withAvatarProbeSlot(task) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      avatarProbeState.active += 1;
+      Promise.resolve()
+        .then(task)
+        .then(resolve, reject)
+        .finally(() => {
+          avatarProbeState.active -= 1;
+          const next = avatarProbeState.waiting.shift();
+          if (next) next();
+        });
+    };
+    if (avatarProbeState.active < AVATAR_PROBE_LIMIT) run();
+    else avatarProbeState.waiting.push(run);
+  });
+}
+
+function probePendingAvatar(img) {
+  const src = img.getAttribute('src');
+  if (!src || !src.startsWith('/api/avatar/')) return;
+  // 本会话已经确认是真图的，直接跳过：列表重建时它会命中 86400 的浏览器缓存
+  if (avatarProbeState.ready.has(src)) return;
+  // 同一个头像同时只追一条链，别让重建出来的新 img 又起一条
+  if (avatarProbeState.pending.has(src)) return;
+  avatarProbeState.pending.add(src);
+
+  const giveUp = () => avatarProbeState.pending.delete(src);
+
+  const attempt = (n) => {
+    if (!img.isConnected) return giveUp();
+    withAvatarProbeSlot(() => fetch(src, { cache: 'no-store', method: 'HEAD' }))
+      .then((res) => {
+        if (!img.isConnected) return giveUp();
+        if (res.headers.get('X-Avatar') === 'ready') {
+          avatarProbeState.pending.delete(src);
+          avatarProbeState.ready.add(src);
+          img.src = `${src}${src.includes('?') ? '&' : '?'}r=${Date.now().toString(36)}`;
+          return;
+        }
+        if (n + 1 >= AVATAR_PROBE_DELAYS.length) return giveUp();
+        setTimeout(() => attempt(n + 1), AVATAR_PROBE_DELAYS[n + 1]);
+      })
+      .catch(() => {
+        if (n + 1 >= AVATAR_PROBE_DELAYS.length) return giveUp();
+        setTimeout(() => attempt(n + 1), AVATAR_PROBE_DELAYS[n + 1]);
+      });
+  };
+
+  setTimeout(() => attempt(0), AVATAR_PROBE_DELAYS[0]);
+}
+
+/**
+ * 「补齐作者头像」跑完：页面上还画着灰色占位的头像重新探一遍。
+ *
+ * 探测链放弃过的 src 只是从 pending 里删掉、没进 ready，所以再调一次就会重新追；
+ * 已经拿到真图的那些跳过，不白花请求。
+ */
+function reprobeAvatars() {
+  for (const img of document.querySelectorAll('img.avatar, img.author-avatar, img.acct-avatar')) {
+    if (!img.isConnected) continue;
+    const src = img.getAttribute('src') ?? '';
+    if (!src.startsWith('/api/avatar/')) continue;
+    if (avatarProbeState.ready.has(src)) continue;
+    probePendingAvatar(img);
+  }
+}
+
 /** 找到高度区间包含 value 的项下标（prefix 长度 = 项数 + 1）。 */
 function findSlot(prefix, value) {
   if (value <= 0) return 0;
@@ -1560,6 +1878,9 @@ function paintSidebar(force = false) {
     box.dispatchEvent(new Event('scroll'));
     scheduleSidebarPaint();
   }
+
+  // 新画出来的头像里，还没拿到真图的那种自己会退避重追（见 probePendingAvatar）
+  for (const img of box.querySelectorAll('img.avatar')) probePendingAvatar(img);
 }
 
 function scheduleSidebarPaint() {
@@ -3080,6 +3401,9 @@ function paintGrid(force = false) {
   // 视口覆盖到的页就地拉，前后各一页缓冲；不用等前面的页全部搬完
   ensureGridPages(start * cols, Math.min(state.total, end * cols) - 1);
 
+  // ① 建行 / 同步内容。这里先不定位：新建行的高度还没量，按估值写的位置是猜的，
+  //    以前就是「按估值排一遍 → 量完 → 再排一遍」，同一帧里行要动两次。
+  //    统一放到 ③ 里只写一次。
   for (let i = start; i < end; i += 1) {
     let el = gridView.rows.get(i);
     if (!el) {
@@ -3088,7 +3412,6 @@ function paintGrid(force = false) {
     } else {
       syncGridRow(el, i);
     }
-    el.style.top = `${pad + prefix[i]}px`;
     if (el.parentNode !== els.grid) els.grid.appendChild(el);
   }
 
@@ -3102,10 +3425,9 @@ function paintGrid(force = false) {
     }
   }
 
-  els.grid.style.height = `${pad * 2 + prefix[rowCount] - gap}px`;
-  wrap.dispatchEvent(new Event('scroll'));
-
-  // 新挂上来的行量一下真实高度；还挂着占位卡的行先不量，免得把估值带歪
+  // ② 量高度。到这里为止本帧只做过 append，还没有任何新的写入，
+  //    所以这一轮读 offsetHeight 总共只会触发一次强制布局（以前是每行一次）。
+  //    还挂着占位卡的行先不量，免得把估值带歪。
   let measured = false;
   for (let i = start; i < end; i += 1) {
     if (gridView.heights.has(i)) continue;
@@ -3119,26 +3441,38 @@ function paintGrid(force = false) {
     }
   }
 
+  // ③ 行高有更新才重算前缀；然后用同一份前缀一次性写位置 + 总高度，不再派发 scroll。
+  //    以前是靠 dispatchEvent('scroll') 让监听器自己再排一帧，等于每帧画两遍。
+  let finalPrefix = prefix;
   if (measured) {
-    const next = new Array(rowCount + 1);
-    next[0] = 0;
+    finalPrefix = new Array(rowCount + 1);
+    finalPrefix[0] = 0;
     for (let i = 0; i < rowCount; i += 1) {
-      next[i + 1] = next[i] + (gridView.heights.get(i) ?? estimate) + gap;
+      finalPrefix[i + 1] = finalPrefix[i] + (gridView.heights.get(i) ?? estimate) + gap;
     }
-    els.grid.style.height = `${pad * 2 + next[rowCount] - gap}px`;
-    wrap.dispatchEvent(new Event('scroll'));
+  }
 
+  for (let i = start; i < end; i += 1) {
+    const el = gridView.rows.get(i);
+    if (el) el.style.transform = `translateY(${pad + finalPrefix[i]}px)`;
+  }
+  els.grid.style.height = `${pad * 2 + finalPrefix[rowCount] - gap}px`;
+
+  if (measured) {
     if (gridView.skipAnchor > 0) {
       // 刚换过布局：行都是新建的，别再按「行高差」去推 scrollTop
       gridView.skipAnchor -= 1;
     } else {
       // 平时滚动时，视口上方行高变准了就把锚点行拉回原来的屏幕位置
-      const delta = next[first] - prefix[first];
-      if (first > 0 && Math.abs(delta) > 0.5) wrap.scrollTop = scrollTop + delta;
+      const delta = finalPrefix[first] - prefix[first];
+      if (first > 0 && Math.abs(delta) > 0.5) {
+        wrap.scrollTop = scrollTop + delta;
+        // 只有真的动了 scrollTop 才需要补一帧：可见范围整体位移了，得按新位置重排。
+        // 没动就说明位置已经是准的，直接省掉这一帧。
+        gridView.lastRange = '';
+        scheduleGridPaint();
+      }
     }
-
-    gridView.lastRange = '';
-    scheduleGridPaint();
   }
 
   if (hoveredRecord) {
@@ -3193,26 +3527,50 @@ function ratioPadding(record) {
   if (settings.ratio === 'auto') {
     const w = Number(record.width);
     const h = Number(record.height);
-    if (w > 0 && h > 0) return (h / w) * 100;
+    if (w > 0 && h > 0) {
+      // 与缩略图的极端比例裁切保持一致：长边最多是短边的 2 倍，
+      // 否则 2:1 的缩略图放进 5:1 的卡片里会上下留边。
+      return Math.min(2, Math.max(0.5, h / w)) * 100;
+    }
     return 133.33;
   }
   const [a, b] = settings.ratio.split(':').map(Number);
   return (b / a) * 100;
 }
 
-function thumbUrl(record, page) {
-  // 按卡片显示宽度 × 像素密度请求，服务端选不小于该目标的最小级别
-  const target = Math.round(settings.cardWidth * (window.devicePixelRatio || 1));
-  // 重压过一版就带版本号：缩略图文件重新生成过，浏览器缓存必须绕开
-  const v = record._thumbV ? `&v=${record._thumbV}` : '';
-  return `/api/thumb/${record.pid}/${page}?w=${target}${v}`;
+/** 图片长宽比大于容器长宽比时，只有「高度撑满」才能铺满整个框。
+ *  方图放进 3:4 的框就属于这种（只看 width>height 会漏掉它）。 */
+function needsFitHeight(record) {
+  const w = Number(record.width), h = Number(record.height);
+  if (!(w > 0 && h > 0)) return false;
+  const frameAspect = 100 / ratioPadding(record); // padding-top 的逆运算，得到容器 w/h
+  return w / h > frameAspect;
 }
 
-/** 小说封面走本地缩略图（服务端从已下载的封面现压），不直接拉 600/原图。 */
+/** 缩略图只有一档（短边 512 AVIF）。前端仍按实际显示宽度 × DPR 带 w，
+ *  但服务端只回这一档；原图短边不足 640 时直接回退大图。
+ *  ?v= 只用来绕开浏览器缓存：服务端按配置的质量给版本号，重压后另加时间戳。 */
+let thumbUrlVersion = '512s';
+
+/** 启动 / 保存配置后取一次：缩略图文件名带质量，质量变了 URL 也要跟着换。 */
+async function loadThumbVersion() {
+  try {
+    const data = await api('/api/thumb-config');
+    if (data?.version) thumbUrlVersion = String(data.version);
+  } catch {
+    /* 服务没起来时沿用旧版本号，别把首屏卡住 */
+  }
+}
+
+function thumbUrl(record, page) {
+  const target = Math.round(settings.cardWidth * (window.devicePixelRatio || 1));
+  return `/api/thumb/${record.pid}/${page}?w=${target}&v=${record._thumbV ?? thumbUrlVersion}`;
+}
+
+/** 小说封面同样只有短边 512 一档，短边不足时服务端回退完整封面。 */
 function coverThumbUrl(record) {
   const target = Math.round(settings.cardWidth * (window.devicePixelRatio || 1));
-  const v = record._coverV ? `&v=${record._coverV}` : '';
-  return `/api/cover/${record.pid}?w=${target}${v}`;
+  return `/api/cover/${record.pid}?w=${target}&v=${record._coverV ?? thumbUrlVersion}`;
 }
 
 /** 把卡片里的缩略图从 data-src 切到真实 src。虚拟列表里卡片都在视口附近，直接加载。 */
@@ -3220,7 +3578,20 @@ function loadCardImage(card) {
   const img = card.querySelector('img[data-src]');
   if (!img) return;
 
-  img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
+  img.addEventListener(
+    'load',
+    () => {
+      // 拿不到列表宽高时，用图片实际比例和容器比例比一次，决定要不要高度撑满
+      const frame = img.closest('.frame');
+      if (frame && frame.clientHeight > 0) {
+        if (img.naturalWidth / img.naturalHeight > frame.clientWidth / frame.clientHeight) {
+          img.classList.add('fit-h');
+        }
+      }
+      img.classList.add('loaded');
+    },
+    { once: true },
+  );
   img.addEventListener(
     'error',
     () => {
@@ -3767,11 +4138,13 @@ function renderCardInner(card, record) {
       : '';  let frame;
   if (record.type === 'ugoira' && record.localUgoiraVideo) {
     // 编码好的动图用首帧当封面，比一块「动图已下载」的占位好认
-    frame = `<img data-src="/api/ugoira/poster/${record.pid}" alt="">`;
+    frame = `<div class="clip"><img data-src="/api/ugoira/poster/${record.pid}" alt=""></div>`;
   } else if (record.type === 'ugoira' && record.localUgoira) {
     frame = '<div class="placeholder"><span class="icon">🎞</span>动图待编码</div>';
   } else if (record.hasImage && downloadable) {
-    frame = `<img data-src="${thumbUrl(record, firstPage)}" alt="">`;
+    // 比容器更「宽」的图（含方图）改走高度撑满；列表数据没带宽高时由 loadCardImage 兜底
+    const fitH = needsFitHeight(record) ? ' class="fit-h"' : '';
+    frame = `<div class="clip"><img${fitH} data-src="${thumbUrl(record, firstPage)}" alt=""></div>`;
   } else if (isNovel && record.hasCover) {
     frame = `<img class="novel-cover" data-src="${coverThumbUrl(record)}" alt="">`;
   } else if (isNovel) {
@@ -4092,6 +4465,14 @@ async function refreshMediaStats(force = false) {
     const novelCoverBytes = stats.novels?.covers?.bytes ?? 0;
     const novelBytes = novelTextBytes + novelCoverBytes;
     const db = stats.database ?? {};
+    const quality = stats.quality ?? {};
+    const redundantMain = quality.redundantMain ?? { files: 0, bytes: 0 };
+    const redundantCover = quality.redundantCover ?? { files: 0, bytes: 0 };
+    const redundantThumbs = quality.redundantThumbs ?? { files: 0, bytes: 0 };
+    const redundantFiles =
+      (redundantMain.files ?? 0) + (redundantCover.files ?? 0) + (redundantThumbs.files ?? 0);
+    const redundantBytes =
+      (redundantMain.bytes ?? 0) + (redundantCover.bytes ?? 0) + (redundantThumbs.bytes ?? 0);
 
     /* 堆叠条：分段顺序和下面的行完全一致，颜色在各行行首再点一次。
      * 段宽用 flex 按字节数分，几十 MB 的小说会细成一条缝 —— 给个 2px 下限别让它消失。 */
@@ -4201,6 +4582,18 @@ async function refreshMediaStats(force = false) {
             ? ''
             : `压缩后占原图的 ${(still.ratio * 100).toFixed(1)}%，基于 ${still.ratioPages ?? 0} 页记录下来的原图大小`,
       }),
+      row({
+        name: '低质量旧版本',
+        files: num(redundantFiles),
+        size: formatBytes(redundantBytes),
+        dim: redundantFiles === 0,
+        act: clean(
+          'cleanup-low-quality',
+          '每个页面/封面只保留最高质量的主图与缩略图，删除更低版本；不会删唯一一份',
+          redundantFiles > 0,
+        ),
+        title: '同一页同时有多档质量时只有最高档会被显示；这里是可清理的旧档（主图 + 封面 + 缩略图）',
+      }),
       sub('动图', true),
       row({
         name: '原图',
@@ -4288,8 +4681,25 @@ async function refreshMediaStats(force = false) {
     els.dlMedia.innerHTML = lines.join('');
 
     // 缺口数字跟着「补齐」按钮走：它们才是那颗按钮要处理的对象
+    const upgradeCompress =
+      (quality.upgradeMain?.withOriginal ?? 0) + (quality.upgradeCover?.pages ?? 0);
+    const upgradeThumbs = quality.upgradeThumbs?.keys ?? 0;
     els.dlBackfill.textContent = `补齐原图 ${still.missingOriginals ?? 0}`;
-    els.dlCompressAll.textContent = `补齐压缩 ${still.missingCompressed ?? 0}`;
+    els.dlCompressAll.textContent = `补齐压缩 ${upgradeCompress}`;
+    els.dlCompressAll.title =
+      `把有原图、最高档低于目标质量的页和封面升到 q${quality.target ?? 50}；` +
+      `另有 ${quality.upgradeMain?.needsOriginal ?? 0} 页没有原图，需要先补原图`;
+    if (els.dlThumbs) els.dlThumbs.textContent = `补齐缩略图 ${upgradeThumbs}`;
+    if (els.dlAvatars) {
+      const avatars = stats.avatars ?? {};
+      els.dlAvatars.textContent = `补齐作者头像 ${avatars.missing ?? 0}`;
+      els.dlAvatars.title =
+        `给还没缓存头像的作者逐位抓一张小头像：共 ${avatars.authors ?? 0} 位作者，已有 ${avatars.cached ?? 0} 位。` +
+        '走普通请求节奏，随时可以停。' +
+        (avatars.failed
+          ? `\n已跳过 ${avatars.failed} 位抓不到头像的（注销 / 没有头像地址）；删掉 data/avatar-missing.json 可以重新试。`
+          : '');
+    }
     updateOrigSizesTitle();
   } catch {
     // 统计失败不影响下载面板本身
@@ -4344,12 +4754,15 @@ function renderVerifyState(v) {
   els.dlVerifyStatus.classList.toggle('bad', !running && broken > 0);
 }
 
-/** 右栏的媒体维护区块：补原图 / 补压缩 / 清原图 / 清动图包 / 清未收藏共用一条进度。 */
+/** 右栏的媒体维护区块：补原图 / 补压缩 / 补封面 / 补缩略图 / 补作者头像 / 清原图 / 清动图包 / 清未收藏共用一条进度。 */
 const MAINT_LABELS = {
   backfill: '补齐原图',
   compress: '补齐压缩',
   covers: '补齐封面',
+  thumbs: '补齐缩略图',
+  avatars: '补齐作者头像',
   cleanup: '清理原图',
+  'cleanup-low-quality': '清理低质量版本',
   'cleanup-ugoira': '清理动图包',
   'cleanup-unbookmarked': '清理未收藏',
   'backfill-orig-sizes': '补原图大小',
@@ -4394,6 +4807,8 @@ function renderMaintPanel(job) {
   els.dlBackfill.disabled = busy;
   els.dlCompressAll.disabled = busy;
   els.dlCovers.disabled = busy;
+  els.dlThumbs.disabled = busy;
+  if (els.dlAvatars) els.dlAvatars.disabled = busy;
   els.dlOrigSizes.disabled = busy;
   // 别的维护任务在跑时也保留这一颗的上次进度，不要被它们的进度覆盖掉
   if (job.kind === 'backfill-orig-sizes') lastOrigSizesJob = job;
@@ -4409,7 +4824,7 @@ function renderMaintPanel(job) {
   const bytesLabel =
     job.kind === 'backfill'
       ? '下载 '
-      : job.kind === 'covers'
+      : job.kind === 'covers' || job.kind === 'thumbs' || job.kind === 'avatars'
         ? '写入 '
         : job.kind === 'compress'
           ? '输出 '
@@ -4599,6 +5014,8 @@ async function pollQueue() {
       // 清理未收藏是整件作品删掉的：网格里那些封面已经没有文件了，
       // 重拉一遍让它们回到「未下载」的占位，别留一堆破图
       if (snapshot.mediaJob?.kind === 'cleanup-unbookmarked') reloadAll();
+      // 补齐作者头像跑完：还画着灰色占位的头像重新探一遍，不用整页刷新
+      if (snapshot.mediaJob?.kind === 'avatars') reprobeAvatars();
     }
     maintWasRunning = maintBusy;
 
@@ -5210,7 +5627,7 @@ els.dlDesc.addEventListener('click', async () => {
 });
 
 /**
- * 媒体维护任务：补齐原图 / 补齐压缩（按钮在「媒体维护」），
+ * 媒体维护任务：补齐原图 / 补齐压缩 / 补齐封面 / 补齐缩略图（按钮在「媒体维护」），
  * 清理原图 / 清理动图包 / 清理未收藏（按钮是「存储空间」每行行尾那枚图标）。
  *
  * 同一时间只跑一个，跑着的时候按钮全锁住，停止走「媒体维护」下面的「停止维护」——
@@ -5220,7 +5637,10 @@ const MAINT_ENDPOINTS = {
   backfill: '/api/media/backfill',
   compress: '/api/media/compress-all',
   covers: '/api/media/covers',
+  thumbs: '/api/media/thumbs',
+  avatars: '/api/media/avatars',
   cleanup: '/api/media/cleanup',
+  'cleanup-low-quality': '/api/media/cleanup-low-quality',
   'cleanup-ugoira': '/api/media/cleanup-ugoira',
   'cleanup-unbookmarked': '/api/media/cleanup-unbookmarked',
   'backfill-orig-sizes': '/api/media/backfill-orig-sizes',
@@ -5228,9 +5648,15 @@ const MAINT_ENDPOINTS = {
 
 const MAINT_CONFIRMS = {
   cleanup: '将删除所有「已有压缩版」的页的原图（压缩版保留），无法撤销。确定继续？',
+  'cleanup-low-quality':
+    '每个页面/封面只保留最高质量的主图与缩略图，删除更低质量的旧档；不会删除唯一一份。\n这些低档目前不会被显示，清理后要恢复只能重新压缩。确定继续？',
   compress: '把所有「有原图、没压缩」的页按配置画质压成 AVIF？压缩要占一段 CPU。',
   covers:
     '先向 pixiv 核对缺少封面文件的小说的封面地址，再按当前下载设置补齐（保留原图 / 压 AVIF）。\n会按图片限速慢慢跑，随时可以停。确定继续？',
+  thumbs:
+    '给所有已有本地文件的插画页和小说封面生成短边 512 的 AVIF 缩略图。\n' +
+    '原图短边 ≤640 的会跳过、直接看大图；生成成功会顺手删掉同页旧 JPEG 缩略图。\n' +
+    '会占一段 CPU，随时可以停。确定继续？',
   'cleanup-ugoira': '将删除所有「已经有视频」的动图 zip（视频保留，作品照样能看），无法撤销。确定继续？',
   'backfill-orig-sizes':
     '去 pixiv 逐页问「这张原图多大」？只发 HEAD 请求、不下载正文，按图片限速的节奏走，两万多页要跑很久。\n随时可以停，量到的会写进库，下次再点接着量剩下的。',
@@ -5247,9 +5673,25 @@ function unbookmarkedConfirm() {
   );
 }
 
+/** 补作者头像要跑一两个小时，确认框里把位数和大概时长说清楚（每位约 3 秒）。 */
+function avatarsConfirm() {
+  const info = lastMediaStats?.avatars ?? {};
+  const missing = Number(info.missing) || 0;
+  const hours = Math.max(1, Math.round((missing * 3) / 3600));
+  return (
+    `给 ${missing} 位还没有头像的作者逐位抓一张小头像（每位一次接口 + 一张小图）。\n` +
+    `按普通请求节奏大约要 ${hours} 小时，随时可以停，停下的下次接着补。` +
+    (info.failed ? `\n已经跳过 ${info.failed} 位抓不到的（注销 / 没有头像地址）。` : '')
+  );
+}
+
 async function startMaintenance(kind) {
   const confirmText =
-    kind === 'cleanup-unbookmarked' ? unbookmarkedConfirm() : MAINT_CONFIRMS[kind];
+    kind === 'cleanup-unbookmarked'
+      ? unbookmarkedConfirm()
+      : kind === 'avatars'
+        ? avatarsConfirm()
+        : MAINT_CONFIRMS[kind];
   if (confirmText && !window.confirm(confirmText)) return;
 
   try {
@@ -5269,6 +5711,8 @@ async function startMaintenance(kind) {
 els.dlBackfill.addEventListener('click', () => void startMaintenance('backfill'));
 els.dlCompressAll.addEventListener('click', () => void startMaintenance('compress'));
 els.dlCovers.addEventListener('click', () => void startMaintenance('covers'));
+els.dlThumbs.addEventListener('click', () => void startMaintenance('thumbs'));
+els.dlAvatars?.addEventListener('click', () => void startMaintenance('avatars'));
 els.dlOrigSizes.addEventListener('click', () => void startMaintenance('backfill-orig-sizes'));
 
 // 存储空间每行那枚清除按钮：动作写在按钮自己的 data-clean 上，
@@ -5438,29 +5882,101 @@ async function openLightbox(record, card) {
 /**
  * 列表接口的简介大多是空的，打开时按需向详情接口要一次。
  *
- * 服务端不再在请求里等 pixiv：没缓存就先回 pending，后台去抓。所以这里要自己
+ * 服务端不在请求里等 pixiv：没缓存就先回 pending，后台去抓。所以这里要自己
  * 隔一会儿再来问 —— 最多 4 次（约 5 秒）。好处是一口气翻多件没抓过简介的作品
  * 时，浏览器同源那 6 个连接不会被一个个「等详情」的请求占住。
+ *
+ * 后端现在回 `state`（have / empty / pending / error）。**只有 empty 才显示
+ * 「这个作品没有简介」**，重试用完还停在 pending / error 就老实说「还没获取简介」，
+ * 旁边那个刷新按钮可以手动再要一次。
+ *
+ * 注意 `descFetched` 只挡「同一件作品反复打开时重复发起」；重试走 attempt，
+ * 不能被它挡掉 —— 以前把 descFetched 写成了「问过就不问」，重试其实一次都没跑过。
  */
 function fetchDescription(record, attempt = 0) {
-  if (record.description || record.descFetched) return;
+  if (record.description) return;
   if (record.type === 'novel' || record.status === 'unavailable') return;
+  // 本次会话已经问过就不重复问；上次是 error 的允许重开时再试一次
+  if (attempt === 0 && record.descFetched && record.descState !== 'error') return;
 
-  if (attempt === 0) record.descFetched = true;
+  if (attempt === 0) {
+    record.descFetched = true;
+    record.descState = 'pending';
+  }
 
   api(`/api/description/${record.pid}`)
     .then((data) => {
-      if (data.description) {
+      // 旧后端没有 state，按老字段推一个，别让升级期间整段空掉
+      const state = data.state ?? (data.description ? 'have' : data.pending ? 'pending' : 'empty');
+
+      if (state === 'have' && data.description) {
         record.description = data.description;
+        record.descState = 'have';
+        record.descError = '';
         if (lb.record === record) renderInfoPanel(record);
         return;
       }
-      // 服务端说还在抓：等一秒再问。超过次数就作罢，下次打开再试。
-      if (data.pending && attempt < 4) {
-        setTimeout(() => fetchDescription(record, attempt + 1), 1200);
+
+      if (state === 'pending') {
+        if (attempt < 4) {
+          setTimeout(() => fetchDescription(record, attempt + 1), 1200);
+        } else {
+          record.descState = 'pending';
+          if (lb.record === record) renderInfoPanel(record);
+        }
+        return;
       }
+
+      if (state === 'error') {
+        record.descState = 'error';
+        record.descError = data.message ?? '抓取失败';
+      } else {
+        record.descState = 'empty';
+        record.descError = '';
+      }
+      if (lb.record === record) renderInfoPanel(record);
     })
-    .catch(() => {});
+    .catch(() => {
+      // 本地服务重启中之类：留成「还没获取」，绝不写成「没有简介」
+      record.descState = 'error';
+      record.descError = '本地服务没有响应';
+      if (lb.record === record) renderInfoPanel(record);
+    });
+}
+
+/**
+ * 手动刷新简介。
+ *
+ * 后端保证：只有拿到有效的非空文本才写库；站点上确实空了且本地有旧文本时保留旧的、
+ * 回一句 note。报错、无效数据一律不动本地，前端照实弹出来。
+ */
+async function refreshDescription(record) {
+  if (!record) return;
+  const pid = String(record.pid);
+  try {
+    const data = await api(`/api/description/${pid}/refresh`, { method: 'POST' });
+    if (data.state === 'have' && data.description) {
+      record.description = data.description;
+      record.descState = 'have';
+      record.descError = '';
+      record.descFetched = true;
+      if (data.note) toast(data.note, 'warn');
+    } else if (data.state === 'empty') {
+      record.description = '';
+      record.descState = 'empty';
+      record.descError = '';
+      record.descFetched = true;
+    } else {
+      record.descState = 'error';
+      record.descError = data.message ?? '刷新失败';
+      toast(`刷新简介失败：${record.descError}`, 'err');
+    }
+  } catch (err) {
+    record.descState = 'error';
+    record.descError = err?.message || '本地服务没有响应';
+    toast(`刷新简介失败：${record.descError}`, 'err');
+  }
+  if (lb.record === record) renderInfoPanel(record);
 }
 
 /**
@@ -5505,6 +6021,8 @@ function renderPageStrip(record, totalPages, currentPage) {
   stripPid = String(record.pid);
   const local = new Set(record.localPages ?? []);
   const frag = document.createDocumentFragment();
+  // 分页条内容宽 172（200 - 左右 padding 14×2），按实际尺寸 × DPR 请求
+  const target = Math.round(172 * (window.devicePixelRatio || 1));
 
   for (let i = 0; i < totalPages; i += 1) {
     const item = document.createElement('div');
@@ -5512,7 +6030,7 @@ function renderPageStrip(record, totalPages, currentPage) {
     item.dataset.page = String(i);
 
     item.innerHTML = local.has(i)
-      ? `<img loading="lazy" src="/api/thumb/${record.pid}/${i}?w=200" alt=""><span class="num">${i + 1}</span>`
+      ? `<img loading="lazy" src="/api/thumb/${record.pid}/${i}?w=${target}&v=${record._thumbV ?? thumbUrlVersion}" alt=""><span class="num">${i + 1}</span>`
       : `${i + 1}`;
 
     item.addEventListener('click', () => {
@@ -5533,6 +6051,10 @@ const ICON_EDIT =
 
 const ICON_TRASH =
   '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path fill="currentColor" d="M6.2 1.5h3.6l.6 1.3H13v1.4H3V2.8h2.6l.6-1.3zM4.2 4.8h7.6l-.5 8.3a1.2 1.2 0 0 1-1.2 1.1H5.9a1.2 1.2 0 0 1-1.2-1.1l-.5-8.3zM6.4 6.3v6.2h1V6.3h-1zm2.2 0v6.2h1V6.3h-1z"/></svg>';
+
+// 简介行右侧：手动重新向 pixiv 要一次简介（只对「还没获取」有意义，但不拦着）
+const ICON_REFRESH =
+  '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path fill="currentColor" d="M8 1.6a6.4 6.4 0 1 1-6.24 7.8h1.94A4.5 4.5 0 1 0 4.9 5.4L7 7.5H2.2V2.7l1.5 1.5A6.38 6.38 0 0 1 8 1.6z"/></svg>';
 
 /**
  * 简介切段：空行优先，整篇没有空行时按单换行切。
@@ -5698,15 +6220,38 @@ function renderInfoPanel(record) {
   }
 
   // 简介：翻译相关的控件全部收在「作品简介」这一行右侧 ——
-  // 三档切换（只作用于简介）、翻译 / 重翻、追加提示词、删除译文。
+  // 三档切换（只作用于简介）、刷新、翻译 / 重翻、追加提示词、删除译文。
   const descText = isPlaceholderText(record.description) ? '' : String(record.description ?? '');
   const descTrans = record.desc_trans || '';
   const canTranslate = record.status !== 'unavailable' && record.removed !== 'yes';
   const stale = hasTranslation && record.trans_fresh === false;
 
+  // 简介三态（2026-12-07）：后端说的才算数。
+  // 只有后端明确回过 empty 才说「这个作品没有简介」；文本空但没拿到结论的
+  // —— 正在抓、抓失败了、还没问过 —— 一律是「还没获取简介」。
+  // 小说和失效作品没有可抓的简介，空就是空。
+  const descState = descText
+    ? 'have'
+    : record.type === 'novel' || record.status === 'unavailable'
+      ? 'empty'
+      : record.descState === 'empty' || record.descState === 'have'
+        ? 'empty' // 后端说「有」但取到的只剩占位符，当站点上已经删掉了
+        : record.descState === 'error'
+          ? 'error'
+          : 'pending';
+
   // 没有简介的作品也要有这一行 —— 标题还能翻，翻完也要有地方删
   if (descText || descTrans || canTranslate) {
     const tools = [];
+
+    // 刷新简介：手动再向 pixiv 要一次。放在最前面，因为它说的是「这段简介本身」
+    if (canTranslate) {
+      tools.push(
+        `<button type="button" class="trans-icon" data-desc-refresh="${escapeHtml(
+          record.pid,
+        )}" title="重新从 pixiv 取一次简介（失败不会覆盖本地已有内容）">${ICON_REFRESH}</button>`,
+      );
+    }
 
     if (hasTranslation && descTrans) {
       tools.push(
@@ -5752,7 +6297,11 @@ function renderInfoPanel(record) {
           transParas: splitParagraphs(descTrans),
           mode: hasTranslation ? transMode : 'orig',
         })
-      : '<div class="empty-note">这个作品没有简介</div>';
+      : descState === 'empty'
+        ? '<div class="empty-note">这个作品没有简介</div>'
+        : descState === 'error'
+          ? `<div class="empty-note">还没获取简介（${escapeHtml(record.descError || '抓取失败')}）</div>`
+          : '<div class="empty-note">还没获取简介…</div>';
   }
 
   els.lbPanelBody.innerHTML = html;
@@ -6366,6 +6915,12 @@ els.lbPanel.addEventListener('click', (event) => {
     return;
   }
 
+  // 简介刷新：用户看到「还没获取简介」时的出口
+  if (event.target.closest('[data-desc-refresh]')) {
+    void refreshDescription(lb.record);
+    return;
+  }
+
   const mediaAction = event.target.closest('[data-media-action]');
   if (mediaAction) {
     const action = mediaAction.dataset.mediaAction;
@@ -6749,6 +7304,7 @@ window.addEventListener('resize', () => {
 
 els.lbClose.addEventListener('click', closeLightbox);
 els.lbCopy.addEventListener('click', () => copyLink(lb.record));
+els.lbShare.addEventListener('click', () => openSharePicker(lb.record));
 els.lbPrev.addEventListener('click', () => stepRecord(-1));
 els.lbNext.addEventListener('click', () => stepRecord(1));
 
@@ -6781,7 +7337,11 @@ async function openReader(record, card) {
 
   try {
     const data = await api(`/api/novel/${record.pid}`);
-    els.rdCoverBox.innerHTML = data.cover ? `<img src="/api/cover/${record.pid}" alt="">` : '<span>无封面</span>';
+    // 阅读器封面占满左栏宽，按实际容器宽 × DPR 请求
+    const coverTarget = Math.round((els.rdCoverBox.clientWidth || 300) * (window.devicePixelRatio || 1));
+    els.rdCoverBox.innerHTML = data.cover
+      ? `<img src="/api/cover/${record.pid}?w=${coverTarget}&v=${record._coverV ?? thumbUrlVersion}" alt="">`
+      : '<span>无封面</span>';
     els.rdBody.textContent = data.content || '（正文为空）';
     els.rdBody.scrollTop = 0;
     record.hasCover = Boolean(data.cover);
@@ -7055,9 +7615,13 @@ function syncBmRestrict() {
 }
 
 function thumbForBm(record) {
-  if (record.type === 'novel') return record.hasCover ? `/api/cover/${record.pid}?w=150` : '';
-  if (record.hasImage) return `/api/thumb/${record.pid}/0?w=96`;
-  return record.hasCover ? `/api/cover/${record.pid}?w=150` : '';
+  const coverV = record._coverV ?? thumbUrlVersion;
+  const pageV = record._thumbV ?? thumbUrlVersion;
+  // 弹窗缩略图框 44×44，按实际尺寸 × DPR 请求
+  const target = Math.round(44 * (window.devicePixelRatio || 1));
+  if (record.type === 'novel') return record.hasCover ? `/api/cover/${record.pid}?w=${target}&v=${coverV}` : '';
+  if (record.hasImage) return `/api/thumb/${record.pid}/0?w=${target}&v=${pageV}`;
+  return record.hasCover ? `/api/cover/${record.pid}?w=${target}&v=${coverV}` : '';
 }
 
 async function openBookmarkEditor(record) {
@@ -7862,6 +8426,15 @@ els.optWidth.addEventListener('input', () => {
   settings.cardWidth = Number(els.optWidth.value);
   els.optWidthVal.textContent = `${settings.cardWidth}px`;
   document.documentElement.style.setProperty('--card-w', `${settings.cardWidth}px`);
+  // 宽度只通过 gridLayout() 换算成列数，CSS 变量本身没有任何规则在用。
+  // 所以列数变了必须主动重排一次，否则要等到下次滚动才生效；
+  // 列数没变就不用动 —— 否则拖动滑块时每帧都会全量 sync 一遍卡片。
+  // 这里用缓存下来的容器宽度直接算，避免在 input 回调里读 clientWidth 触发同步布局。
+  const cached = gridView.layout;
+  if (cached) {
+    const cols = Math.max(1, Math.floor((cached.width + cached.gap) / (settings.cardWidth + cached.gap)));
+    if (cols !== cached.cols) scheduleGridPaint(true);
+  }
   saveSettings();
 });
 
@@ -7942,8 +8515,8 @@ window.addEventListener('keydown', (event) => {
     return;
   }
 
-  // 编辑对话框 / 挑标签弹窗开着时，按键归它们自己管（Esc 在各自的监听里处理）
-  if (!els.bmModal.hidden || !els.bmPick.hidden) return;
+  // 编辑对话框 / 挑标签弹窗 / 挑页弹窗开着时，按键归它们自己管（Esc 在各自的监听里处理）
+  if (!els.bmModal.hidden || !els.bmPick.hidden || !els.shareModal.hidden) return;
 
   // 输入框里打字、或者按着 Ctrl/Alt 的组合键（Ctrl+C 等）都不要抢
   const tag = event.target?.tagName;
@@ -7967,6 +8540,14 @@ window.addEventListener('keydown', (event) => {
       if (target) {
         event.preventDefault();
         copyImage(target, inLightbox ? lb.index : 0);
+        return;
+      }
+      break;
+    case 't':
+      // 只在大图里给：网格上随手一按就把东西发到频道，太容易误触
+      if (inLightbox && lb.record) {
+        event.preventDefault();
+        openSharePicker(lb.record);
         return;
       }
       break;
@@ -8015,7 +8596,22 @@ window.addEventListener('keydown', (event) => {
 
 // 滚动 = 重画可见行；加载下一页的判断在 paintGrid 里（靠近已加载末尾时触发）
 const gridWrap = document.querySelector('.grid-wrap');
-gridWrap.addEventListener('scroll', () => scheduleGridPaint(), { passive: true });
+let scrollIdleTimer = 0;
+gridWrap.addEventListener(
+  'scroll',
+  () => {
+    // 滚动期间压住卡片的 hover 位移，免得鼠标停着不动时经过的卡片各自飘
+    if (!gridWrap.classList.contains('is-scrolling')) {
+      gridWrap.classList.add('is-scrolling');
+    }
+    clearTimeout(scrollIdleTimer);
+    scrollIdleTimer = setTimeout(() => {
+      gridWrap.classList.remove('is-scrolling');
+    }, 140);
+    scheduleGridPaint();
+  },
+  { passive: true },
+);
 
 // 用户在重排后马上自己滚动的话，别再用记下的百分比把他拉回去
 for (const type of ['wheel', 'pointerdown', 'touchstart']) {
@@ -9086,6 +9682,16 @@ async function saveConfig() {
     configUi.original = new Map(configUi.fields.map((field) => [field.path, configBaseline(field)]));
     renderConfig();
 
+    // 缩略图质量改了：文件名里的质量后缀会变，重取版本号并重画网格
+    const thumbQualityChanged = Object.prototype.hasOwnProperty.call(patch, 'download.thumbQuality');
+    if (thumbQualityChanged) {
+      await loadThumbVersion();
+      reloadAll();
+    }
+    if (thumbQualityChanged || Object.prototype.hasOwnProperty.call(patch, 'download.avifQuality')) {
+      void refreshMediaStats(true);
+    }
+
     // 端口改了以后服务要重启；旧页面先记下新端口，等它起来自动跳过去
     const oldPort = Number(location.port || 80);
     const newPort = Number(data.config?.launch?.port ?? oldPort);
@@ -9141,6 +9747,10 @@ els.cfgModal.addEventListener('click', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !els.cfgModal.hidden) els.cfgModal.hidden = true;
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !els.shareModal.hidden) closeSharePicker();
 });
 
 /* ── 端口搬家后自动跟过去 ───────────────────────────────
@@ -9199,6 +9809,8 @@ function watchServerMove(port) {
     await loadAccounts();
     // 卡片标签位要按使用次数排序，先把这个表拿到再渲染第一屏
     await loadTagUsage();
+    // 缩略图 URL 的缓存版本跟服务端配置的质量走，必须在首屏渲染前拿到
+    await loadThumbVersion();
     // 两路并发，而且**作品列表先发**：服务端是单线程，谁先到就先算谁。
     // 原来的写法是「左栏开着的就等它加载完再拉列表」，首屏会白等一次标签聚合。
     const gridBoot = loadPage(true);

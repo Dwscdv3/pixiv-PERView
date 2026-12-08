@@ -8,7 +8,7 @@
      一旦再挂上 16x16 之类的位图候选，Chrome 会挑那张最小的去放大，任务栏就糊了。
      ?v= 是破缓存用的，换图标时把这个数字改掉。 -->
 <link rel="icon" href="/favicon.svg?v=7" type="image/svg+xml" sizes="any">
-<link rel="stylesheet" href="style.css?v=95">
+<link rel="stylesheet" href="style.css?v=97">
 </head>
 <body>
 
@@ -250,14 +250,16 @@
     </section>
 
     <!-- 媒体维护：要跑队列的动作留在这儿。按钮两列：
-         先补（原图 / 压缩 / 封面 / 原图大小），再编（动图），最后是校验。 -->
+         先补（原图 / 压缩 / 封面 / 缩略图 / 作者头像 / 原图大小），再编（动图），最后是校验。 -->
     <section class="dl-group">
       <div class="dl-keep" id="dlMaintain">
         <div class="side-sub">媒体维护</div>
         <div class="dl-actions dl-maintain">
           <button id="dlBackfill" title="给已有压缩版、但缺原图的页逐页补原图（按请求节奏走）">补齐原图</button>
-          <button id="dlCompressAll" title="把所有「有原图、没压缩」的页按配置的画质压成 AVIF，走编码队列">补齐压缩</button>
+          <button id="dlCompressAll" title="把「有原图、但最高压缩档低于目标质量」的页和封面重新压到目标质量；没原图的页保持现状，需要时先补原图">补齐压缩</button>
           <button id="dlCovers" title="先向 pixiv 核对缺封面文件的小说的封面地址，再按下载设置补齐封面（保留原图 / 压 AVIF 跟随「保留原图」选项）">补齐封面</button>
+          <button id="dlThumbs" title="把低于目标质量的插画页/小说封面缩略图升级到目标质量（短边 512 AVIF）；原图短边 ≤640 的跳过。缺失的缩略图浏览时会自动生成，低档只在批量任务里升级">补齐缩略图</button>
+          <button id="dlAvatars" title="给还没缓存头像的作者逐位抓一张小头像（走普通请求节奏，随时可以停）；抓不到的会记下来跳过，不再重复请求">补齐作者头像</button>
           <span class="dl-btn-tip" id="dlOrigSizesWrap" title="给「下过原图、压完又清掉」的页补录原图大小：只问大小不下载，随时可停、停了再点接着来"><button id="dlOrigSizes">补原图大小</button></span>
           <button id="dlUgoiraAll" title="把还没编码的动图包（zip）逐个转成 AV1/MP4">编码全部动图</button>
           <button id="dlVerify" title="逐个完整解码，检查图片是否损坏（两万多张，要跑半小时左右）">校验文件</button>
@@ -339,6 +341,12 @@
     <div class="lb-panel-body" id="lbPanelBody"></div>
   </aside>
 
+  <button class="lb-btn lb-share" id="lbShare" title="分享到 Telegram (T)">
+    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+      <path d="M14.2 1.9 1.6 6.6c-.5.2-.5.9 0 1.1l3.2 1.1 1.2 3.6c.2.5.8.6 1.1.2l1.6-1.9 3.1 2.3c.4.3 1 .1 1.1-.4l2.2-11c.1-.5-.4-.9-.9-.7Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+      <path d="M4.8 8.8 13 3.4 7.1 9.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+    </svg>
+  </button>
   <button class="lb-btn lb-copy" id="lbCopy" title="复制作品链接 (L)">
     <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
       <path d="M6.2 9.8a2.4 2.4 0 0 0 3.4 0l2.6-2.6a2.4 2.4 0 0 0-3.4-3.4l-1 1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
@@ -585,6 +593,48 @@
   </div>
 </div>
 
+<div id="shareModal" class="bm-modal" hidden>
+  <div class="bm-dialog share-dialog" role="dialog" aria-modal="true" aria-labelledby="shareTitle">
+    <header class="bm-head">
+      <h2 id="shareTitle">分享到 Telegram</h2>
+      <span class="bm-sub" id="shareSub"></span>
+      <button id="shareClose" class="bm-x" type="button" title="关闭 (Esc)">✕</button>
+    </header>
+
+    <div class="bm-body">
+      <section class="bm-field">
+        <div class="bm-label">
+          <span>选择页面</span>
+          <span class="bm-note" id="shareCount">0 / 0</span>
+        </div>
+        <div class="share-grid" id="shareGrid" data-empty="这个作品没有可选的页面"></div>
+        <div class="bm-hint" id="shareHint" hidden></div>
+      </section>
+
+      <section class="bm-field">
+        <div class="bm-label">
+          <span>页码</span>
+          <span class="bm-note">点图会同步到这里</span>
+        </div>
+        <input id="shareInput" class="bm-search" type="text" autocomplete="off" spellcheck="false"
+               placeholder="例如 1,3,5-7">
+      </section>
+    </div>
+
+    <footer class="bm-foot">
+      <div class="share-presets">
+        <button id="shareFirst" class="bm-btn" type="button">前 10 页</button>
+        <button id="shareAll" class="bm-btn" type="button">全选</button>
+        <button id="shareClear" class="bm-btn" type="button">清空</button>
+      </div>
+      <div class="bm-actions">
+        <button id="shareCancel" class="bm-btn" type="button">取消</button>
+        <button id="shareGo" class="bm-btn bm-primary" type="button">分享</button>
+      </div>
+    </footer>
+  </div>
+</div>
+
 <div id="cfgModal" class="bm-modal" hidden>
   <div class="bm-dialog cfg-dialog" role="dialog" aria-modal="true" aria-labelledby="cfgTitle">
     <header class="bm-head">
@@ -608,7 +658,7 @@
 
 <div id="toast" class="toast-stack" aria-live="polite"></div>
 
-<script src="app.js?v=133"></script>
+<script src="app.js?v=136"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

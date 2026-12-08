@@ -1669,6 +1669,7 @@ body {
   position: absolute;
   left: 14px;
   right: 14px;
+  top: 0;
   display: grid;
   gap: 12px;
   align-items: start;
@@ -1690,6 +1691,10 @@ body {
 }
 
 .card:hover { border-color: var(--accent); transform: translateY(-2px); }
+
+/* 滚动经过的卡片会一张张触发 :hover，各自跑 120ms 的 translateY 过渡 ——
+   指针不动、内容在滚时这些卡看起来就不和别的卡一起走。滚动期间先按住不动。 */
+.grid-wrap.is-scrolling .card { transform: none; transition: border-color .15s; }
 
 /* 稀疏加载的占位卡：那一页还没回来时先占住格子，数据到了就换成真卡 */
 .card.card-skel {
@@ -1717,7 +1722,35 @@ body {
   overflow: hidden;
 }
 
-.card .frame img {
+/* 封面裁切：绝对定位只留在外层容器，img 回到正常流，让外层去裁。
+   position:absolute 挂在 img 自己身上会让缩放走降级路径（裁切取样退成单次双线性），
+   外层裁切则让浏览器按整张源图处理，mip 预缩不会失效。 */
+.card .frame .clip {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+/* 竖图：宽度撑满，高度按比例溢出，上下等量裁掉 */
+.card .frame .clip img {
+  width: 100%;
+  height: auto;
+  flex: 0 0 auto;
+  display: block;
+  opacity: 0;
+  transition: opacity .25s;
+}
+
+/* 图比容器更「宽」（含方图）：高度撑满，左右裁 */
+.card .frame .clip img.fit-h { width: auto; height: 100%; }
+
+.card .frame .clip img.loaded { opacity: 1; }
+
+/* 没走 .clip 的 <img>（小说封面）沿用原来的绝对定位写法 */
+.card .frame > img {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -1728,10 +1761,10 @@ body {
   transition: opacity .25s;
 }
 
-.card .frame img.loaded { opacity: 1; }
+.card .frame > img.loaded { opacity: 1; }
 
 /* 小说封面一律整张显示，不裁切（默认 32:45、自定义任意比例都按 contain 处理） */
-.card .frame img.novel-cover { object-fit: contain; }
+.card .frame > img.novel-cover { object-fit: contain; }
 
 .card .placeholder {
   position: absolute;
@@ -2263,8 +2296,22 @@ body.right-open .edge-right { right: var(--side-right); }
 .lightbox {
   position: fixed;
   inset: 0;
-  background: #05070a;
+  background: transparent;
   z-index: 50;
+}
+
+/* 底色压在 ::before 上而不是 .lightbox 自己身上：
+   铺一层 70% 的深色 + 背景模糊，透出后面的主界面但只留轮廓，不跟图抢视线。
+   放在伪元素里，左右浮栏的 backdrop-filter 采样的就还是「模糊层 + 图片」，
+   不会被父级变成 backdrop root 而改变取景。 */
+.lightbox::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: rgba(8, 10, 14, .7);
+  backdrop-filter: blur(18px) saturate(120%);
+  -webkit-backdrop-filter: blur(18px) saturate(120%);
+  pointer-events: none;
 }
 
 .lightbox[hidden] { display: none; }
@@ -2567,6 +2614,8 @@ body.right-open .edge-right { right: var(--side-right); }
 .lb-close { top: 12px; right: 12px; }
 /* 复制链接紧挨在关闭按钮左边，同样 38px 直径，间距 8px */
 .lb-copy { top: 12px; right: 58px; }
+/* 分享再往左一格 */
+.lb-share { top: 12px; right: 104px; }
 
 /* 翻页按钮和底栏贴在两栏之间的可用区域里（200 + 12 / 340 + 12） */
 .lb-prev { left: 212px; top: 50%; margin-top: -19px; }
@@ -3728,6 +3777,72 @@ body.bm-open { overflow: hidden; }
 .tc-lead { margin: 0; font-size: 13px; line-height: 1.7; }
 .tc-lead b { color: #9dc4ff; font-weight: 500; }
 .tc-note { margin: 12px 0 0; font-size: 11.5px; line-height: 1.7; color: #7b8492; }
+
+/* 分享到 Telegram：挑页网格 */
+.share-dialog { width: min(560px, 100%); }
+
+.share-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
+  gap: 8px;
+  max-height: 42vh;
+  overflow: auto;
+  padding: 2px;
+  margin-top: 6px;
+}
+
+.share-grid:empty::before {
+  content: attr(data-empty);
+  display: block;
+  padding: 14px 2px;
+  font-size: 12px;
+  color: #7b8492;
+}
+
+.share-cell {
+  position: relative;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background: var(--panel-2);
+  overflow: hidden;
+  cursor: pointer;
+  line-height: 0;
+  transition: border-color .12s ease, opacity .12s ease;
+}
+
+.share-cell img {
+  display: block;
+  width: 100%;
+  height: 88px;
+  object-fit: cover;
+  opacity: .72;
+  transition: opacity .12s ease;
+}
+
+.share-cell span {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  color: #fff;
+  background: rgba(0, 0, 0, .62);
+  text-align: center;
+}
+
+.share-cell:hover { border-color: #3b4250; }
+.share-cell:hover img { opacity: .9; }
+
+.share-cell.on { border-color: var(--accent); }
+.share-cell.on img { opacity: 1; }
+.share-cell.on span { background: var(--accent); color: #10131a; font-weight: 600; }
+
+/* 三个预置按钮靠左，取消/分享靠右 */
+.share-presets { display: flex; gap: 8px; margin-right: auto; }
 
 /* ---------- 自绘滚动条 ---------- */
 
