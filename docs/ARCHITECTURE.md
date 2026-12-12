@@ -40,7 +40,7 @@ flowchart LR
 | 落盘 | `db.mjs`、`live-docs.mjs`、`accounts.mjs`、`tag-groups.mjs`、`server/media.mjs` | 区分按账号、跨账号和文件。`store.mjs` 仍参与旧 JSON、差分和文件工具，日常收藏写入走 SQLite |
 | 传输与外部服务 | `http.mjs`、`pixiv.mjs`、`guard.mjs`、`pacer.mjs`、`ai.mjs`、`telegram.mjs` | 复用代理、限速、鉴权及有效的停止路径。外部写操作单独处理部分成功，避免无条件重试 |
 | 媒体 | `download.mjs`、`magick.mjs`、`server/media.mjs`、`server/ugoira.mjs` 和服务端队列 | 文件、索引、任务状态分别维护。图像进度解析与执行子进程分开 |
-| 浏览器 | `web/index.html`、`preferences.js`、`filters.js`、`app.js`、`style.css`、`edge-scroll.js` | 原生 DOM、稀疏分页和虚拟网格。UI 传意图，后端决定全集与任务状态 |
+| 浏览器 | `web/index.html`、`preferences.js`、`filters.js`、`media-panel.js`、`app.js`、`style.css`、`edge-scroll.js` | 原生 DOM、稀疏分页和虚拟网格。UI 传意图，后端决定全集与任务状态 |
 
 ### 启动、换号与退出
 
@@ -127,7 +127,14 @@ flowchart LR
 - `queue.queued` 覆盖排队加活动任务。`pending/pendingFast` 按车道排队，`actives` 按任务键保存执行项。`spliceOut → mergeHeadPages → insertBatch` 保证提升顺序。`auto` 与显式版本有重叠，检查等价任务及已交编码的页。`queue.failed` 按任务记录，UI 可按作品汇总。
 - `laneWorker` 负责下载分派。`pushEncode → pumpEncodeQueue` 串行处理主编码，`waitEncode` 等结果。缩略图有独立并发限制。`mediaJob` 是批量维护的进度和停止入口，`verifyState` 管完整性校验。停止待办、正在运行、编码中、失败、已完成的语义需分别验证。
 - API 和图片请求分用 `RateLimiter`。`fast` 走独立链，`bypassPacer` 仅跳过一次长暂停。共享 `RequestPacer` 管节奏，`createGuard` 管警告、日额度和巡检。交互优先级不改变账号、额度或禁令。守卫的启动、入队、开始执行和完成记账不能互相替代。
-- `state.media.resolve` 按版本和磁盘可用性选文件，`state.imageIndex` 用于快速判断页面完成度，`computeMediaStats` 另有缓存。三者一致是目标。原图仅有一份时禁止把“已有索引行”直接当作“已有可用替代文件”。
+- `state.media.resolve` 按版本和磁盘可用性选文件，`state.imageIndex` 用于快速判断页面完成度，`mediaStats.read(uid)` 另有缓存。三者一致是目标。原图仅有一份时禁止把“已有索引行”直接当作“已有可用替代文件”。
+
+### 存储空间统计
+
+1. `GET /api/media/stats` 经 [扫描器](../server/media-scan.mjs)的 `createMediaStatsCache` 按当前 UID 复用一次并发扫描。只保留最近一份，成功后缓存 30 秒。原有的下载、压缩、清理和配置更新点通过 `mediaStats.invalidate()` 丢弃缓存。旧请求可继续返回给原调用者，不能回填新缓存。
+2. `scanMediaFiles` 分别列举主图、原图、缩略图目录。仅对识别出的媒体文件取大小，每个目录每批最多 64 个。缩略图的实际占用包含旧文件与动图海报，质量升级另按 `parseThumbName` 排名。头像只看文件名。缺目录、部分文件不可读时统计可能偏小。
+3. [计算规则](../src/media-usage.mjs)的 `mediaUsage` 只读扫描结果和入口提供的尺寸、账号收藏及配置。主图计入所有版本的磁盘大小，压缩率只取最高档与已登记的原始大小。动图缺登记时可用磁盘 zip 取样。`missingPageSizes` 同时服务于面板计数和补录任务，只有任务需要构造并排序明细。
+4. [面板渲染](../web/media-panel.js)按响应生成标题和行，`app.js` 负责请求、刷新、DOM 和按钮动作。可清理项与现存文件重叠，不重复计入总量。**未收藏按当前账号统计，不能据此断言跨账号删除安全。** 实际维护仍走单独的目标选择和确认逻辑，风险见 [R01](REVIEW.md#r01)。
 
 ## 5. 浏览器契约
 

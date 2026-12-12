@@ -12,7 +12,7 @@ import { createRecordSelector } from '../server/catalog.mjs';
 const read = (name) => readFileSync(new URL('../web/' + name, import.meta.url), 'utf8');
 const scripts = [...read('index.html').matchAll(/<script src="([\w.-]+)\?v=\d+"><\/script>/g)].map((m) => m[1]);
 
-// 浏览器使用普通脚本。按页面顺序运行两个无 DOM 依赖的文件，手动推进定时器和请求。
+// 浏览器使用普通脚本。按页面顺序运行无 DOM 依赖的文件，手动推进定时器和请求。
 function browser(api, local = {}) {
   let timer;
   const context = vm.createContext({
@@ -26,7 +26,7 @@ function browser(api, local = {}) {
     },
   });
   for (const name of scripts.slice(0, scripts.indexOf('app.js'))) {
-    if (['preferences.js', 'filters.js'].includes(name)) vm.runInContext(read(name), context, { filename: name });
+    if (['preferences.js', 'filters.js', 'media-panel.js'].includes(name)) vm.runInContext(read(name), context, { filename: name });
   }
   const preferences = context.createViewerPreferences(api);
   const state = {
@@ -45,7 +45,7 @@ function browser(api, local = {}) {
 }
 
 test('页面加载顺序正确，远程偏好升级后供筛选使用，重置不丢侧栏状态', async () => {
-  for (const name of ['preferences.js', 'filters.js']) {
+  for (const name of ['preferences.js', 'filters.js', 'media-panel.js']) {
     assert.ok(scripts.includes(name) && scripts.indexOf(name) < scripts.indexOf('app.js'));
   }
   for (const name of scripts) new vm.Script(read(name), { filename: name });
@@ -131,4 +131,28 @@ test('前端筛选参数直传后端，评分按钮覆盖评分词，未收藏�
   assert.equal(params.get('follow'), 'yes');
   assert.equal(params.get('special'), 'is:untagged');
   assert.deepEqual(selectRecords(params).list.map((r) => r.pid), ['1']);
+});
+
+test('存储面板不重复累加清理项，估算标记和按钮取决于实际统计', () => {
+  const context = vm.createContext({});
+  vm.runInContext(read('media-panel.js'), context);
+  const render = context.createMediaPanel((bytes) => bytes + 'B', '');
+  const empty = render({});
+  assert.equal(empty.title, '');
+  assert.doesNotMatch(empty.html, /data-clean="cleanup-unbookmarked"/);
+  assert.match(empty.html, /data-vacuum="1"[^>]* disabled/);
+  const { title, html } = render({
+    static: {
+      compressed: { bytes: 30, pages: 2 }, ratio: 0.25, ratioPages: 1,
+      cleanedOriginals: { pages: 2, bytes: 120, estimatedPages: 1 },
+    },
+    database: { bytes: 2000000, estimatedReclaim: 1048576 },
+    unbookmarked: { bytes: 30, works: 2, files: 3, pages: 2 },
+  });
+  assert.equal(title, '共 2000030B');
+  assert.match(html, /~25\.0%/);
+  assert.match(html, /~120B/);
+  assert.match(html, /data-clean="cleanup-unbookmarked"/);
+  assert.doesNotMatch(html, /data-vacuum="1"[^>]* disabled/);
+  assert.match(html, /data-clean="cleanup"[^>]* disabled/);
 });

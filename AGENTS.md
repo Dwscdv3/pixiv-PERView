@@ -17,6 +17,7 @@
 | 查询、排序、范围 | `web/filters.js`、`server/catalog.mjs`、`src/catalog-scope.mjs`、`src/query.mjs` | `selectionOf`、`selectRecords`、`record-order.mjs`、`tag-index.mjs`、`tag-summary.mjs`、统计与批量操作 |
 | 账号、作者、关注 | `src/accounts.mjs`、`artist-fetch.mjs`、`artist-schedule.mjs` | `switchAccount`、`loadFollowsIntoState`、异步返回时的账号 |
 | 媒体、任务 | `server/media.mjs`、`ugoira.mjs`、`src/download.mjs`、`queue-order.mjs` | `enqueuePages`、`laneWorker`、`pushEncode`、`state.imageIndex`、守卫和停止 |
+| 存储空间面板 | `server/media-scan.mjs`、`src/media-usage.mjs`、`web/media-panel.js` | `mediaStats.invalidate`、`missingPageSizes`、账号和质量档。统计不可直接作删除依据 |
 | 配置、前端、启动器 | `src/config.mjs`、`server/config-editor.mjs`、`server/viewer-settings.mjs`、`web/preferences.js` | `web/app.js`、`config.example.json`、资源版本、`launcher/PERView.cs` 的 `[launch]` 握手 |
 
 ## 必须保持的边界

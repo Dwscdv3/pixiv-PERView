@@ -28,7 +28,8 @@ npm test
 | --- | --- | --- |
 | `node --test test/catalog.test.mjs` | 筛选、作者和标签聚合、页数、SQLite 投影 | 旧参数切换公开和私密、账号切换、半下载作品、未收藏作品有其他账号的收藏 |
 | `node --test test/settings.test.mjs` | 配置字段、文件写入、调度暂停 | 未知字段、非法补丁、超限后补写、两个标签页和调度器同时写 |
-| `node --test test/web.test.mjs` | 浏览器偏好、设置并发、筛选与后端匹配 | 请求未返回时同键改回、另一个键改变、重试、查询参数和服务端筛选组合 |
+| `node --test test/media-usage.test.mjs` | 文件测量、压缩率、质量升级、缓存 | 同页多质量、多代缩略图、不可读文件、换号与在途缓存失效 |
+| `node --test test/web.test.mjs` | 浏览器偏好、设置并发、筛选与后端匹配、存储面板 | 请求未返回时同键改回、另一个键改变、重试、查询参数和服务端筛选组合 |
 
 浏览器单测用 VM、模拟定时器和假 API。交互验收还需在隔离副本中检查静态资源、页面启动与真实 DOM 事件。
 
@@ -135,6 +136,7 @@ node server/server.mjs --no-open
 
 ### D. 修改下载、编码、媒体维护
 
+- 修改存储统计先查 `server/media-scan.mjs → src/media-usage.mjs → web/media-panel.js`。文件大小和版本选择分开测。总字节数只含当前占用，已清理量、冗余量和未收藏子集不得重复相加。修改后用模拟文件系统检查扫描次数、丢文件、缓存失效和切号。
 - 确定键、页码基准、目标版本和完成判据。先查 `state.media.resolve`、`pageHas`、`findPageTask`、`pageQueuedForEncode`。批量排队、点开详情、直接取大图、重试要覆盖相同任务。仅移动待办，活动项不能再次启动。单个作品缺第 2 页时不能以“已有首张”视为完成。
 - 网络用现有客户端、请求限速与守卫。下载成功与编码成功分别记账，失败释放任务和等待者。子进程错误、超时、取消、临时文件和部分产物应有明确去向。主编码复用 `pushEncode/waitEncode`，缩略图核对短边、质量档和跳过缓存。
 - 对批量删除先做无副作用预览，用临时目录造文件。测试用户确认后状态变化、另一个账号仍引用、唯一可用副本、排队中、文件锁定、目录不可读。只对成功操作修改索引与统计。绝不以真实 `images/` 做清理测试。
@@ -153,7 +155,7 @@ node server/server.mjs --no-open
 - 后端参数要一起检查 `DEFAULT_CONFIG/withDefaults`、`config.example.json`、`server/config-editor.mjs` 的 `CONFIG_FIELDS/coerceConfigValue/planConfigPatch`、保存及热更新、真实消费位置。当前表中只有 `launch.port` 标记为需要重启。模板里的 `download.dir` 不会改变服务端根目录常量。隐藏敏感值时同时改读取、保存应答和前端差分，留空保留与明确清空要可区分。
 - UI 偏好核对 `web/preferences.js` 的 `DEFAULT_SETTINGS → pickKnown/upgradeSettings → saveSettings/changedPatch → flushSettings`。加载和重置时保持 `settings` 引用不变。服务端偏好写入统一走 `server/viewer-settings.mjs` 中同一个实例，勿自行读改写。新增「存为默认」维度还要改 `filterDefaultMatches/saveFilterDefault/loadState`。只改临时状态时不应覆盖已固定的默认值。
 - 网格只画可见区域。异步结果检查代次、当前 PID 和页码，关闭弹层时取消定时器和过期更新。远端标题、正文、标签和错误优先用 `textContent`。HTML 模板中转义文本和属性，链接限制协议。交互补键盘、焦点恢复和 `aria-pressed/aria-label`。
-- 修改 `preferences.js`、`filters.js`、`app.js`、`style.css`、`edge-scroll.js` 后在 `web/index.html` 分别递增所改文件 `?v=`。新文件保持 `serveStatic` 允许的顶层文件名与正确 MIME。前端目前用普通 script 标签，不能直接把模块语法写进去而不改加载方式。
+- 修改 `preferences.js`、`filters.js`、`media-panel.js`、`app.js`、`style.css`、`edge-scroll.js` 后在 `web/index.html` 分别递增所改文件 `?v=`。新文件保持 `serveStatic` 允许的顶层文件名与正确 MIME。前端目前用普通 script 标签，不能直接把模块语法写进去而不改加载方式。
 
 ### G. 启动器和 Windows 文件
 
