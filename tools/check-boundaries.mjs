@@ -16,8 +16,8 @@ if (!vm.SourceTextModule) {
 
 const root = path.resolve(import.meta.dirname, '..');
 const rules = new Set([
-  'artist-schedule', 'html-text', 'intern', 'magick', 'placeholder', 'query',
-  'queue-order', 'rating', 'record-order', 'tag-convert', 'tag-index', 'time',
+  'artist-schedule', 'catalog-scope', 'html-text', 'intern', 'magick', 'placeholder', 'query',
+  'queue-order', 'rating', 'record-order', 'tag-convert', 'tag-index', 'tag-summary', 'time',
 ].map((name) => 'src/' + name + '.mjs'));
 const entry = 'server/server.mjs';
 const tests = 'src/selftest.mjs';

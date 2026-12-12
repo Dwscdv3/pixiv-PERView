@@ -980,6 +980,21 @@ export function counts(db) {
   };
 }
 
+// 作品字段只在 ARTWORK_FIELDS 维护。浏览时间和收藏信息都必须限定账号。
+const ART_SELECT = ARTWORK_FIELDS.map((key) => 'a.' + key).join(', ');
+const BOOKMARK_SELECT = 'b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.removed';
+const VIEW_SELECT = 'v.viewed_at AS last_viewed';
+const FROM_ARTWORKS = `FROM artworks a
+    LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+    LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?`;
+
+// 同步、分批、单作者三条读取路径共用筛选和排序。作者页本身还要显示收藏，排序也不同。
+const LOOSE_SELECT = `SELECT ${ART_SELECT}, ${VIEW_SELECT}
+         ${FROM_ARTWORKS}
+        WHERE b.pid IS NULL`;
+const LOOSE_ORDER = 'ORDER BY a.published DESC, a.pid';
+const LOOSE_QUERY = `${LOOSE_SELECT} ${LOOSE_ORDER}`;
+
 /**
  * 载入某个账号的全部收藏记录（作品层 + 用户层拼好）。
  *
@@ -989,12 +1004,7 @@ export function counts(db) {
 export function loadRecords(db, account, sources = []) {
   const rows = db
     .prepare(
-      `SELECT b.account, b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.removed,
-              a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
-              a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
-              a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.cover_url,
-              v.viewed_at AS last_viewed
+      `SELECT b.account, ${BOOKMARK_SELECT}, ${ART_SELECT}, ${VIEW_SELECT}
          FROM bookmarks b
     LEFT JOIN artworks a ON a.pid = b.pid
     LEFT JOIN artwork_views v ON v.pid = b.pid AND v.account = b.account
@@ -1024,21 +1034,7 @@ export function loadRecords(db, account, sources = []) {
  * 等于凭空收藏）。收藏之后由 server 把它们从这份列表里搬走。
  */
 export function loadLooseArtworks(db, account) {
-  const rows = db
-    .prepare(
-      `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
-              a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
-              a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.cover_url,
-              v.viewed_at AS last_viewed
-         FROM artworks a
-    LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
-    LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
-        WHERE b.pid IS NULL
-        ORDER BY a.published DESC, a.pid`,
-    )
-    .all(String(account), String(account));
-
+  const rows = db.prepare(LOOSE_QUERY).all(String(account), String(account));
   return rows.map((row) => toRecord(row, null));
 }
 
@@ -1055,18 +1051,7 @@ export function loadLooseArtworks(db, account) {
  * @param {(loaded: number) => void} [onProgress] 每让出一次报一次已读条数
  */
 export async function loadLooseArtworksBatched(db, account, { batchSize = 2000, onProgress } = {}) {
-  const stmt = db.prepare(
-    `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
-            a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
-            a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-            a.ai_type, a.status, a.cover_url,
-            v.viewed_at AS last_viewed
-       FROM artworks a
-  LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
-  LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
-      WHERE b.pid IS NULL
-      ORDER BY a.published DESC, a.pid`,
-  );
+  const stmt = db.prepare(LOOSE_QUERY);
 
   const out = [];
   for (const row of stmt.iterate(String(account), String(account))) {
@@ -1105,18 +1090,7 @@ export function countLooseArtworks(db, account) {
  */
 export function loadLooseByArtist(db, account, artistId) {
   const rows = db
-    .prepare(
-      `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
-              a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
-              a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.cover_url,
-              v.viewed_at AS last_viewed
-         FROM artworks a
-    LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
-    LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
-        WHERE b.pid IS NULL AND a.author_id = ?
-        ORDER BY a.published DESC, a.pid`,
-    )
+    .prepare(`${LOOSE_SELECT} AND a.author_id = ? ${LOOSE_ORDER}`)
     .all(String(account), String(account), String(artistId));
 
   return rows.map((row) => toRecord(row, null));
@@ -1274,15 +1248,8 @@ export function loadRatings(db, account) {
 export function artistWorks(db, account, artistId, { offset = 0, limit = 60 } = {}) {
   const rows = db
     .prepare(
-      `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
-              a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
-              a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.cover_url,
-              b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.removed,
-              v.viewed_at AS last_viewed
-         FROM artworks a
-    LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
-    LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
+      `SELECT ${ART_SELECT}, ${BOOKMARK_SELECT}, ${VIEW_SELECT}
+         ${FROM_ARTWORKS}
         WHERE a.author_id = ?
         ORDER BY COALESCE(a.published, 0) DESC, a.pid DESC
         LIMIT ? OFFSET ?`,

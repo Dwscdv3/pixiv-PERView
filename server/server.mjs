@@ -95,10 +95,9 @@ import {
 } from '../src/bookmark-edit.mjs';
 import { RateLimiter, httpsGetWithRetry, httpsRequest } from '../src/http.mjs';
 import { lastMagickProgress, stripMagickMonitor } from '../src/magick.mjs';
-import { compileQuery, matches as matchQuery, haystackOf, invalidateHaystack } from '../src/query.mjs';
+import { haystackOf, invalidateHaystack } from '../src/query.mjs';
 import { createTagIndex } from '../src/tag-index.mjs';
 import { insertBatch, mergeHeadPages, spliceOut } from '../src/queue-order.mjs';
-import { parseRatingTag } from '../src/rating.mjs';
 import { createTagGroupStore } from '../src/tag-groups.mjs';
 import { planTagConversion } from '../src/tag-convert.mjs';
 import { createGuard, DEFAULT_GUARD } from '../src/guard.mjs';
@@ -115,7 +114,8 @@ import { createMediaStore, ORIG_EXTENSIONS, LEGACY_QUALITY } from './media.mjs';
 import { encodeUgoira, resolveFfmpeg } from './ugoira.mjs';
 import { translateWithGoogle, AiError } from '../src/ai.mjs';
 import { htmlToText } from '../src/html-text.mjs';
-import { orderRecords } from '../src/record-order.mjs';
+import { inScope, pageStats, poolFor, scopeIsOpen, scopeOf, countSelection, countSources } from '../src/catalog-scope.mjs';
+import { createRecordSelector, listAuthors, listTags, recordPage } from './catalog.mjs';
 import {
   applyUserDataDir,
   ensureUserDirs,
@@ -156,9 +156,6 @@ const SOURCES = [
   { key: 'novelPublic', file: 'bookmarks-novel.json', label: '小说·公开', kind: 'novel' },
   { key: 'novelPrivate', file: 'bookmarks-novel-private.json', label: '小说·私密', kind: 'novel' },
 ];
-
-/** 作品类型全集。类型全选和不选一样是「不限」（每条记录都有类型，isFiltered 也这么算）。 */
-const TYPE_KINDS = ['illust', 'manga', 'ugoira', 'novel'];
 
 // ---- 状态 ----
 
@@ -204,6 +201,14 @@ const state = {
   // 本次运行里新标成失效的 pid：前端靠它把卡片就地改成「已失效」，不用整页重载
   unavailable: new Set(),
 };
+
+// 同步查询只读这些当前引用。账号切换、作品池载完后，下一次调用自动读到新值。
+function catalogView() {
+  const { uid, records, pool, imageIndex, tagIndex, tagGroups, follows, privateFollows, artists, artistWorks } = state;
+  return { uid, records, pool, imageIndex, tagIndex, tagGroups, follows, privateFollows, artists, artistWorks };
+}
+
+const { selectRecords, invalidateSelectCache } = createRecordSelector(catalogView);
 
 /**
  * 下载队列。
@@ -549,16 +554,6 @@ function publicSettings(data) {
   return out;
 }
 
-/** 文件存在且不算明显损坏。只做大小判断，不碰内容（内容校验见 verify 流程）。 */
-async function isFileUsable(filePath) {
-  try {
-    const stat = await fsp.stat(filePath);
-    return stat.isFile() && stat.size >= MIN_VALID_BYTES;
-  } catch {
-    return false;
-  }
-}
-
 /** 分批并发 stat，避免 1.5 万个文件同时打开句柄。 */
 async function statMany(dir, names, batchSize = 200) {
   const results = [];
@@ -680,16 +675,6 @@ function rebuildRecordIndex() {
   // 每次请求都 concat 一遍（1.5 万条引用）不值当，索引重建时算一次。
   state.pool = all.concat(state.looseRecords ?? []);
   state.byPid = new Map(state.pool.map((record) => [String(record.pid), record]));
-}
-
-/**
- * 这次筛选该扫哪一份。
- *
- * 来源一个都不选 = 「不限」= 连作品层里没收藏的那些一起；选了来源就是「只看收藏」，
- * 那种场合未收藏的作品没有来源可言，本来也落不进任何一档。
- */
-function poolFor(scope) {
-  return scope.sources.length > 0 ? state.records : (state.pool ?? state.records);
 }
 
 /**
@@ -1523,39 +1508,6 @@ function isAllowedExternalUrl(raw) {
     return target.protocol === 'https:' && EXTERNAL_OPEN_HOSTS.has(target.hostname);
   } catch {
     return false;
-  }
-}
-
-/** 把刚下载的文件登记进索引，避免每下完一个就重扫整个 images 目录。 */
-function indexDownloadedFiles(files) {
-  for (const file of files) {
-    const name = path.basename(file);
-
-    const pageMatch = name.match(/^(\d+)_p(\d+)(?:_q\d+)?\.avif$/);
-    if (pageMatch) {
-      const pid = pageMatch[1];
-      const entry = state.imageIndex.get(pid) ?? { pages: new Set(), ugoira: false };
-      entry.pages.add(Number(pageMatch[2]));
-      state.imageIndex.set(pid, entry);
-      continue;
-    }
-
-    const ugoiraMatch = name.match(/^(\d+)_ugoira\.zip$/);
-    if (ugoiraMatch) {
-      const pid = ugoiraMatch[1];
-      const entry = state.imageIndex.get(pid) ?? { pages: new Set(), ugoira: false };
-      entry.ugoira = true;
-      state.imageIndex.set(pid, entry);
-      continue;
-    }
-
-    const novelMatch = name.match(/^(\d+)\.txt$/);
-    if (novelMatch) {
-      const pid = novelMatch[1];
-      const entry = state.imageIndex.get(pid) ?? { pages: new Set(), ugoira: false };
-      entry.novel = true;
-      state.imageIndex.set(pid, entry);
-    }
   }
 }
 
@@ -4324,22 +4276,10 @@ function scheduleNextCheck(artistId, { now = Date.now(), score } = {}) {
   });
 }
 
-/**
- * 来源 / 类型两个维度是否等于「不限」。
- *
- * 类型：不选和全选都是不限 —— 每条记录都有类型，inScope 全选时谁都能过。
- * 来源：只有不选才算不限。选了（哪怕四个都选）就是「只看收藏」，未收藏的作品不进池子，
- * 见 poolFor()；所以这里不能把「来源全选」当不限。
- */
-function scopeIsOpen(scope) {
-  if (scope.sources.length > 0) return false;
-  return scope.types.length === 0 || TYPE_KINDS.every((kind) => scope.types.includes(kind));
-}
-
 /** 按筛选范围汇总作者，作品多的排前面。 */
 function artistsInScope(scope) {
   const hits = new Map();
-  for (const record of poolFor(scope)) {
+  for (const record of poolFor(state, scope)) {
     if (!inScope(record, scope)) continue;
     const id = String(record.author_id ?? '').trim();
     if (!id || id === '0') continue;
@@ -7054,273 +6994,10 @@ function serveFallbackAvatar(res, { noStore = false, headers = null } = {}) {
   res.end(svg);
 }
 
-/**
- * 一个作品的页数账本。
- *
- * 判断「下没下完」必须按页算而不是按作品算：多页作品只下了首张时，
- * 按作品算会说它已完成，实际上大图翻到第二页还是要现取。
- * 小说和动图各自只有一份产物，按 1 页记。
- */
-function pageStats(record) {
-  const pid = String(record.pid);
-  const entry = state.imageIndex.get(pid);
-
-  if (record.type === 'novel') {
-    return { total: 1, have: entry?.novel ? 1 : 0 };
-  }
-  if (record.type === 'ugoira' || entry?.ugoira) {
-    return { total: 1, have: entry?.ugoira ? 1 : 0 };
-  }
-
-  const total = Math.max(1, Number(record.pages) || 1);
-  const have = entry ? Math.min(entry.pages.size, total) : 0;
-  return { total, have };
-}
-
-/** 本地有没有可看的东西（任一页 / 正文 / 动图 zip）。查询里的 is:dead-* 用它分档。 */
-function hasMedia(record) {
-  return pageStats(record).have > 0;
-}
-
-function isComplete(record) {
-  const stats = pageStats(record);
-  return stats.have >= stats.total;
-}
-
-/**
- * 按查询参数筛出一批记录。
- *
- * /api/records（网格）与 /api/pagescope（右栏那 4 个数字的口径）共用这一份 ——
- * 各写一遍迟早会出现「网格里 120 个作品，右栏却说 118」这种对不上的情况。
- * 排序不在这里做：统计用不上排序，别为它白排一万多条。
- */
-/**
- * 逗号分隔的参数拆成数组，去空去重。
- *
- * 前端的「来源」用的是 `public` / `private` 这种**组名**，服务端只认四个具体来源键，
- * 所以要在这里展开成 ['illustPublic','novelPublic'] 这种。不展开的话
- * `sources=public` 谁都匹配不上，界面上就是「选了一个来源 → 0 条」。
- */
-const SOURCE_GROUPS = {
-  public: ['illustPublic', 'novelPublic'],
-  private: ['illustPrivate', 'novelPrivate'],
-};
-
-function parseList(value) {
-  if (!value) return [];
-  const out = [];
-  for (const raw of String(value).split(',')) {
-    const item = raw.trim();
-    if (!item) continue;
-    if (SOURCE_GROUPS[item]) out.push(...SOURCE_GROUPS[item]);
-    else out.push(item);
-  }
-  return [...new Set(out)];
-}
-
-/**
- * 筛选范围：来源 × 类型。
- *
- *   sources  具体的四个来源键（illustPublic / illustPrivate / novelPublic / novelPrivate）
- *   types    原始的 type 值（illust / manga / novel / ugoira）
- *
- * 两个维度都要：光看来源分不出「动图」，它和插画在同一个来源里；
- * 光看类型分不出公开私密。空数组表示这一维不限。
- *
- * `source`（单数）是 2026-12-01 之前的老参数，前端已经不用了，留着给旧书签兜底。
- */
-/**
- * 标签归一化的记忆表。
- *
- * `String(tag).trim().toLowerCase()` 是**纯函数**：同一个原串永远得到同一个结果。
- * 这是少数可以放心长期缓存的场合 —— 不存在失效问题，记录删了、标签改了都不影响
- * 已经算过的映射，最多多占一点内存。所以它不需要 invalidate，也不需要 TTL。
- *
- * 为什么值得：/api/tags 要遍历整个池子，35 万作品 × 平均 7 个标签 = 250 万次调用，
- * 而唯一标签只有 12 万个左右 —— 99% 都是在重复算同一个字符串。
- * 实测统计阶段 1.7 秒 → 0.7 秒。
- *
- * 上限纯粹是防极端情况：超过就整表丢掉重来，下一次统计会慢一点，结果不受影响。
- */
-const TAG_NORM_CACHE_LIMIT = 400000;
-const tagNormCache = new Map();
-
-function normTag(tag) {
-  const raw = String(tag ?? '');
-  let value = tagNormCache.get(raw);
-  if (value === undefined) {
-    if (tagNormCache.size >= TAG_NORM_CACHE_LIMIT) tagNormCache.clear();
-    value = raw.trim().toLowerCase();
-    tagNormCache.set(raw, value);
-  }
-  return value;
-}
-
-function scopeOf(params) {
-  const sources = parseList(params.get('sources'));
-  const legacy = String(params.get('source') ?? '').trim();
-  if (sources.length === 0 && legacy) sources.push(legacy);
-  return { sources, types: parseList(params.get('types')) };
-}
-
-/** 一条记录是否落在筛选范围里。维度内是 OR（列表包含即命中），维度间是 AND。 */
-function inScope(record, scope) {
-  if (scope.sources.length > 0 && !scope.sources.includes(record.source)) return false;
-  if (scope.types.length > 0 && !scope.types.includes(record.type)) return false;
-  return true;
-}
-
-/**
- * 上一次的筛选结果。
- *
- * 前端每次搜索会同时发 /api/records 和 /api/pagescope，两者筛选参数完全一样；
- * 连续翻页也是同一套参数。只留上一次结果就够挡住这些重复计算 ——
- * 不设 TTL：过期时间会让「刚好翻页时重算」变成随机行为，不如只在
- * 记录 / 标签组真的变了时显式清掉（见 invalidateSelectCache 的调用点）。
- *
- * 含 is:dead-* / is:lost / missing 的查询不进缓存：它们依赖磁盘上的 imageIndex，
- * 变化比记录本身频繁，缓存住容易显示旧数字。
- */
-const selectCache = { key: '', list: null };
-
-/**
- * 让筛选缓存立刻失效。
- *
- * 记录增删、改标签、标签组编辑、同步、切账号之后都要调 ——
- * 缓存不再自动过期，漏掉一处就会一直返回旧结果。
- */
-function invalidateSelectCache() {
-  selectCache.key = '';
-  selectCache.list = null;
-}
-
-function selectParamsKey(params) {
-  // uid 必须算进 key：切账号后参数可能完全一样，不带上就会把上一个账号的
-  // 筛选结果直接端给新账号（2 秒窗口内）。
-  // sort 也要算：recent 档会剔除没看过的作品，和别的档位不是同一份列表。
-  const parts = [state.uid];
-  for (const key of ['sources', 'types', 'q', 'f', 'follow', 'r', 'special', 'tag', 'author_id', 'removed', 'missing', 'sort']) {
-    parts.push(params.get(key) ?? '');
-  }
-  return parts.join('\u0000');
-}
-
-function selectRecords(params, timing = null) {
-  const scope = scopeOf(params);
-  const queryText = (params.get('q') ?? '').trim();
-  // 默认过滤器（f）：与 q 各自编译后 AND，避免 `a OR b` 被外层 AND 改掉优先级
-  const filterText = (params.get('f') ?? '').trim();
-  // 「只看关注」（顶栏那颗开关）：同样单独编译再 AND，不拼进 f ——
-  // f 里可能写着 `a OR b`，拼字符串会把优先级改掉。
-  const followText = params.get('follow') === 'yes' ? 'follow:yes' : '';
-  // 评分筛选（r）：前端数字按钮拼出来的 `7/10` 或 `(7/10 OR 9/10)`
-  const ratingText = (params.get('r') ?? '').trim();
-  // 特殊筛选（special）：左栏那两个开关拼出来的 `is:unrated` / `(is:unrated AND is:untagged)`
-  const specialText = (params.get('special') ?? '').trim();
-  const tag = (params.get('tag') ?? '').trim();
-  const authorId = (params.get('author_id') ?? '').trim();
-  const missingOnly = params.get('missing') === '1';
-  const showRemoved = params.get('removed') === '1';
-
-  // 同参数的 records / pagescope 共用一次筛选结果（不设 TTL，只留上一次）
-  const cacheKey = selectParamsKey(params);
-  const cacheable = !missingOnly && !/\bis:(dead|lost|unavailable)\b/i.test(`${queryText} ${filterText}`);
-  if (cacheable && selectCache.list && selectCache.key === cacheKey) {
-    timing?.mark('cache', 'hit');
-    return { list: selectCache.list, scope };
-  }
-
-  // 池子只取一次：后面还要用同一个长度做计时对照
-  const pool = poolFor(scope);
-  timing?.mark('pool', `${pool.length}`);
-  let list = pool.filter((r) => inScope(r, scope));
-  timing?.mark('scope', `${pool.length}->${list.length}`);
-  if (!showRemoved) list = list.filter((r) => r.removed !== 'yes');
-  timing?.mark('removed', `${list.length}`);
-
-  // 标签组：搜索词命中组员时展开成同义词的 OR
-  const groups = state.tagGroups ? state.tagGroups.list() : [];
-  // 倒排召回结果按「标签词」缓存：`tag:a AND tag:b` 里每个词只搜一次，
-  // 之后每条记录只是 Set.has。一次请求里同一个词被多个条件用到也不会重复扫。
-  const tagSets = new Map();
-  // 召回本身（扫标签字典）的累计耗时。标签组展开后会有十几个词，
-  // 分开计才知道 query 段里有多少是召回、多少是逐条过滤。
-  let recallMs = 0;
-  let recallCount = 0;
-  const recall = (task) => {
-    const started = performance.now();
-    const set = task();
-    recallMs += performance.now() - started;
-    recallCount += 1;
-    return set;
-  };
-  // is:dead-* 需要知道「本地有没有可看的文件」「还有没有真的元数据」，查询层不猜，由这里给
-  const matchCtx = {
-    hasMedia,
-    hasMeta: hasUsableMeta,
-    tagSet: (text) => {
-      let set = tagSets.get(text);
-      if (set === undefined) {
-        set = recall(() => state.tagIndex.search(text));
-        tagSets.set(text, set);
-      }
-      return set;
-    },
-    tagGroup: (id, members) => recall(() => state.tagIndex.groupSet(id, members)),
-    // follow: 搜索条件只看作者和当前账号的关注关系，同样由这里给（查询层不碰 state）
-    isFollowed: (record) => state.follows.has(String(record.author_id ?? '')),
-    isPrivateFollow: (record) => state.privateFollows.has(String(record.author_id ?? '')),
-  };
-
-  // 几条条件各自编译后 AND。分开打点：搜索慢的时候要能看出是哪个词扫得久，
-  // 以及每个词过滤之后还剩多少（命中率低 = 后面的词还要扫满整个池子）。
-  for (const [label, text] of [['query', queryText], ['filter', filterText], ['follow', followText], ['rating', ratingText], ['special', specialText]]) {
-    if (!text) continue;
-    const ast = compileQuery(text, { groups });
-    if (!ast) continue;
-    const before = list.length;
-    list = list.filter((r) => matchQuery(ast, r, matchCtx));
-    timing?.mark(label, `${before}->${list.length}${recallCount ? ` recall=${recallMs.toFixed(0)}ms×${recallCount}` : ''}`);
-  }
-
-  if (tag) {
-    const before = list.length;
-    list = list.filter((r) => (r.bookmark_tags ?? []).includes(tag));
-    timing?.mark('tag', `${before}->${list.length}`);
-  }
-  if (authorId) {
-    const before = list.length;
-    list = list.filter((r) => String(r.author_id ?? '') === authorId);
-    timing?.mark('author', `${before}->${list.length}`);
-  }
-
-  // 按页判断：多页作品只下了首张也算「未下载完」
-  if (missingOnly) {
-    const before = list.length;
-    list = list.filter((r) => !isComplete(r));
-    timing?.mark('missing', `${before}->${list.length}`);
-  }
-
-  // 最近浏览：没点开过的作品不属于这一档，直接剔除。右栏 / 批量下载用的也是
-  // 同一份 selectRecords，所以「网格里看到多少」和「统计多少」照样对得上。
-  if (params.get('sort') === 'recent') {
-    const before = list.length;
-    list = list.filter((r) => Number(r.last_viewed) > 0);
-    timing?.mark('viewed', `${before}->${list.length}`);
-  }
-
-  if (cacheable) {
-    selectCache.key = cacheKey;
-    selectCache.list = list;
-  }
-
-  return { list, scope };
-}
-
 function decorate(record) {
   const entry = state.imageIndex.get(String(record.pid));
   const pages = entry ? [...entry.pages].sort((a, b) => a - b) : [];
-  const stats = pageStats(record);
+  const stats = pageStats(record, state.imageIndex);
   // 载入时已经洗过了，这里再兜一层：运行期被改写的简介（编辑接口等）同样不能漏
   const description = cleanDescription(record.description);
   return {
@@ -7543,162 +7220,21 @@ async function handleApi(req, res, url) {
     return sendJson(res, 404, { error: '没有封面' });
   }
 
-  // 列表：支持按来源、布尔查询、标签、作者、缺图筛选，以及三种排序
   if (url.startsWith('/api/records')) {
     const { list } = selectRecords(params, timing);
-    const sort = params.get('sort') ?? 'asc';
-    const seed = Number(params.get('seed') ?? 1) || 1;
-    const offset = Number(params.get('offset') ?? 0);
-    const limit = Math.min(Number(params.get('limit') ?? 120), 500);
-
-    const ordered = orderRecords(list, sort, seed);
-    timing?.mark('sort', sort);
-    const total = ordered.length;
-    const page = ordered.slice(offset, offset + limit).map(decorate);
-    timing?.mark('page', `${page.length}/${total} offset=${offset}`);
-    // 池子还在后台灌的时候，这里的 total 只是「已载入的那部分」。
-    // 前端必须知道自己看到的不是全集，否则会以为作品丢了。
-    return sendJson(res, 200, {
-      total,
-      offset,
-      limit,
-      items: page,
-      poolLoading: state.poolLoad.loading,
-      poolLoaded: state.poolLoad.loaded,
-      poolTotal: state.poolLoad.total,
-    });
+    return sendJson(res, 200, recordPage(list, params, state.poolLoad, decorate, timing));
   }
 
-  /* 右栏那 4 张卡片的账：**当前筛选下**的所有作品页。
-   *
-   * 网格是分页取的，前端手里只有看过的那一部分，算不出全集；这个数只能服务端来。
-   * 参数和 /api/records 完全一样（同一份 selectRecords），所以「网格里看到多少」
-   * 和「右栏统计多少」永远对得上。整条收藏就是不带筛选的同一件事。
-   */
   if (url.startsWith('/api/pagescope')) {
     const { list, scope } = selectRecords(params, timing);
-
-    let works = 0;
-    let total = 0;
-    let done = 0;
-    let dead = 0;
-    // 首张缺口：「只下首页」能不能点，按当前筛选这一批算，不按整个收藏算
-    let firstMissing = 0;
-
-    for (const record of list) {
-      works += 1;
-      // 失效 / 取消按作品记：那种没有页可算
-      if (record.removed === 'yes' || record.status === 'unavailable') {
-        dead += 1;
-        continue;
-      }
-      const stats = pageStats(record);
-      total += stats.total;
-      done += stats.have;
-      // 小说没有图片，和 /api/enqueue-all?mode=first 的口径保持一致
-      if (record.type !== 'novel' && stats.have === 0) firstMissing += 1;
-    }
-
+    const counts = countSelection(list, scope, state.imageIndex);
     timing?.mark('stats', `${list.length} 条`);
-    return sendJson(res, 200, {
-      sources: scope.sources,
-      types: scope.types,
-      works,
-      dead,
-      firstMissing,
-      pages: { total, done, missing: total - done },
-    });
+    return sendJson(res, 200, counts);
   }
 
-  // 作者聚合：默认按收藏作品数降序
   if (url.startsWith('/api/authors')) {
-    const scope = scopeOf(params);
-    timing?.mark('start');
-    const queryText = (params.get('q') ?? '').trim();
-    const ast = queryText ? compileQuery(queryText) : null;
-    // 作者面板的搜索同样支持 follow: —— 口径与作品列表一致
-    const followCtx = {
-      isFollowed: (record) => state.follows.has(String(record.author_id ?? '')),
-      isPrivateFollow: (record) => state.privateFollows.has(String(record.author_id ?? '')),
-    };
-    const followedOnly = params.get('followed') === '1';
-
-    const map = new Map();
-
-    for (const record of poolFor(scope)) {
-      if (!inScope(record, scope)) continue;
-      if (record.removed === 'yes') continue;
-      if (ast && !matchQuery(ast, record, followCtx)) continue;
-      if (record.status === 'unavailable') continue;
-      if (followedOnly && !state.follows.has(String(record.author_id ?? ''))) continue;
-
-      const key = String(record.author_id || record.author || '未知');
-      let entry = map.get(key);
-      if (!entry) {
-        entry = { author_id: key, name: record.author || '未知', count: 0, done: 0, sources: new Set() };
-        map.set(key, entry);
-      }
-      entry.count += 1;
-      entry.sources.add(record.source);
-      if (state.imageIndex.has(String(record.pid))) entry.done += 1;
-    }
-
-    // 来源 / 类型都不限时，索引里有、库里还没有作品的作者也列出来（0 件 + 红点）。
-    // 不列的话这些纯关注作者在左栏不出现，就没法逐个点进去抓 —— 也就永远没作品。
-    // 带了搜索词（q）就不加：没有作品就无从匹配。
-    const unfilteredScope = scopeIsOpen(scope);
-    if (unfilteredScope && !ast) {
-      for (const [artistId, artist] of state.artists) {
-        if (artistId === '0' || map.has(artistId)) continue;
-        if (followedOnly && !state.follows.has(artistId)) continue;
-        map.set(artistId, {
-          author_id: artistId,
-          name: artist.name || `#${artistId}`,
-          count: 0,
-          done: 0,
-          sources: new Set(),
-        });
-      }
-    }
-
-    // 只看关注时，把「关注了但一件都没收藏」的作者也补进来。
-    // 不补的话这些人在左栏根本没有一行，也就没法点进去抓作品 ——
-    // 而他们恰恰是最该抓的那批（一件收藏都没有，库里什么都没有）。
-    if (followedOnly) {
-      for (const artistId of state.follows.keys()) {
-        if (map.has(artistId)) continue;
-        map.set(artistId, {
-          author_id: artistId,
-          name: state.artists.get(artistId)?.name || `#${artistId}`,
-          count: 0,
-          done: 0,
-          sources: new Set(),
-        });
-      }
-    }
-
-    // 作者评分（按账号）与「库里有几件作品」（跨账号）都挂到行上：
-    // 评分用于左栏那排星星，works 用于作者页标题和「收藏了一部分」的对比
     const scores = loadRatings(state.db, state.uid);
-
-    const authors = [...map.values()]
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-      .map((item) => ({
-        ...item,
-        sources: [...item.sources],
-        works: state.artistWorks.get(item.author_id) ?? item.count,
-        score: scores.get(item.author_id)?.score ?? 0,
-        // 最后抓取时间：为空 = 从没完整抓过（界面显示红点，抓取时按全量）
-        last_sync: state.artists.get(item.author_id)?.last_sync ?? '',
-        // 下次计划：按作品更新节奏（低分再叠加惩罚）算出来的调度时间，悬停提示里要看
-        next_check_at: state.artists.get(item.author_id)?.next_check_at ?? '',
-        followed: state.follows.has(item.author_id),
-        // 悄悄关注：只对当前账号成立，不写进作者索引
-        followPrivate: state.privateFollows.has(item.author_id),
-      }));
-
-    timing?.mark('authors', `${authors.length} 位`);
-    return sendJson(res, 200, { total: authors.length, authors });
+    return sendJson(res, 200, listAuthors(catalogView(), params, scores, timing));
   }
 
   /* ── 作者评分 ──────────────────────────────────────────────
@@ -8275,176 +7811,8 @@ async function handleApi(req, res, url) {
     });
   }
 
-  // 当前来源用到的标签及数量，用于左栏的标签面板
-  // include=1 时把作品本身的标签也算进来；同一作品上的同名标签只计一次，
-  // 否则「收藏标签和作品标签重名」会被算成两个作品。
-  //
-  // 标签组：
-  //   · 组的 union 是去重后的作品数（同一作品打了多个成员标签只算一次），
-  //     同时也是列表里显示的数字，排序就用它 —— 显示和排序必须是同一个口径，
-  //     否则会出现「显示 190 却排在 407 和 338 之间」这种看起来像 bug 的情况；
-  //   · total（成员计数之和）只作为并列时的次级参考，不再参与主排序；
-  //   · 组内成员按「成员计数之和」排序，并保证挨在一起；
-  //   · 两个统计都跟随 include 开关，和单个标签的计数口径一致。
   if (url.startsWith('/api/tags')) {
-    const scope = scopeOf(params);
-    timing?.mark('start');
-    const includeWork = params.get('include') === '1';
-    // 作品标签的显示门槛（前端「冷门作品标签」那一项）。默认 5，传 0 表示不过滤。
-    // 注意它只挡「纯作品标签」：收藏标签（own > 0）和标签组成员永远保留 ——
-    // 那两类是用户自己维护的，被次数门槛筛掉会莫名其妙少东西。
-    const minWorkRaw = params.get('minWork');
-    const minWork = minWorkRaw === null ? 5 : Math.max(0, Math.floor(Number(minWorkRaw)) || 0);
-    const counter = new Map(); // 原始标签 -> { count, own }
-    const byNorm = new Map(); // 归一化标签 -> 次数（处理大小写不一致）
-    const groupDocs = state.tagGroups ? state.tagGroups.list() : [];
-    const groupSets = new Map(); // 组 id -> Set(pid)
-    // 评分按钮的 tooltip 和各分值筛选要用：分值 -> 作品数；以及未评分 / 未打标签两档的总数。
-    // 口径和标签计数一致 —— 只按来源分，不跟搜索、默认过滤器走。
-    const ratingCounts = new Map();
-    let unrated = 0;
-    let untagged = 0;
-
-    // 走进程级记忆表：这个循环是 250 万次调用，每次重新 trim + toLowerCase 太贵
-    const norm = normTag;
-
-    const groupOfTag = new Map();
-    for (const group of groupDocs) {
-      groupSets.set(group.id, new Set());
-      for (const tag of group.tags) groupOfTag.set(norm(tag), group);
-    }
-
-    const bump = (tag, isOwn) => {
-      const item = counter.get(tag) ?? { count: 0, own: 0 };
-      item.count += 1;
-      if (isOwn) item.own += 1;
-      counter.set(tag, item);
-      const key = norm(tag);
-      byNorm.set(key, (byNorm.get(key) ?? 0) + 1);
-    };
-
-    for (const record of poolFor(scope)) {
-      if (!inScope(record, scope)) continue;
-
-      // 同一作品上的同名标签只算一次；大小写不同视为同一个（和卡片上的去重一致）
-      const seen = new Set();
-      const pid = String(record.pid ?? '');
-
-      // 每条作品只算一次分：脏数据里可能挂着多个 n/10，取第一条，
-      // 和卡片、详情面板显示的那颗星是同一个判断
-      const ownTags = (record.bookmark_tags ?? []).filter((tag) => String(tag ?? '').trim() !== '');
-      const ratingValue = ownTags.map((tag) => parseRatingTag(tag)).find((value) => value !== null);
-
-      if (ratingValue === undefined) unrated += 1;
-      else ratingCounts.set(ratingValue, (ratingCounts.get(ratingValue) ?? 0) + 1);
-
-      // 未打标签：除了评分之外没有别的收藏标签（空标签、只有评分都算）
-      const hasRealTag = ownTags.some((tag) => parseRatingTag(tag) === null);
-      if (!hasRealTag) untagged += 1;
-
-      const hit = (tag, isOwn) => {
-        bump(tag, isOwn);
-        const group = groupOfTag.get(norm(tag));
-        if (group) groupSets.get(group.id)?.add(pid);
-      };
-
-      for (const tag of record.bookmark_tags ?? []) {
-        const key = norm(tag);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        hit(tag, true);
-      }
-
-      if (!includeWork) continue;
-
-      for (const tag of record.tags ?? []) {
-        const key = norm(tag);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        hit(tag, false);
-      }
-    }
-
-    const groups = groupDocs
-      .map((group) => {
-        const members = group.tags.map((tag) => ({
-          tag,
-          count: byNorm.get(norm(tag)) ?? 0,
-        }));
-        const total = members.reduce((sum, member) => sum + member.count, 0);
-        // 代表名 = 计数最多的成员；并列时取组内靠前的那个（先加入的）
-        const representative = members.reduce(
-          (best, member) => (member.count > best.count ? member : best),
-          members[0],
-        );
-        return {
-          id: group.id,
-          tags: [...group.tags],
-          members,
-          total,
-          union: groupSets.get(group.id)?.size ?? 0,
-          representative: representative?.tag ?? group.tags[0],
-        };
-      })
-      .sort(
-        (a, b) =>
-          b.union - a.union || b.total - a.total || a.representative.localeCompare(b.representative, 'zh'),
-      );
-
-    const summaryOf = new Map(groups.map((group) => [group.id, group]));
-
-    const list = [...counter.entries()]
-      // 冷门作品标签挡在列表外：它们占了标签总数的绝大部分（35 万作品时有 78% 只出现 1–4 次），
-      // 却几乎不会有人从列表里点。挡掉之后响应体从 10MB 降到 2MB 出头。
-      // 收藏标签和组员不受这个门槛约束 —— 那两样是用户自己建立、自己找得到的。
-      .filter(([tag, item]) => {
-        if (minWork <= 0) return true;
-        if (item.own > 0) return true;
-        if (groupOfTag.has(norm(tag))) return true;
-        return item.count >= minWork;
-      })
-      .map(([tag, item]) => {
-        const group = groupOfTag.get(norm(tag));
-        const summary = group ? summaryOf.get(group.id) : null;
-        return {
-          tag,
-          count: item.count,
-          own: item.own,
-          groupId: group?.id ?? null,
-          group: summary
-            ? {
-                id: summary.id,
-                representative: summary.representative,
-                size: summary.tags.length,
-                total: summary.total,
-                union: summary.union,
-              }
-            : null,
-          // 同组成员共用一个排序键（组的去重计数，和卡片上显示的数字一致），
-          // 组内再按自身计数排
-          sortKey: summary ? summary.union : item.count,
-        };
-      })
-      .sort((a, b) => {
-        if (a.sortKey !== b.sortKey) return b.sortKey - a.sortKey;
-        if (a.groupId !== b.groupId) {
-          // 成员必须相邻：组间按 id 排，未分组的沉到同分值的后面
-          if (!a.groupId) return 1;
-          if (!b.groupId) return -1;
-          return a.groupId.localeCompare(b.groupId);
-        }
-        return b.count - a.count || a.tag.localeCompare(b.tag, 'zh');
-      });
-
-    // 特殊筛选（未评分 / 未打标签）和评分按钮的 tooltip 就靠这几个数
-    const special = {
-      unrated,
-      untagged,
-      ratings: Object.fromEntries(ratingCounts),
-    };
-
-    timing?.mark('aggregate', `${list.length}/${counter.size} 个标签${includeWork ? ' +作品标签' : ''}${minWork > 0 ? ` · 门槛 ${minWork}` : ''}`);
-    return sendJson(res, 200, { tags: list, includeWork, minWork, groups, special });
+    return sendJson(res, 200, listTags(catalogView(), params, timing));
   }
 
   /* ── 标签组 ────────────────────────────────────────────────
@@ -9618,53 +8986,7 @@ async function handleApi(req, res, url) {
     // 磁盘上的禁令可能比内存新（手动改过 / 另一个实例写的），先同步进来
     if (state.guard) await state.guard.refresh();
 
-    let allPagesTotal = 0;
-    let allPagesDone = 0;
-
-    const sources = SOURCES.map((source) => {
-      let total = 0;
-      let done = 0;
-      let removed = 0;
-      let unavailable = 0;
-      let pagesTotal = 0;
-      let pagesDone = 0;
-      let firstMissing = 0; // 一张图都还没有的作品数，用来判断「只下首页」还有没有活干
-
-      for (const record of state.records) {
-        if (record.source !== source.key) continue;
-        total += 1;
-        if (record.removed === 'yes') {
-          removed += 1;
-          continue;
-        }
-        if (record.status === 'unavailable') {
-          unavailable += 1;
-          continue;
-        }
-
-        const stats = pageStats(record);
-        pagesTotal += stats.total;
-        pagesDone += stats.have;
-        if (stats.have >= stats.total) done += 1;
-        // 小说没有图片，不参与批量下首页
-        if (record.type !== 'novel' && stats.have === 0) firstMissing += 1;
-      }
-
-      allPagesTotal += pagesTotal;
-      allPagesDone += pagesDone;
-
-      return {
-        key: source.key,
-        label: source.label,
-        total,
-        done,
-        removed,
-        unavailable,
-        missing: total - done - removed - unavailable,
-        firstMissing,
-        pages: { total: pagesTotal, done: pagesDone, missing: pagesTotal - pagesDone },
-      };
-    });
+    const { sources, pages } = countSources(state.records, SOURCES, state.imageIndex);
 
     return sendJson(res, 200, {
       sources,
@@ -9682,7 +9004,7 @@ async function handleApi(req, res, url) {
       profile: profileJobSnapshot(),
       follows: followsJobSnapshot(),
       unavailable: [...state.unavailable],
-      pages: { total: allPagesTotal, done: allPagesDone, missing: allPagesTotal - allPagesDone },
+      pages,
       // 落盘状态跟着这个每秒一次的轮询走，前端发现写失败就提示，不用另开通道
       save: state.docs.status(),
     });
@@ -9711,7 +9033,7 @@ async function handleApi(req, res, url) {
         novelPids.push(record.pid);
         continue;
       }
-      const stats = pageStats(record);
+      const stats = pageStats(record, state.imageIndex);
       const hasDesc = hasDescription(record.pid, record);
 
       if (wantMode === 'first') {
