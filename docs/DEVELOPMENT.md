@@ -15,14 +15,22 @@ node --version
 npm --version
 npm ls --depth=0
 node --experimental-vm-modules tools/check-boundaries.mjs
-npm run selftest
+npm test
 ```
 
-- [package.json](../package.json) 要求 Node ≥ 22.13，使用 ESM、内置 `node:sqlite` 和原生浏览器脚本。评审环境是 Node 26.12.1、npm 11.7.0。没有 `npm start`、`npm test`、前端构建或通用 lint 脚本。离线测试不要求 Pixiv Cookie、AI 密钥、Telegram、ImageMagick 或 ffmpeg。
+- [package.json](../package.json) 要求 Node ≥ 22.13，使用 ESM、内置 `node:sqlite` 和原生浏览器脚本。评审环境是 Node 26.12.1、npm 11.7.0。没有 `npm start`、前端构建或通用 lint 脚本。离线测试不要求 Pixiv Cookie、AI 密钥、Telegram、ImageMagick 或 ffmpeg。
 - 新检出且依赖缺失时用 `npm ci` 按锁文件安装。它会替换已有 `node_modules`，不要把它当作每次开发的第一步。直接依赖是 `@google/genai`、`yauzl`。改依赖时检查 `package.json` 和锁文件的实际变化。自测会加载这些包，即使不测试翻译或视频也需要安装。
-- [边界检查](../tools/check-boundaries.mjs) 通过 Node 的 VM 模块解析器读取 `src/`、`server/`、`web/`、`tools/` 四个目录下的 JS 和 MJS，不启动应用。它检查本地静态导入与重导出、大小写、循环、生产模块反向依赖、规则模块依赖和入口误用。Node 可能打印实验功能提示。规则集在 `rules`，新增无 I/O 规则模块时同步登记。不要把数据库或网络适配器加入规则集来消除错误。
-- 检查不执行代码，不追踪动态导入，不验证依赖包的导出、运行时全局变量或 HTML 资源，不证明业务正确，也不能验证依赖包已安装。`node --experimental-vm-modules tools/check-boundaries.mjs --tracked` 还会检查上述四个目录里所有 JS 源文件是否进入 Git 索引。开发中未暂存的新文件会报告，交付文档时另看 `git status --short --untracked-files=all`。此检查不代替审阅暂存区内容。
-- [自测](../src/selftest.mjs) 是顺序执行的脚本，使用临时目录、假服务和独立实例锁名。以退出码和失败名称为准。2026-12-12 基线为 164 项通过。不要把这个数量写成恒定阈值。
+- [边界检查](../tools/check-boundaries.mjs) 通过 Node 的 VM 模块解析器读取 `src/`、`server/`、`web/`、`tools/`、`test/` 五个目录下的 JS 和 MJS，不启动应用。它检查本地静态导入与重导出、大小写、循环、生产模块反向依赖、规则模块依赖和入口误用。Node 可能打印实验功能提示。规则集在 `rules`，新增无 I/O 规则模块时同步登记。不要把数据库或网络适配器加入规则集来消除错误。
+- 检查不执行代码，不追踪动态导入，不验证依赖包的导出、运行时全局变量或 HTML 资源，不证明业务正确，也不能验证依赖包已安装。`node --experimental-vm-modules tools/check-boundaries.mjs --tracked` 还会检查上述五个目录里所有 JS 源文件是否进入 Git 索引。开发中未暂存的新文件会报告，交付文档时另看 `git status --short --untracked-files=all`。此检查不代替审阅暂存区内容。
+- `npm test` 先执行 `npm run selftest` 的[顺序自测](../src/selftest.mjs)，再运行 `node --test "test/*.test.mjs"`。使用临时目录、假服务和独立实例锁名。以退出码和失败名称为准，不把历史用例数量设为阈值。
+
+| 单独运行 | 适用改动 | 至少保留的反例 |
+| --- | --- | --- |
+| `node --test test/catalog.test.mjs` | 筛选、作者和标签聚合、页数、SQLite 投影 | 旧参数切换公开和私密、账号切换、半下载作品、未收藏作品有其他账号的收藏 |
+| `node --test test/settings.test.mjs` | 配置字段、文件写入、调度暂停 | 未知字段、非法补丁、超限后补写、两个标签页和调度器同时写 |
+| `node --test test/web.test.mjs` | 浏览器偏好、设置并发、筛选与后端匹配 | 请求未返回时同键改回、另一个键改变、重试、查询参数和服务端筛选组合 |
+
+浏览器单测用 VM、模拟定时器和假 API。交互验收还需在隔离副本中检查静态资源、页面启动与真实 DOM 事件。
 
 ### 离线重现已知问题
 
@@ -74,6 +82,7 @@ try {
 
 - 应用从 `server/server.mjs` 所在位置计算根目录，切换终端当前目录无法隔离数据。入口导入即执行 `main`，会检查实例锁、打开并升级库、读取账号、写缓存、可能发请求和启动后台调度。浏览界面也可能触发自动下载。不要在单元测试里 import 入口。
 - 新检出没有 `data/PERView.db`。当前没有空库初始化命令。若要做空库界面冒烟，先准备**独立、无个人数据的项目副本**，只带代码和依赖，不复制 `config.json`、`.secrets`、数据、媒体、缓存或日志。使用无外网的测试环境，确认现有单实例未占用。专门的演示库可按下例建在该副本。若已有数据目录，命令会停止。不要在日用副本执行。
+- 浏览器验收使用单独的临时用户数据目录，不复用日常 Chrome 配置。只向本次启动的服务发退出指令，禁止按进程名关闭 Chrome 或 Node。
 - 在独立副本中，先执行以下建库步骤，检查成功后再单独启动。
 
 ```powershell
@@ -119,8 +128,8 @@ node server/server.mjs --no-open
 ### C. 修改搜索条件、列表范围或排序
 
 1. 先判定需求影响成员资格、顺序、展示还是三者组合。纯查询词在 `src/query.mjs` 的识别、编译与匹配处实现。有账号、媒体或标签上下文时通过 `matchCtx` 注入。缺值、大小写、引号、否定和 AND/OR 优先级都要测。
-2. `scopeParams → filterParams → listParams → buildQuery` 是前端列表参数链。`sources` 传四源键，顶栏用公开和私密分组。`follow=yes` 用于网格，`followed=1` 仍用于作者聚合及抓取范围。`loadState` 的页面 URL 和后端 API 参数不是完全相同的协议。
-3. 后端核对 `scopeOf/inScope/poolFor/selectRecords/selectParamsKey`。所有影响成员资格的输入都要入缓存键或明确不缓存。筛选条件各自编译再 AND，禁止拼接原始搜索串。再看 `/api/pagescope`、`/api/enqueue-all`、简介预览与来源单行按钮。
+2. [前端筛选](../web/filters.js)按 `scopeParams → filterParams → listParams` 构造参数。`web/app.js` 中的 `buildQuery` 只追加分页。`sources` 传四源键，顶栏用公开和私密分组。`follow=yes` 用于网格，`followed=1` 仍用于作者聚合及抓取范围。`loadState` 的页面 URL 和后端 API 参数不是完全相同的协议。
+3. 后端范围规则在 `src/catalog-scope.mjs` 的 `scopeOf/inScope/poolFor`。筛选入口在 `server/catalog.mjs`，新条件先接入 `selectionOf`，再核对 `selectRecords/selectParamsKey`。所有影响成员资格的输入都要入缓存键或明确不缓存。筛选条件各自编译再 AND，禁止拼接原始搜索串。再看 `/api/pagescope`、`/api/enqueue-all`、简介预览与来源单行按钮。
 4. 排序改 `orderRecords` 并核对 `effectiveSort/syncSortUI`。随机顺序固定种子，跨页稳定。`recent` 会排除未查看项。排序不要就地修改共享查询数组。
 5. 验收两次相邻查询只改一个维度，先热缓存再交换顺序。比较 `records.total` 与 `pagescope.works`。下载候选只允许因已完成、失效等明确资格规则减少。左栏有独立聚合口径，按需求验证联动。
 
@@ -141,10 +150,10 @@ node server/server.mjs --no-open
 ### F. 路由、偏好与界面
 
 - 入口先对照 `http.createServer` 与 `handleApi`。新路由限定方法、精确路径、参数范围和最大请求量。保留旧调用方依赖的字段及状态码。长任务返回启动状态，提供进度、停止和失败后重试路径。资源 GET 可能触发下载，离线验收须控制请求。
-- 后端参数要一起检查 `DEFAULT_CONFIG/withDefaults`、`config.example.json`、`CONFIG_FIELDS/coerceConfigValue`、保存及热更新、真实消费位置。当前表中只有 `launch.port` 标记为需要重启。模板里的 `download.dir` 不会改变服务端根目录常量。隐藏敏感值时同时改读取、保存应答和前端差分，留空保留与明确清空要可区分。
-- UI 偏好核对 `DEFAULT_SETTINGS → pickKnown/upgradeSettings → saveSettings/changedPatch → flushSettings`。新增「存为默认」维度还要改 `filterDefaultMatches/saveFilterDefault/loadState`。只改临时状态时不应覆盖已固定的默认值。
+- 后端参数要一起检查 `DEFAULT_CONFIG/withDefaults`、`config.example.json`、`server/config-editor.mjs` 的 `CONFIG_FIELDS/coerceConfigValue/planConfigPatch`、保存及热更新、真实消费位置。当前表中只有 `launch.port` 标记为需要重启。模板里的 `download.dir` 不会改变服务端根目录常量。隐藏敏感值时同时改读取、保存应答和前端差分，留空保留与明确清空要可区分。
+- UI 偏好核对 `web/preferences.js` 的 `DEFAULT_SETTINGS → pickKnown/upgradeSettings → saveSettings/changedPatch → flushSettings`。加载和重置时保持 `settings` 引用不变。服务端偏好写入统一走 `server/viewer-settings.mjs` 中同一个实例，勿自行读改写。新增「存为默认」维度还要改 `filterDefaultMatches/saveFilterDefault/loadState`。只改临时状态时不应覆盖已固定的默认值。
 - 网格只画可见区域。异步结果检查代次、当前 PID 和页码，关闭弹层时取消定时器和过期更新。远端标题、正文、标签和错误优先用 `textContent`。HTML 模板中转义文本和属性，链接限制协议。交互补键盘、焦点恢复和 `aria-pressed/aria-label`。
-- 修改 `app.js`、`style.css`、`edge-scroll.js` 后在 `web/index.html` 分别递增所改文件 `?v=`。新文件保持 `serveStatic` 允许的顶层文件名与正确 MIME。前端目前用普通 script 标签，不能直接把模块语法写进去而不改加载方式。
+- 修改 `preferences.js`、`filters.js`、`app.js`、`style.css`、`edge-scroll.js` 后在 `web/index.html` 分别递增所改文件 `?v=`。新文件保持 `serveStatic` 允许的顶层文件名与正确 MIME。前端目前用普通 script 标签，不能直接把模块语法写进去而不改加载方式。
 
 ### G. 启动器和 Windows 文件
 
@@ -185,7 +194,7 @@ Remove-Item -LiteralPath $out
 
 ```powershell
 node --experimental-vm-modules tools/check-boundaries.mjs
-npm run selftest
+npm test
 git diff --check
 git diff --cached --check
 git status --short --untracked-files=all

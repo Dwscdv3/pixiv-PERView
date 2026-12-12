@@ -11,7 +11,9 @@ flowchart LR
     Tray["Windows 托盘 PERView.exe"] -->|"子进程与标准流"| S["Node 单实例服务"]
     Cmd["PERView.cmd"] --> S
     W["浏览器 web/"] <-->|"127.0.0.1 HTTP"| S
-    S --> Rules["查询、同步、调度、任务排序"]
+    S --> Catalog["catalog.mjs 筛选与聚合"]
+    Catalog --> Rules["范围、查询、排序与统计规则"]
+    S --> Jobs["同步、调度、任务排序"]
     S --> Docs["live-docs 收藏内存文档"]
     Docs -->|"saveDoc 回调"| DB["db.mjs / SQLite"]
     S --> DB
@@ -30,13 +32,15 @@ flowchart LR
 | 职责 | 当前实现 | 扩展边界 |
 | --- | --- | --- |
 | 启停、集成、接口 | `server/server.mjs`、`server/instance-lock.mjs`、`launcher/PERView.cs` | 保持入口薄，新增可测逻辑显式接收依赖。不要让其他生产模块导入启动脚本 |
+| 作品列表和侧栏 | `server/catalog.mjs`、`src/catalog-scope.mjs`、`src/tag-summary.mjs` | 入口提供当前视图和装饰函数。成员资格和页数由同一套规则判定，作者和标签另有独立聚合范围 |
+| 后端配置与偏好 | `src/config.mjs`、`server/config-editor.mjs`、`server/viewer-settings.mjs` | 面板字段校验、主配置写盘、偏好串行合并各有独立入口。运行时应用和外部服务仍由入口协调 |
 | 纯规则和索引 | `src/query.mjs`、`tag-index.mjs`、`rating.mjs`、`tag-convert.mjs`、`record-order.mjs`、`queue-order.mjs`、`artist-schedule.mjs` | 输入对象、上下文和时钟，输出结果或维护实例自己的索引。规则层不认识 HTTP、SQLite、页面和全局服务 |
 | 归一化 | `pixiv.mjs`、`time.mjs`、`html-text.mjs`、`placeholder.mjs`、`intern.mjs` | 第三方字段在入口归一。字符串池只优化内存，业务判断按值比较 |
 | 用例 | `sync.mjs`、`channels.mjs`、`bookmark-tags.mjs`、`bookmark-edit.mjs`、`artist-fetch.mjs` | 接收客户端、记录和回调。合并策略、进度和取消可注入假实现 |
 | 落盘 | `db.mjs`、`live-docs.mjs`、`accounts.mjs`、`tag-groups.mjs`、`server/media.mjs` | 区分按账号、跨账号和文件。`store.mjs` 仍参与旧 JSON、差分和文件工具，日常收藏写入走 SQLite |
 | 传输与外部服务 | `http.mjs`、`pixiv.mjs`、`guard.mjs`、`pacer.mjs`、`ai.mjs`、`telegram.mjs` | 复用代理、限速、鉴权及有效的停止路径。外部写操作单独处理部分成功，避免无条件重试 |
 | 媒体 | `download.mjs`、`magick.mjs`、`server/media.mjs`、`server/ugoira.mjs` 和服务端队列 | 文件、索引、任务状态分别维护。图像进度解析与执行子进程分开 |
-| 浏览器 | `web/index.html`、`app.js`、`style.css`、`edge-scroll.js` | 原生 DOM、稀疏分页和虚拟网格。UI 传意图，后端决定全集与任务状态 |
+| 浏览器 | `web/index.html`、`preferences.js`、`filters.js`、`app.js`、`style.css`、`edge-scroll.js` | 原生 DOM、稀疏分页和虚拟网格。UI 传意图，后端决定全集与任务状态 |
 
 ### 启动、换号与退出
 
@@ -103,7 +107,13 @@ flowchart LR
 | 媒体增删、失效变化 | `media`、`imageIndex`、缩略图、统计缓存、媒体相关筛选 | 核对 `resolve`、`pageStats`、页数统计、详情、重新启动后是否一致 |
 | 换号 | 文档、池、关注、组、账号级任务及其回调、筛选和界面缓存 | 用相同查询、相同组 ID、不同关注关系做 A→B→A，延迟旧请求至 B 就绪之后 |
 
+[服务端查询](../server/catalog.mjs)通过 `createRecordSelector(catalogView)` 创建选择器。`selectRecords` 每次调用都取当前账号和索引引用。`selectionOf` 只解析一次参数，`selectParamsKey` 使用 UID 和解析结果。旧版单来源 `source` 只在 `sources` 为空时生效。排序中仅 `recent` 改变成员资格。分页和随机种子不影响筛选缓存。`missing=1` 和依赖媒体的失效查询跳过缓存。更新原地对象时仍要显式调用 `invalidateSelectCache`。
+
 `selectRecords` 组合 `q/f/follow/r/special` 各自编译的 AST，维度间 AND。`tag` 参数精确筛收藏标签，`tag:词` 走作品和收藏标签的子串召回，普通词走 `haystackOf`。`sort=recent` 还改变成员资格。列表再经 `orderRecords → slice → decorate`。`/api/pagescope` 和 `/api/enqueue-all` 复用筛选，下载另排除已取消、失效、已完成等不可执行项。左栏聚合有自己的范围，不能强行等同于搜索结果。
+
+[范围与页数](../src/catalog-scope.mjs)中的 `countSelection` 面向当前筛选，`countSources` 一次遍历全部收藏，按四个来源输出。两者共用 `countWork`。已取消优先于失效，均按作品记且不计页数。小说正文和动图各计一页，静态多页最多按总页数计。`firstMissing` 仍表示非小说且本地零页的作品数，不能据此推断某个文件一定缺失。
+
+`db.mjs` 由 `ARTWORK_FIELDS` 生成读取列，收藏、作者页和未收藏作品都经 `toRecord`。批量、同步、单作者读取未收藏作品共用 `LOOSE_SELECT` 和 `LOOSE_ORDER`。不要合并作者页与未收藏页的排序，前者还要返回当前账号的收藏信息。变更字段时要对照 [跨账号读取测试](../test/catalog.test.mjs)。
 
 ## 4. 媒体和后台任务
 
@@ -121,12 +131,14 @@ flowchart LR
 
 ## 5. 浏览器契约
 
-`init → loadSettings → applySettings → loadState` 后，再加载账号、标签用量和缩略图版本，启动网格、侧栏和轮询。服务端设置优先，读取失败可用本机副本。`settingsSaved` 是已确认快照。偏好只发变化键，后端 `queueSettingsWrite` 串行浅合并。配置面板另走 `/api/config`。
+`init → loadSettings → applySettings → loadState` 后，再加载账号、标签用量和缩略图版本，启动网格、侧栏和轮询。服务端设置优先，读取失败可用本机副本。[偏好脚本](../web/preferences.js)保持 `settings` 引用稳定，加载和重置时原地更新。[筛选脚本](../web/filters.js)和页面事件因此能读到同一组现值。保存只发变化键，成功后只把请求体里的字段合入 `settingsSaved`。保存期间发生的新修改仍须补发。
+
+[偏好存储](../server/viewer-settings.mjs)由服务入口按文件创建一次。界面 `patch` 和调度器 `savePaused` 共用 `queueSettingsWrite`，在队列内重读、浅合并、写临时文件再替换。配置面板另走 `/api/config`。[配置编辑](../server/config-editor.mjs)的 `planConfigPatch` 在副本上校验，生成主配置、变更字段和节奏、守卫、分享补丁。路由写盘后叠默认值、重设账号路径并热应用。主配置与分享设置仍分开落盘，不能假定两个文件有共同事务。
 
 | 入口 | 主要契约 | 消费者 |
 | --- | --- | --- |
 | `GET /api/state` | `sources/types/artists/records/pool/account/save`，部分载入时数量会变 | `loadState`、`watchPoolLoad` |
-| `GET /api/records` | `sources/types/q/f/follow/r/special/tag/author_id/sort/seed/offset/limit`，返回 `items/total/offset/limit` 及池进度 | `loadGridPage`，默认 120 条，后端上限 500 |
+| `GET /api/records` | `sources/source/types/q/f/follow/r/special/tag/author_id/removed/missing/sort/seed/offset/limit`，返回 `items/total/offset/limit` 及池进度 | `loadGridPage`，默认 120 条，后端上限 500 |
 | `GET /api/pagescope` | `works/dead/firstMissing/pages.{total,done,missing}`，使用相同列表参数 | `refreshScopeStats` |
 | `GET /api/queue`、`/api/stats`、`/api/progress` | 快照、慢统计和任务进度，长任务由轮询收尾 | `fastPoll`、`pollQueue`、进度组件 |
 | `POST /api/bookmark`、`POST /api/bookmark/remove`、`POST /api/bookmark/rating` | 传 PID、来源和编辑意图。评分标签满时 409 交用户选择 | 收藏编辑器、快速评分、卡片更新 |
