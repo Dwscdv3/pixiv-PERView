@@ -126,6 +126,8 @@ flowchart LR
 
 - `queue.queued` 覆盖排队加活动任务。`pending/pendingFast` 按车道排队，`actives` 按任务键保存执行项。`spliceOut → mergeHeadPages → insertBatch` 保证提升顺序。`auto` 与显式版本有重叠，检查等价任务及已交编码的页。`queue.failed` 按任务记录，UI 可按作品汇总。
 - `laneWorker` 负责下载分派。`pushEncode → pumpEncodeQueue` 串行处理主编码，`waitEncode` 等结果。缩略图有独立并发限制。`mediaJob` 是批量维护的进度和停止入口，`verifyState` 管完整性校验。停止待办、正在运行、编码中、失败、已完成的语义需分别验证。
+- **列表不能等待头像上游**。[头像后台任务](../server/avatar-requests.mjs)按作者 UID 去重，最多 2 个活动、32 个等待，独立于本地缩略图转换。`GET /api/avatar/:uid` 命中即发图，未命中立即给不可缓存的 SVG 占位。保留 `X-Avatar: ready/pending`。`HEAD` 只查状态，既不读文件正文也不启动下载。pending 时 `X-Avatar-Job` 的 busy 表示已排队或运行中，deferred 表示满载，idle 允许重新 GET，missing 终止探测。切号和更换当前账号凭据时调用 `requestAvatar.reset()`，旧代次不能写回迟到的作者资料。
+- [列表媒体调度](../web/list-media.js)串行探测头像，共用同一地址的结果。详情、账号按钮、菜单和侧栏都需要自动换图。网格缩略图、封面、动图海报合计最多 4 个在途，限制在赋值 `img.src` 之前。虚拟行临时离屏可重新挂载，彻底回收和重画才取消旧请求。不要把等待网络放回 `withThumbSlot`。
 - API 和图片请求分用 `RateLimiter`。`fast` 走独立链，`bypassPacer` 仅跳过一次长暂停。共享 `RequestPacer` 管节奏，`createGuard` 管警告、日额度和巡检。交互优先级不改变账号、额度或禁令。守卫的启动、入队、开始执行和完成记账不能互相替代。
 - `state.media.resolve` 按版本和磁盘可用性选文件，`state.imageIndex` 用于快速判断页面完成度，`mediaStats.read(uid)` 另有缓存。三者一致是目标。原图仅有一份时禁止把“已有索引行”直接当作“已有可用替代文件”。
 

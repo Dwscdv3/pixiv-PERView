@@ -1480,87 +1480,23 @@ function authorRowHtml(a) {
     </div>`;
 }
 
-/**
- * 作者头像：占位图自己换成真图。
- *
- * /api/avatar/ 没缓存时后端最多等 2.5 秒，超时先给灰色占位（`X-Avatar: pending`）。
- * `<img>` 不会因为磁盘上的文件出现了就自己重取 —— 同一个 src 只会一直画那张占位，
- * 要等虚拟列表把这一行重建才换。所以这里对还没就绪的头像做退避探测，
- * 命中后把 src 换成带随机参数的同一地址（**必须换 URL**，否则浏览器直接用那张 no-store 的占位）。
- *
- * 探测用 HEAD：后端照常走「等一会儿再回答」的路径，所以每次最多占 2.5 秒连接。
- * 一屏十几个作者会一起探测，用 3 个槽位排队，别把本地已缓存的图挤掉。
- */
-const AVATAR_PROBE_DELAYS = [1500, 3000, 6000];
-const AVATAR_PROBE_LIMIT = 3;
-const avatarProbeState = { active: 0, waiting: [], ready: new Set(), pending: new Set() };
+// 侧栏、详情、账号按钮和账号菜单共用补图逻辑。占位立即返回，慢请求留在后台。
+const probePendingAvatar = createAvatarMonitor(async (src) => {
+  const res = await fetch(src, { cache: 'no-store', method: 'HEAD', signal: AbortSignal.timeout(5000) });
+  if (!res.ok) return 'error';
+  if (res.headers.get('X-Avatar') === 'ready') return 'ready';
+  return res.headers.get('X-Avatar-Job') || 'idle';
+});
 
-function withAvatarProbeSlot(task) {
-  return new Promise((resolve, reject) => {
-    const run = () => {
-      avatarProbeState.active += 1;
-      Promise.resolve()
-        .then(task)
-        .then(resolve, reject)
-        .finally(() => {
-          avatarProbeState.active -= 1;
-          const next = avatarProbeState.waiting.shift();
-          if (next) next();
-        });
-    };
-    if (avatarProbeState.active < AVATAR_PROBE_LIMIT) run();
-    else avatarProbeState.waiting.push(run);
-  });
-}
-
-function probePendingAvatar(img) {
-  const src = img.getAttribute('src');
-  if (!src || !src.startsWith('/api/avatar/')) return;
-  // 本会话已经确认是真图的，直接跳过：列表重建时它会命中 86400 的浏览器缓存
-  if (avatarProbeState.ready.has(src)) return;
-  // 同一个头像同时只追一条链，别让重建出来的新 img 又起一条
-  if (avatarProbeState.pending.has(src)) return;
-  avatarProbeState.pending.add(src);
-
-  const giveUp = () => avatarProbeState.pending.delete(src);
-
-  const attempt = (n) => {
-    if (!img.isConnected) return giveUp();
-    withAvatarProbeSlot(() => fetch(src, { cache: 'no-store', method: 'HEAD' }))
-      .then((res) => {
-        if (!img.isConnected) return giveUp();
-        if (res.headers.get('X-Avatar') === 'ready') {
-          avatarProbeState.pending.delete(src);
-          avatarProbeState.ready.add(src);
-          img.src = `${src}${src.includes('?') ? '&' : '?'}r=${Date.now().toString(36)}`;
-          return;
-        }
-        if (n + 1 >= AVATAR_PROBE_DELAYS.length) return giveUp();
-        setTimeout(() => attempt(n + 1), AVATAR_PROBE_DELAYS[n + 1]);
-      })
-      .catch(() => {
-        if (n + 1 >= AVATAR_PROBE_DELAYS.length) return giveUp();
-        setTimeout(() => attempt(n + 1), AVATAR_PROBE_DELAYS[n + 1]);
-      });
-  };
-
-  setTimeout(() => attempt(0), AVATAR_PROBE_DELAYS[0]);
-}
-
-/**
- * 「补齐作者头像」跑完：页面上还画着灰色占位的头像重新探一遍。
- *
- * 探测链放弃过的 src 只是从 pending 里删掉、没进 ready，所以再调一次就会重新追；
- * 已经拿到真图的那些跳过，不白花请求。
- */
-function reprobeAvatars() {
-  for (const img of document.querySelectorAll('img.avatar, img.author-avatar, img.acct-avatar')) {
-    if (!img.isConnected) continue;
-    const src = img.getAttribute('src') ?? '';
-    if (!src.startsWith('/api/avatar/')) continue;
-    if (avatarProbeState.ready.has(src)) continue;
+document.addEventListener('load', (event) => {
+  const img = event.target;
+  if (img.tagName === 'IMG' && img.getAttribute('src')?.startsWith('/api/avatar/')) {
     probePendingAvatar(img);
   }
+}, true);
+
+function reprobeAvatars() {
+  for (const img of document.querySelectorAll('img[src^="/api/avatar/"]')) probePendingAvatar(img);
 }
 
 /** 找到高度区间包含 value 的项下标（prefix 长度 = 项数 + 1）。 */
@@ -1648,9 +1584,6 @@ function paintSidebar(force = false) {
     box.dispatchEvent(new Event('scroll'));
     scheduleSidebarPaint();
   }
-
-  // 新画出来的头像里，还没拿到真图的那种自己会退避重追（见 probePendingAvatar）
-  for (const img of box.querySelectorAll('img.avatar')) probePendingAvatar(img);
 }
 
 function scheduleSidebarPaint() {
@@ -2986,7 +2919,10 @@ function gridRowEstimate() {
   return colW * ratio + 2 + (settings.overlayInfo ? 0 : info);
 }
 
+const gridImages = createGridImageLoader();
+
 function forgetCard(card) {
+  gridImages.cancel(card);
   const pid = String(card.dataset.pid);
   if (state.cardMap.get(pid) === card) state.cardMap.delete(pid);
   state.observer?.unobserve(card);
@@ -2994,6 +2930,7 @@ function forgetCard(card) {
 
 /** 清掉所有行元素，但保留记录和布局。 */
 function clearGridRows() {
+  gridImages.clear();
   for (const el of gridView.rows.values()) el.remove();
   gridView.rows.clear();
   for (const card of state.cardMap.values()) state.observer?.unobserve(card);
@@ -3060,7 +2997,10 @@ function syncGridRow(el, index) {
     if (!record) {
       // 页还没到：占位卡顶住位置
       if (!card) el.appendChild(makeSkeletonCard());
-      else if (!card.classList.contains('card-skel')) el.replaceChild(makeSkeletonCard(), card);
+      else if (!card.classList.contains('card-skel')) {
+        forgetCard(card);
+        el.replaceChild(makeSkeletonCard(), card);
+      }
       continue;
     }
     if (!card) {
@@ -3171,6 +3111,7 @@ function paintGrid(force = false) {
     }
     if (el.parentNode !== els.grid) els.grid.appendChild(el);
   }
+  gridImages.resume();
 
   // 视口外的行先摘下；离得太远的直接回收，避免整个列表都留在内存里
   for (const [i, el] of gridView.rows) {
@@ -3365,7 +3306,7 @@ function loadCardImage(card) {
     },
     { once: true },
   );
-  img.src = img.dataset.src;
+  gridImages.enqueue(card, img, img.dataset.src);
   delete img.dataset.src;
 }
 
@@ -4056,6 +3997,7 @@ const DEAD_LABEL = {
 };
 
 function refreshCard(card, record) {
+  gridImages.cancel(card);
   card._record = record;
   card._sig = cardSignature(record);
   renderCardInner(card, record);

@@ -120,6 +120,7 @@ import { translateWithGoogle, AiError } from '../src/ai.mjs';
 import { htmlToText } from '../src/html-text.mjs';
 import { inScope, pageStats, poolFor, scopeIsOpen, scopeOf, countSelection, countSources } from '../src/catalog-scope.mjs';
 import { createRecordSelector, listAuthors, listTags, recordPage } from './catalog.mjs';
+import { createAvatarRequests } from './avatar-requests.mjs';
 import {
   applyUserDataDir,
   ensureUserDirs,
@@ -4971,14 +4972,6 @@ const THUMB_SHORT_SIDE = 512;
 const THUMB_MAX_RATIO = 2;
 const THUMB_DEFAULT_QUALITY = 50;
 
-/**
- * /api/avatar/ 没缓存时最多陪前端等多久。
- *
- * 短到不至于占满浏览器的 6 条同源连接，又够一次 ajax + 一张小图的往返；
- * 超时就回占位，前端按 X-Avatar: pending 退避重试。
- */
-const AVATAR_WAIT_MS = 2500;
-
 /** 缩略图质量走配置；运行时现读，改完不用重启。 */
 function thumbQuality() {
   const q = Math.round(Number(state.config?.download?.thumbQuality));
@@ -5406,6 +5399,7 @@ function sendJson(res, status, payload) {
 }
 
 function sendFile(res, filePath, contentType, cacheControl = 'no-cache', extraHeaders = null) {
+  if (res.destroyed) return;
   const stat = fs.statSync(filePath);
   res.writeHead(200, {
     'Content-Type': contentType,
@@ -5413,7 +5407,11 @@ function sendFile(res, filePath, contentType, cacheControl = 'no-cache', extraHe
     'Cache-Control': cacheControl,
     ...extraHeaders,
   });
-  fs.createReadStream(filePath).pipe(res);
+  if (res.req.method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(filePath);
+  res.once('close', () => stream.destroy());
+  stream.once('error', (err) => res.destroy(err));
+  stream.pipe(res);
 }
 
 /**
@@ -6126,7 +6124,7 @@ function saveArtistProfile(uid, body) {
   if (row) Object.assign(row, fields, name ? { name } : {}, { profile_at: at });
 }
 
-async function ensureAvatar(uid) {
+async function ensureAvatar(uid, current) {
   const key = String(uid);
   if (!/^\d+$/.test(key)) return null;
 
@@ -6140,46 +6138,47 @@ async function ensureAvatar(uid) {
 
   const target = path.join(THUMB_DIR, `avatar-${key}.jpg`);
 
-  const jobKey = `avatar:${key}`;
-  if (state.thumbJobs.has(jobKey)) return state.thumbJobs.get(jobKey);
+  // 头像只有用户把卡片滚到眼前时才取，属于用户动作，走快速车道。
+  // full=1 才带简介与联系方式，顺手把作者资料补齐（只对索引里的作者，账号自己的头像不需要）。
+  const body = await state.client.ajax(
+    `/ajax/user/${key}`,
+    known ? { full: 1, lang: 'zh' } : { lang: 'zh' },
+    { fast: true },
+  );
+  if (!current()) return null;
+  if (known) saveArtistProfile(key, body);
+  if (cached) return cached;
 
-  const job = withThumbSlot(async () => {
-    // 头像只有用户把卡片滚到眼前时才取，属于用户动作，走快速车道。
-    // full=1 才带简介与联系方式，顺手把作者资料补齐（只对索引里的作者，账号自己的头像不需要）。
-    const body = await state.client.ajax(
-      `/ajax/user/${key}`,
-      known ? { full: 1, lang: 'zh' } : { lang: 'zh' },
-      { fast: true },
-    );
-    if (known) saveArtistProfile(key, body);
-    if (cached) return cached;
+  const url = body.imageBig ?? body.image;
+  if (!url) return null;
 
-    const url = body.imageBig ?? body.image;
-    if (!url) return null;
+  // 头像只是装饰：走快速车道，别让一张可选的小图占着浏览器连接等长休息
+  const res = await state.imageLimiter.run(
+    () =>
+      httpsGetWithRetry(url, {
+        proxy: state.config?.proxy,
+        binary: true,
+        timeoutMs: 30000,
+        headers: { Referer: 'https://www.pixiv.net/', 'User-Agent': 'Mozilla/5.0' },
+      }),
+    { fast: true },
+  );
+  if (res.status !== 200 || !current()) return null;
 
-    // 头像只是装饰：走快速车道，别让一张可选的小图占着浏览器连接等长休息
-    const res = await state.imageLimiter.run(
-      () =>
-        httpsGetWithRetry(url, {
-          proxy: state.config?.proxy,
-          binary: true,
-          timeoutMs: 30000,
-          headers: { Referer: 'https://www.pixiv.net/', 'User-Agent': 'Mozilla/5.0' },
-        }),
-      { fast: true },
-    );
-    if (res.status !== 200) return null;
-
-    await fsp.mkdir(THUMB_DIR, { recursive: true });
-    await fsp.writeFile(target, res.buffer);
-    // 浏览时抓到了，说明之前记的「没头像」不作数了
-    clearAvatarMissing(key);
-    return target;
-  }).finally(() => state.thumbJobs.delete(jobKey));
-
-  state.thumbJobs.set(jobKey, job);
-  return job;
+  await fsp.mkdir(THUMB_DIR, { recursive: true });
+  if (!current()) return null;
+  await fsp.writeFile(target, res.buffer);
+  // 浏览时抓到了，说明之前记的「没头像」不作数了
+  clearAvatarMissing(key);
+  return target;
 }
+
+// 网络等待不能占据缩略图/封面/动图海报的两个本地转换名额。
+const requestAvatar = createAvatarRequests({
+  lookup: avatarPathOf,
+  missing: (uid) => avatarMissing.has(uid),
+  load: ensureAvatar,
+});
 
 /** 拿不到头像时给个灰色人形占位，避免列表里出现破图。 */
 function serveFallbackAvatar(res, { noStore = false, headers = null } = {}) {
@@ -6262,23 +6261,10 @@ async function handleApi(req, res, url) {
   if (url.startsWith('/api/avatar/')) {
     const uid = url.replace(/^\/api\/avatar\//, '').split('?')[0];
 
-    // 命中缓存就立刻给。侧栏一屏可能有二十个作者，每个都同步等 pixiv 的话，
-    // 浏览器的 6 个连接会被这串慢请求占满，连本地已缓存的图都挤不进来。
-    const cached = avatarPathOf(uid);
-    if (cached) return sendFile(res, cached, 'image/jpeg', 'public, max-age=86400', { 'X-Avatar': 'ready' });
-
-    // 没缓存：短暂等一会儿（≤2.5 秒），抓到了就直接发真图，省得前端先画个灰人再自己重试。
-    // 上限必须短 —— 浏览器同源连接只有 6 条，一屏二十个未缓存作者都占着等，
-    // 会把本地已缓存的图一起挤住（这正是当初改成「先占位、后台慢慢抓」的原因）。
-    // 并发请求共用 ensureAvatar 的 avatar:<uid> job，不会重复抓。
-    const ready = await Promise.race([
-      ensureAvatar(uid).catch(() => null),
-      sleep(AVATAR_WAIT_MS).then(() => null),
-    ]);
-    if (ready) return sendFile(res, ready, 'image/jpeg', 'public, max-age=86400', { 'X-Avatar': 'ready' });
-
-    // 超时：抓取还在后台跑。占位响应带 X-Avatar: pending，前端据此退避重试。
-    return serveFallbackAvatar(res, { noStore: true, headers: { 'X-Avatar': 'pending' } });
+    // GET 只触发后台补图，HEAD 仅读取状态。两者都不等上游。
+    const { file, job } = requestAvatar(uid, { probe: req.method === 'HEAD' });
+    if (file) return sendFile(res, file, 'image/jpeg', 'public, max-age=86400', { 'X-Avatar': 'ready' });
+    return serveFallbackAvatar(res, { noStore: true, headers: { 'X-Avatar': 'pending', 'X-Avatar-Job': job } });
   }
 
   // 简介：按需从详情接口补一条
@@ -6671,7 +6657,10 @@ async function handleApi(req, res, url) {
       account.invalidAt = 0;
       await writeAccounts(ROOT, doc);
 
-      if (uid === state.uid) state.client.setCredentials({ cookie, userId: uid });
+      if (uid === state.uid) {
+        requestAvatar.reset();
+        state.client.setCredentials({ cookie, userId: uid });
+      }
 
       return sendJson(res, 200, { ok: true, ...accountSummary() });
     }
@@ -8903,6 +8892,7 @@ async function switchAccount(uid) {
   // 新账号的路径落盘 —— 等于把 A 的收藏写进 B 的文件。
   await state.docs.flushAll();
 
+  requestAvatar.reset();
   state.client.setCredentials({ cookie: target.cookie, userId: target.uid });
   state.uid = target.uid;
   // 新账号第一次开菜单要能立刻验一次，别被上一个账号的冷却时间挡住

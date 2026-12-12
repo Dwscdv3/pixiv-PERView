@@ -27,6 +27,7 @@ npm test
 | 单独运行 | 适用改动 | 至少保留的反例 |
 | --- | --- | --- |
 | `node --test test/catalog.test.mjs` | 筛选、作者和标签聚合、页数、SQLite 投影 | 旧参数切换公开和私密、账号切换、半下载作品、未收藏作品有其他账号的收藏 |
+| `node --test test/list-media.test.mjs` | 头像后台任务、列表媒体加载与连接占用 | 上游不返回、任务去重、满载、凭据换代、虚拟行回滚、同一头像多处显示、迟到结果 |
 | `node --test test/settings.test.mjs` | 配置字段、文件写入、调度暂停 | 未知字段、非法补丁、超限后补写、两个标签页和调度器同时写 |
 | `node --test test/media-usage.test.mjs` | 文件测量、压缩率、质量升级、缓存 | 同页多质量、多代缩略图、不可读文件、换号与在途缓存失效 |
 | `node --test test/web.test.mjs` | 浏览器偏好、设置并发、筛选与后端匹配、存储面板 | 请求未返回时同键改回、另一个键改变、重试、查询参数和服务端筛选组合 |
@@ -150,6 +151,8 @@ node server/server.mjs --no-open
 - AI 的提示词、分段和解析在 `src/ai.mjs`，原文指纹与保存路径在服务端。Telegram 的目标、选页和文案在 `src/telegram.mjs`。只用假传输测试。明确区分发送失败、发送成功但本地记账失败、结果未知三类情况，结果不明时不能自动重发。
 
 ### F. 路由、偏好与界面
+
+- 列表连接回归用临时服务和模拟客户端。用 `http.Agent({keepAlive:true,maxSockets:6})` 同时排入 12 个未命中头像，再取队列、列表、已缓存头像、HEAD 和本地缩略图。保持头像上游未完成，其他请求必须能返回。再放行上游，确认头像由 pending 转为 ready，断网或失败没有无限重试。旧版每组头像最多等待 2.5 秒的做法已废弃。
 
 - 入口先对照 `http.createServer` 与 `handleApi`。新路由限定方法、精确路径、参数范围和最大请求量。保留旧调用方依赖的字段及状态码。长任务返回启动状态，提供进度、停止和失败后重试路径。资源 GET 可能触发下载，离线验收须控制请求。
 - 后端参数要一起检查 `DEFAULT_CONFIG/withDefaults`、`config.example.json`、`server/config-editor.mjs` 的 `CONFIG_FIELDS/coerceConfigValue/planConfigPatch`、保存及热更新、真实消费位置。当前表中只有 `launch.port` 标记为需要重启。模板里的 `download.dir` 不会改变服务端根目录常量。隐藏敏感值时同时改读取、保存应答和前端差分，留空保留与明确清空要可区分。
