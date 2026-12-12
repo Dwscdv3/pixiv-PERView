@@ -34,7 +34,7 @@ function collect(dir) {
   }
 }
 
-for (const dir of ['src', 'server', 'web', 'tools']) collect(dir);
+for (const dir of ['src', 'server', 'web', 'tools', 'test']) collect(dir);
 for (const file of [entry, tests, ...rules]) {
   if (!files.has(file)) errors.add('缺少约定模块，若已迁移请同步调整边界清单 ' + file);
 }

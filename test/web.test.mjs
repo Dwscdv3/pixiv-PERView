@@ -1,0 +1,134 @@
+/*
+ * Copyright (C) 2026 静瑶 (Dwscdv3)
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { createRecordSelector } from '../server/catalog.mjs';
+
+const read = (name) => readFileSync(new URL('../web/' + name, import.meta.url), 'utf8');
+const scripts = [...read('index.html').matchAll(/<script src="([\w.-]+)\?v=\d+"><\/script>/g)].map((m) => m[1]);
+
+// 浏览器使用普通脚本。按页面顺序运行两个无 DOM 依赖的文件，手动推进定时器和请求。
+function browser(api, local = {}) {
+  let timer;
+  const context = vm.createContext({
+    URLSearchParams,
+    localStorage: { getItem: () => JSON.stringify(local), setItem() {} },
+    console: { warn() {} },
+    clearTimeout: () => { timer = null; },
+    setTimeout(fn, delay) {
+      timer = { fn, delay };
+      return 1;
+    },
+  });
+  for (const name of scripts.slice(0, scripts.indexOf('app.js'))) {
+    if (['preferences.js', 'filters.js'].includes(name)) vm.runInContext(read(name), context, { filename: name });
+  }
+  const preferences = context.createViewerPreferences(api);
+  const state = {
+    filters: { sources: new Set(), types: new Set() },
+    seed: 45, query: '', tag: '', authorId: '',
+  };
+  return {
+    ...preferences, state, filters: context.createListFilters(state, preferences.settings),
+    tick(delay = 200) {
+      assert.equal(timer?.delay, delay);
+      const { fn } = timer;
+      timer = null;
+      return fn();
+    },
+  };
+}
+
+test('页面加载顺序正确，远程偏好升级后供筛选使用，重置不丢侧栏状态', async () => {
+  for (const name of ['preferences.js', 'filters.js']) {
+    assert.ok(scripts.includes(name) && scripts.indexOf(name) < scripts.indexOf('app.js'));
+  }
+  for (const name of scripts) new vm.Script(read(name), { filename: name });
+  const page = browser(async () => ({ settings: {
+    ratio: '640:900', defaultFilter: '-is:unavailable', leftOpen: false, sort: 'recent', unknown: true,
+  } }), { sort: 'random' });
+  await page.loadSettings();
+  assert.equal(page.settings.ratio, '32:45');
+  assert.equal(page.settings.defaultFilter, '-is:lost');
+  assert.equal(page.settings.unknown, undefined);
+  assert.equal(page.filters.effectiveSort(), 'recent');
+  page.resetSettings();
+  assert.equal(page.settings.leftOpen, false);
+  assert.equal(page.settings.sort, 'desc');
+  assert.equal(page.filters.effectiveSort(), 'pubDesc');
+  const offline = browser(async () => { throw Error('offline'); }, { sort: 'random' });
+  await offline.loadSettings();
+  assert.equal(offline.filters.listParams().get('seed'), '45');
+});
+
+test('保存响应只确认已发送快照，保留同键改回、不同键连改和数组变化', async () => {
+  const writes = [];
+  let finish;
+  const page = browser(async (_, { body }) => {
+    writes.push(JSON.parse(body).patch);
+    if (writes.length === 1) await new Promise((resolve) => { finish = resolve; });
+  });
+  page.settings.leftOpen = false;
+  page.settings.ratingFilter = [7];
+  page.saveSettings();
+  const pending = page.tick();
+  page.settings.leftOpen = true;
+  page.settings.rightOpen = false;
+  page.settings.ratingFilter.push(8);
+  page.saveSettings();
+  await page.tick(); // 第一次请求仍在执行
+  finish();
+  await pending;
+  await page.tick();
+  assert.deepEqual(writes, [
+    { leftOpen: false, ratingFilter: [7] },
+    { leftOpen: true, rightOpen: false, ratingFilter: [7, 8] },
+  ]);
+});
+
+test('失败后退避重试，成功后不再发送已确认字段', async () => {
+  const writes = [];
+  const page = browser(async (_, { body }) => {
+    writes.push(JSON.parse(body).patch);
+    if (writes.length < 3) throw Error('offline');
+  });
+  page.settings.sort = 'asc';
+  page.saveSettings();
+  await page.tick();
+  await page.tick(1500);
+  await page.tick(3000);
+  page.settings.cardWidth = 300;
+  page.saveSettings();
+  await page.tick();
+  assert.deepEqual(writes, [{ sort: 'asc' }, { sort: 'asc' }, { sort: 'asc' }, { cardWidth: 300 }]);
+});
+
+test('前端筛选参数直传后端，评分按钮覆盖评分词，未收藏与单来源各用原排序', () => {
+  const { state, settings, filters } = browser();
+  const records = [
+    { pid: '1', type: 'novel', source: 'novelPrivate', author_id: '2', bookmark_tags: ['7/10'] },
+    { pid: '2', type: 'novel', source: 'novelPublic', author_id: '2', bookmark_tags: ['8/10'] },
+  ];
+  const view = { uid: 'A', records, pool: records, follows: new Set(['2']), privateFollows: new Set() };
+  const { selectRecords } = createRecordSelector(() => view);
+  assert.equal(filters.listParams().get('sort'), 'pubDesc');
+  state.filters.sources.add('private');
+  state.filters.types.add('novel');
+  state.query = '9/10';
+  settings.followedOnly = true;
+  settings.ratingFilter = [8, 7];
+  settings.specialFilter = ['untagged'];
+  assert.equal(filters.singleSource(), 'novelPrivate');
+  const params = filters.listParams();
+  assert.equal(params.get('sort'), 'desc');
+  assert.equal(params.get('r'), '(7/10 OR 8/10)');
+  assert.equal(params.get('q'), null);
+  assert.equal(params.get('follow'), 'yes');
+  assert.equal(params.get('special'), 'is:untagged');
+  assert.deepEqual(selectRecords(params).list.map((r) => r.pid), ['1']);
+});

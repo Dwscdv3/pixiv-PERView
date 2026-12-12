@@ -5,187 +5,7 @@
  * 换浏览器 / 换端口都跟着走；localStorage 留一份副本，服务没起来时兜底。
  */
 
-// ---------- 设置 ----------
-
-const SETTINGS_KEY = 'pixiv-viewer-settings.v2';
-
-const DEFAULT_SETTINGS = {
-  sort: 'desc',
-  ratio: '3:4', // auto | 32:45 (= 640×900) | 3:4 | 1:1 | 4:3 | 16:9
-  cardWidth: 260,
-  showOwnTags: true,
-  showTags: false,
-  // 封面上的 5 颗星。开启时评分标签不再占用卡片的标签位，改用星星表达
-  showRating: true,
-  autoDownload: true,
-  overlayInfo: true, // 标题 / 作者 / 标签叠在图片上，而不是图片外
-  tagIncludeWork: false, // 标签面板是否把作品本身的标签也算进来
-  onlyGroups: false, // 标签面板是否只列标签组
-  tagSettingsOpen: false, // 标签面板的设置项（含作品标签 / 只看标签组 / 隐藏流行度）是否展开
-  hidePopularTags: true, // 隐藏 100users入り、1000users入り 这类流行度标签
-  // 作品标签的显示门槛：出现次数少于它的作品标签不再列出。
-  // 只作用于「来自作品的标签」——自己打的收藏标签和标签组里的成员一律保留。
-  // 0 = 不过滤。作品标签的分布极度长尾，35 万条作品时 12.3 万个标签里有 78% 只出现过 1–4 次，
-  // 把它们挡在列表外能让响应体从 10MB 降到 2MB 出头。
-  tagMinWork: 5,
-  ratingFilter: [], // 评分筛选：选中的分值（1~10），多选按 OR 处理
-  // 特殊筛选：'unrated'（未评分）/ 'untagged'（未打标签），两个可以同时开，按 AND 处理。
-  // 未评分和上面那排评分按钮互斥，点一边会清掉另一边（见两处 click 处理）。
-  specialFilter: [],
-  defaultFilter: '-is:lost', // 默认只藏「失效且没有图」的；失效但图还在的照常显示
-  filterEnabled: true, // 默认过滤器的总开关：关掉后条件保留但不参与查询
-  filterOpen: false, // 默认过滤器输入框是否展开（纯 UI 状态，不影响过滤是否生效）
-  leftOpen: true,
-  rightOpen: true,
-  transMode: 'both', // 详情面板简介显示哪一版：orig | trans | both（标题固定对照，不受影响）
-  // 侧栏筛选的默认值：空数组 = 没存过（等于全选）。只存这两个维度，
-  // 作者 / 标签 / 搜索是一次性的，跟着存只会在下次打开时把人锁在某个作者里。
-  filterSources: [],
-  filterTypes: [],
-  // 「只看关注」也算默认筛选的一部分（2026-12-08 用户要求）：
-  // 只有钉住（settings.filterFollowed）才跨会话记住，临时切换和来源 / 类型一样不保留。
-  filterFollowed: false,
-  followedOnly: false, // 顶栏那颗「只看关注」的当前状态：网格与左栏一起收窄到关注作者
-  authorSort: 'score', // 作者面板排序：count（收藏数）| score（按评分分组）
-};
-
-/** 老版本把默认过滤器存成 -is:unavailable；现在只藏「失效且没有图」的，跟着升级一次。 */
-function upgradeSettings(merged) {
-  if (merged.defaultFilter === '-is:unavailable') merged.defaultFilter = '-is:lost';
-  // 这一档刚加上时用的是未约分的写法，已经点过的设置跟着换过来
-  if (merged.ratio === '640:900') merged.ratio = '32:45';
-  return merged;
-}
-
-/** 只认 DEFAULT_SETTINGS 里的键：文件里可能留着旧版本删掉的键，别让它跟着进来。 */
-function pickKnown(raw) {
-  const out = {};
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  for (const key of Object.keys(DEFAULT_SETTINGS)) {
-    if (key in raw) out[key] = raw[key];
-  }
-  return out;
-}
-
-function readLocalSettings() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}');
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeLocalSettings() {
-  try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-  } catch {
-    /* 隐私模式之类，忽略 */
-  }
-}
-
-// 起步先给默认值：万一 loadSettings() 还没跑完就有人读 settings，读到的也是合法值
-let settings = { ...DEFAULT_SETTINGS };
-// 上一次成功同步到服务端的快照：saveSettings 靠它算出「这次到底改了什么」，
-// 只把变化的键发上去 —— 发整份的话，两个标签页同时改就会互相盖掉，浅合并等于白做
-let settingsSaved = { ...DEFAULT_SETTINGS };
-// server：已由服务端托管；local：服务端不可用，退到 localStorage
-let settingsSource = 'default';
-
-function adoptSettings(raw, source) {
-  settings = upgradeSettings({ ...DEFAULT_SETTINGS, ...pickKnown(raw) });
-  settingsSaved = { ...settings };
-  settingsSource = source;
-}
-
-/**
- * 启动时拉一次设置。服务端是唯一权威，拿不到才退到本机副本兜底。
- *
- * 必须在任何渲染之前 await —— 否则会先用默认列数画一遍网格、再跳成用户设置，
- * 那一下闪动比多等几毫秒难受得多。也因此不和 /api/state 并发：
- * loadState() 会用 URL 里的 sort 覆盖 settings.sort，顺序反了 URL 参数就失效。
- *
- * 没有「把旧 localStorage 搬上来」这回事：项目还没有外部用户，
- * 迁移路径只会带来一次额外的写盘和一类说不清的错误，直接不要。
- * 文件不存在时就用默认值，等用户第一次改设置时自然建出来。
- */
-async function loadSettings() {
-  let remote;
-  try {
-    remote = await api('/api/settings');
-  } catch {
-    // 服务没起来：用本机副本，界面至少能用
-    adoptSettings(readLocalSettings(), 'local');
-    return;
-  }
-
-  adoptSettings(remote.settings, 'server');
-}
-
-let settingsSaveTimer = null;
-let settingsDirty = false;
-let settingsFlushing = false;
-let settingsRetries = 0;
-
-function scheduleFlush(delay) {
-  clearTimeout(settingsSaveTimer);
-  settingsSaveTimer = setTimeout(flushSettings, delay);
-}
-
-/** 这次相对上一次已同步状态，哪些键变了。 */
-function changedPatch() {
-  const patch = {};
-  for (const key of Object.keys(DEFAULT_SETTINGS)) {
-    if (JSON.stringify(settings[key]) !== JSON.stringify(settingsSaved[key])) {
-      patch[key] = settings[key];
-    }
-  }
-  return patch;
-}
-
-/** 改任何设置后调用。本地先写一份留底，再 debounce 200ms 推到服务端。 */
-function saveSettings() {
-  writeLocalSettings();
-  settingsDirty = true;
-  scheduleFlush(200);
-}
-
-async function flushSettings() {
-  if (settingsFlushing || !settingsDirty) return;
-
-  const patch = changedPatch();
-  if (Object.keys(patch).length === 0) {
-    settingsDirty = false;
-    return;
-  }
-
-  settingsFlushing = true;
-  settingsDirty = false;
-  try {
-    await api('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ patch }),
-    });
-    settingsSaved = { ...settings };
-    settingsSource = 'server';
-    settingsRetries = 0;
-  } catch {
-    // 服务不可用：localStorage 那份已经写了，界面照常；退避重试两次再放弃
-    settingsDirty = true;
-    if (settingsRetries === 0) {
-      console.warn('[settings] 保存失败，先用本机副本，稍后重试');
-    }
-    if (settingsRetries < 2) {
-      settingsRetries += 1;
-      scheduleFlush(1500 * settingsRetries);
-    }
-  } finally {
-    settingsFlushing = false;
-    // 发送期间用户又改了：补一次
-    if (settingsDirty && settingsRetries === 0) scheduleFlush(200);
-  }
-}
+const { settings, loadSettings, saveSettings, resetSettings } = createViewerPreferences(api);
 
 // ---------- 状态 ----------
 
@@ -193,30 +13,6 @@ async function flushSettings() {
 function freshSeed() {
   return Math.floor(Math.random() * 1e9) + 1;
 }
-
-/**
- * 筛选的两个维度（2026-12-01 第 21 条）。
- *
- * 原来顶栏那 4 个分类（插画·公开 / 插画·私密 / 小说·公开 / 小说·私密）拆成两组多选：
- *   · 来源：公开 / 私密
- *   · 类型：插画·漫画 / 小说 / 动图
- * 维度内 OR、维度间 AND（用户定稿口径）。一组里一个都不选 = 这一维不限，
- * 免得「把最后一个按钮点掉就变成 0 条」这种死角。
- *
- * 拆开之后才能表达原来表达不了的组合：「公开的动图」「私密的小说 + 插画」。
- */
-const FILTER_SOURCES = [
-  { v: 'public', label: '公开收藏', keys: ['illustPublic', 'novelPublic'] },
-  { v: 'private', label: '私密收藏', keys: ['illustPrivate', 'novelPrivate'] },
-];
-
-/** 类型按钮和原始 type 值的对应：动图是独立的 type，但和插画同一批来源。
- *  顺序跟着存储空间那几段走（插画·漫画 → 动图 → 小说），两处看着是同一套分类。 */
-const FILTER_TYPES = [
-  { v: 'illust', label: '插画·漫画', types: ['illust', 'manga'] },
-  { v: 'ugoira', label: '动图', types: ['ugoira'] },
-  { v: 'novel', label: '小说', types: ['novel'] },
-];
 
 const state = {
   sources: [],
@@ -255,67 +51,10 @@ const state = {
   finishedConverts: new Set(),
 };
 
-/**
- * 当前选中的具体来源键。
- *
- * 空数组 = **不筛收藏**：网格显示全部作品，包括作品层里还没收藏的那些（空心红心）。
- * 两个都选 = 只显示收藏（公开 OR 私密）。只选一个 = 只看那一档收藏。
- * 这个三态是用户 2026-12-01 定的口径 —— 空的含义从「等于全部收藏」改成了「不限」。
- */
-function activeSources() {
-  const keys = [];
-  for (const item of FILTER_SOURCES) {
-    if (state.filters.sources.has(item.v)) keys.push(...item.keys);
-  }
-  return [...new Set(keys)];
-}
-
-/** 当前选中的原始 type 值。全不选 = 不限（返回空数组）。 */
-function activeTypes() {
-  const types = [];
-  for (const item of FILTER_TYPES) {
-    if (state.filters.types.has(item.v)) types.push(...item.types);
-  }
-  return [...new Set(types)];
-}
-
-/**
- * 当前筛选恰好只落在一个来源上时返回它，否则返回 ''。
- *
- * 批量写收藏标签这类操作一次只能针对一个来源（要逐条往 pixiv 写），
- * 用这个判断能不能点亮按钮 —— 多选时说清楚为什么不能点，别替用户猜。
- */
-function singleSource() {
-  const types = activeTypes();
-  const hit = activeSources().filter((key) => {
-    // 小说来源里只有小说；插画来源里是插画 / 漫画 / 动图
-    const kinds = key.startsWith('novel') ? ['novel'] : ['illust', 'manga', 'ugoira'];
-    return types.length === 0 || kinds.some((kind) => types.includes(kind));
-  });
-  return hit.length === 1 ? hit[0] : '';
-}
-
-/** 筛选范围拼成查询串。所有走筛选的接口都用这一份，口径只有一处。 */
-function scopeParams(target = new URLSearchParams()) {
-  target.set('sources', activeSources().join(','));
-  target.set('types', activeTypes().join(','));
-  // 「只看关注」也是一条范围：服务端把它当作 follow:yes 并进 selectRecords 的过滤链，
-  // 和搜索框里手打 follow:yes 完全同一条路径 —— 别在服务端另写一套关注判定。
-  if (settings.followedOnly) target.set('follow', 'yes');
-  return target;
-}
-
-/** 当前是不是「收窄过」的状态 —— 右栏那个标题要靠它决定写「当前筛选」还是「全部收藏」。 */
-function isFiltered() {
-  // 来源：一个都没选 = 不限；类型：全选和全不选都等于不限
-  const sourcesAll = state.filters.sources.size === 0;
-  const typesAll = state.filters.types.size === 0 || state.filters.types.size === FILTER_TYPES.length;
-  const all = sourcesAll && typesAll;
-  // 「只看关注」也算收窄：它一开，池子就只剩关注作者的作品了
-  return !all || Boolean(settings.followedOnly) || Boolean(state.tag) || Boolean(state.authorId) ||
-    Boolean(state.query) ||
-    Boolean(settings.filterEnabled && String(settings.defaultFilter ?? '').trim());
-}
+const {
+  activeSources, activeTypes, singleSource, scopeParams, isFiltered,
+  isAllWorksView, effectiveSort, listParams,
+} = createListFilters(state, settings);
 
 const PAGE_SIZE = 120;
 
@@ -1249,30 +988,6 @@ function syncFilterUI() {
   els.filterBox.hidden = !settings.filterOpen;
   els.btnFilter.setAttribute('aria-expanded', String(Boolean(settings.filterOpen)));
   syncFilterActive();
-}
-
-/**
- * 当前是不是「无筛选视图」—— 来源一个都不选，网格连作品层里没收藏的一起列。
- * 判据只看 sources，和 poolFor()/scope.sources 完全一致：types 默认全选，不参与判断。
- */
-function isAllWorksView() {
-  return state.filters.sources.size === 0;
-}
-
-/** 收藏顺序的两档（按收藏序号 id 排），在含未收藏作品的无筛选视图里没有意义。 */
-const BOOKMARK_SORTS = new Set(['asc', 'desc']);
-
-/**
- * 实际发给后端的排序档位。
- *
- * 无筛选视图里有未收藏作品，它们没有收藏序号，按收藏顺序排会乱；此时把收藏顺序
- * 临时替换成发布日期倒序（= PID 倒序），但 **settings.sort 记忆值不动** ——
- * 用户切回「只看收藏」时自动恢复原来的收藏顺序。用户主动改过排序则记忆值变了，
- * 不再回退，也不再恢复。
- */
-function effectiveSort() {
-  if (isAllWorksView() && BOOKMARK_SORTS.has(settings.sort)) return 'pubDesc';
-  return settings.sort;
 }
 
 /** 排序下拉与「换一批」按钮：选项可用性跟着当前视图走，值显示生效档位。 */
@@ -3061,81 +2776,6 @@ els.sideQuery.addEventListener('input', () => {
 
 // ---------- 列表 ----------
 
-/** 搜索框里以评分词结尾/开头的条件：数字按钮启用时，这些词要被忽略（按钮优先）。 */
-function stripRatingTerms(text) {
-  const parts = String(text ?? '')
-    .split(/\s+/)
-    .filter(Boolean);
-  if (parts.length === 0) return '';
-  return parts.filter((part) => ratingValueOfTag(part.replace(/^-/, '')) === 0).join(' ');
-}
-
-/** 数字按钮拼出来的评分条件；没选中就是空串。 */
-function ratingQueryText() {
-  const values = (Array.isArray(settings.ratingFilter) ? settings.ratingFilter : [])
-    .map(Number)
-    .filter((value) => Number.isInteger(value) && value >= 1 && value <= 10)
-    .sort((a, b) => a - b);
-
-  if (values.length === 0) return '';
-  return values.length === 1 ? `${values[0]}/10` : `(${values.map((value) => `${value}/10`).join(' OR ')})`;
-}
-
-/**
- * 特殊筛选拼出来的条件：未评分 → `is:unrated`，未打标签 → `is:untagged`。
- * 两个都开时用 AND 连起来（搜索框里手打也是这套写法）。
- */
-function specialQueryText() {
-  const keys = (Array.isArray(settings.specialFilter) ? settings.specialFilter : []).filter(
-    (key) => key === 'unrated' || key === 'untagged',
-  );
-
-  if (keys.length === 0) return '';
-  const terms = keys.map((key) => `is:${key}`);
-  return terms.length === 1 ? terms[0] : `(${terms.join(' AND ')})`;
-}
-
-/**
- * 当前网格的筛选条件 —— 不含分页与排序。
- *
- * 网格列表和右栏那 4 个数字必须吃同一套参数：这里出一次，buildQuery 与
- * /api/pagescope 都用它，否则「看到的作品数」和「统计的页数」迟早对不上。
- */
-function filterParams() {
-  const params = scopeParams();
-  // 评分按钮和搜索框里的评分词是同一个筛选维度：按钮有选中时以按钮为准，
-  // 否则「7 + 搜索框里写着 9/10」会直接筛成空集。
-  const rating = ratingQueryText();
-  const queryText = rating ? stripRatingTerms(state.query) : state.query;
-  if (queryText) params.set('q', queryText);
-  // 默认过滤器和搜索分开传，服务端用 AND 组合 —— 拼成一个字符串的话
-  // 用户写的 `a OR b` 会被外层 AND 抢走优先级。评分条件同理，单独走 r。
-  const defaultFilter = settings.filterEnabled ? String(settings.defaultFilter ?? '').trim() : '';
-  if (defaultFilter) params.set('f', defaultFilter);
-  if (rating) params.set('r', rating);
-  // 特殊筛选（未评分 / 未打标签）也单独走一个参数：和 q / f / r 一样各自编译后 AND，
-  // 拼进 q 的话用户写的 `a OR b` 会被外层 AND 抢走优先级
-  const special = specialQueryText();
-  if (special) params.set('special', special);
-  if (state.tag) params.set('tag', state.tag);
-  if (state.authorId) params.set('author_id', state.authorId);
-  return params;
-}
-
-/**
- * 当前列表的完整参数 = 筛选 + 排序。
- *
- * 「最近浏览」会剔除没看过的作品，所以排序档位也是口径的一部分：网格、右栏统计、
- * 全部下载、批量抓简介都走这一套，才不会出现「网格 30 件、统计 500 件」。
- */
-function listParams() {
-  const params = filterParams();
-  const sort = effectiveSort();
-  params.set('sort', sort);
-  if (sort === 'random') params.set('seed', String(state.seed));
-  return params;
-}
-
 function buildQuery(offset) {
   const params = listParams();
   params.set('offset', String(offset));
@@ -3840,19 +3480,6 @@ const PAGES_ICON =
   '</svg>';
 
 // ---------- 评分 ----------
-
-/**
- * 评分就是收藏标签里的 `n/10`（n = 1~10），不是独立字段。
- * 服务端的同一套规则在 src/rating.mjs；这里只做显示和快捷修改，格式必须一致。
- */
-const RATING_TAG_RE = /^(\d{1,2})\s*\/\s*10$/;
-
-function ratingValueOfTag(tag) {
-  const matched = RATING_TAG_RE.exec(String(tag ?? '').trim());
-  if (!matched) return 0;
-  const value = Number(matched[1]);
-  return Number.isInteger(value) && value >= 1 && value <= 10 ? value : 0;
-}
 
 function isRatingTag(tag) {
   return ratingValueOfTag(tag) > 0;
@@ -8692,15 +8319,7 @@ els.optAutoDownload.addEventListener('change', () => {
 });
 
 els.optReset.addEventListener('click', () => {
-  settings = {
-    ...DEFAULT_SETTINGS,
-    leftOpen: settings.leftOpen,
-    rightOpen: settings.rightOpen,
-    // 视图设置里的「恢复默认」只管外观，不动过滤条件
-    defaultFilter: settings.defaultFilter,
-    filterOpen: settings.filterOpen,
-  };
-  saveSettings();
+  resetSettings();
   applySettings();
 });
 
@@ -10025,9 +9644,6 @@ function watchServerMove(port) {
   } finally {
     clearTimeout(bootTimer);
     document.body.classList.remove('booting');
-  }
-  if (settingsSource === 'local') {
-    console.warn('[settings] 服务端不可用，正在用本机 localStorage 副本');
   }
 
   applySettings();
