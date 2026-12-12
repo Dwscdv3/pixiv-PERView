@@ -96,11 +96,19 @@ export function createLiveDocs({
     if (full || (!record && pid === undefined)) {
       // 没说改哪条，就当整份都要写 —— 保守但绝对不会漏
       entry.full = true;
+      entry.pids.clear();
+      entry.deleted.clear();
     } else {
       const value = record ? record.pid : pid;
-      if (value !== undefined && value !== null) entry.pids.add(String(value));
+      if (value !== undefined && value !== null) {
+        entry.deleted.delete(String(value));
+        entry.pids.add(String(value));
+      }
     }
-    if (deleted !== undefined && deleted !== null) entry.deleted.add(String(deleted));
+    if (deleted != null) {
+      entry.pids.delete(String(deleted));
+      entry.deleted.add(String(deleted));
+    }
   }
 
   /**
@@ -122,6 +130,7 @@ export function createLiveDocs({
 
   /** 账号切换：调用方负责先 flushAll，这里只清空。 */
   function clear() {
+    if (dirty.size || chains.size) throw new Error('还有未落盘的文档');
     docs.clear();
     dirty.clear();
   }
@@ -182,8 +191,10 @@ export function createLiveDocs({
       // 写失败：脏标记放回去，等重试。数据还在内存里，不会因为这一次失败就丢。
       const again = dirty.get(key) ?? { full: false, pids: new Set(), deleted: new Set() };
       if (snapshot.pids === null) again.full = true;
-      else for (const pid of snapshot.pids) again.pids.add(pid);
-      for (const pid of snapshot.deleted) again.deleted.add(pid);
+      if (!again.full) {
+        for (const pid of snapshot.pids) if (!again.deleted.has(pid)) again.pids.add(pid);
+        for (const pid of snapshot.deleted) if (!again.pids.has(pid)) again.deleted.add(pid);
+      }
       dirty.set(key, again);
       lastError = { key, where: whereOf(doc), message: err.message, at: Date.now() };
       log(`落盘失败 ${whereOf(doc)}：${err.message}`);
@@ -208,10 +219,10 @@ export function createLiveDocs({
       () => flushOnce(key),
       () => flushOnce(key),
     );
-    chains.set(key, run.then(
-      () => {},
-      () => {},
-    ));
+    const settled = run.then(() => {}, () => {}).finally(() => {
+      if (chains.get(key) === settled) chains.delete(key);
+    });
+    chains.set(key, settled);
     return run;
   }
 
@@ -230,7 +241,9 @@ export function createLiveDocs({
   /** 删掉一条（记录从这份来源里移走时用，例如公开↔私密）。 */
   function remove(key, pid) {
     if (!docs.has(key)) return Promise.resolve(false);
-    dirtyEntry(key).deleted.add(String(pid));
+    const entry = dirtyEntry(key);
+    entry.pids.delete(String(pid));
+    entry.deleted.add(String(pid));
     return flush(key);
   }
 
@@ -250,11 +263,14 @@ export function createLiveDocs({
   /** 把所有脏的写掉。写的过程中又有新改动的话，最多再补两轮。 */
   async function flushAll({ rounds = 3 } = {}) {
     let written = 0;
-    for (let round = 0; round < rounds && dirty.size > 0; round += 1) {
+    for (let round = 0; round < rounds; round += 1) {
+      await Promise.all(chains.values());
+      if (!dirty.size && !chains.size) break;
       for (const key of [...dirty.keys()]) {
         if (await flush(key)) written += 1;
       }
     }
+    await Promise.all(chains.values());
     return written;
   }
 
@@ -262,6 +278,7 @@ export function createLiveDocs({
   function status() {
     return {
       documents: docs.size,
+      inFlight: chains.size,
       dirty: [...dirty.keys()],
       dirtyCount: dirty.size,
       lastFlushAt,

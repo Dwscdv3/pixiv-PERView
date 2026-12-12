@@ -8,9 +8,12 @@ import path from 'node:path';
 
 export async function readConfigFile(file) {
   try {
-    return JSON.parse(await fsp.readFile(file, 'utf8'));
-  } catch {
-    return {};
+    const data = JSON.parse(await fsp.readFile(file, 'utf8'));
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('配置文件格式错误');
+    return data;
+  } catch (err) {
+    if (err.code === 'ENOENT') return {};
+    throw new Error('无法读取现有配置，请先检查文件格式和权限');
   }
 }
 
@@ -89,17 +92,25 @@ const CONFIG_FIELDS = [
  * 服务端允许留空、退回读 GEMINI_API_KEY / GOOGLE_API_KEY，
  * 但这份信息放在说明文字里太长，写在框里一眼就能看到，也不会挤占两行。
  */
-export function configFieldsForClient() {
-  const envName = process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY' : process.env.GOOGLE_API_KEY ? 'GOOGLE_API_KEY' : '';
-  const envKey = envName ? process.env[envName] : '';
+const privateFields = new Set(['ai.apiKey', 'telegram.token']);
+
+export function publicConfig(config) {
+  const result = {};
+  for (const { path } of CONFIG_FIELDS) {
+    const value = path.split('.').reduce((object, key) => object?.[key], config);
+    if (value == null || typeof value === 'object' || privateFields.has(path)) continue;
+    if (typeof value === 'string' && /^https?:\/\/[^/]*@/i.test(value)) continue;
+    configSet(result, path, value);
+  }
+  return result;
+}
+
+export function configFieldsForClient(config = {}) {
   return CONFIG_FIELDS.map((field) => {
-    if (field.path !== 'ai.apiKey') return field;
-    // 这句描述的是「留空会发生什么」，与当前是否已填无关：
-    // 填了密钥也可能是临时借用，随时清空就回到环境变量
-    const placeholder = envKey
-      ? `留空则用环境变量 ${envName}（…${String(envKey).slice(-4)}）`
-      : '还没有可用密钥，留空会翻译失败';
-    return { ...field, placeholder };
+    if (!privateFields.has(field.path)) return field;
+    const configured = Boolean(field.path.split('.').reduce((obj, key) => obj?.[key], config));
+    const placeholder = configured ? '已配置，留空保持，输入 - 清除' : '未配置';
+    return { ...field, type: 'password', placeholder };
   });
 }
 
@@ -174,7 +185,7 @@ export function planConfigPatch(current, patch) {
   for (const [dotted, raw] of Object.entries(patch)) {
     const field = CONFIG_FIELDS.find((item) => item.path === dotted);
     if (!field) throw new Error(`未知配置项：${dotted}`);
-    const value = coerceConfigValue(field, raw);
+    const value = coerceConfigValue(field, privateFields.has(dotted) && raw === '-' ? '' : raw);
     touched.push(field);
 
     // telegram.* 单独写入 .secrets/telegram.json。
@@ -209,7 +220,7 @@ function serializeConfig(config) {
 
 /** 原子写：先写 .tmp 再 rename，别让半截 JSON 落在盘上。 */
 export async function writeConfigFile(file, config) {
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   await fsp.writeFile(tmp, serializeConfig(config), 'utf8');
   await fsp.rename(tmp, file);
 }

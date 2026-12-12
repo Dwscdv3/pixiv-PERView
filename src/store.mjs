@@ -258,7 +258,20 @@ export async function readRecords(filePath) {
  * 「把一段文本安全地变成文件」）。业界那句「读文件、改、写回」的老问题在那边
  * 已经不存在了，所以这里不再需要一把全局写锁。
  */
+// Windows 上并发 rename 同一路径可能返回 EPERM。按目标串行，失败不阻塞下一笔。
+const writes = new Map();
 export async function writeText(filePath, text) {
+  const key = path.resolve(filePath);
+  const run = (writes.get(key) ?? Promise.resolve()).catch(() => {}).then(() => writeOnce(key, text));
+  writes.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (writes.get(key) === run) writes.delete(key);
+  }
+}
+
+async function writeOnce(filePath, text) {
   const absolute = path.resolve(filePath);
   await fs.mkdir(path.dirname(absolute), { recursive: true });
 

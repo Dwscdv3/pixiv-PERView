@@ -56,7 +56,9 @@ function normalize(list) {
   return out;
 }
 
-export function createTagIndex() {
+export function createTagIndex(lookup = null) {
+  // 服务端复用 byPid。独立使用时保存引用，增量变更也要计算两类标签的并集。
+  const rows = lookup ? null : new Map();
   /** @type {Map<string, number[]>} 小写标签 -> pid 列表 */
   const byTag = new Map();
 
@@ -98,6 +100,7 @@ export function createTagIndex() {
   function add(record) {
     const pid = Number(record.pid);
     if (!Number.isFinite(pid)) return;
+    rows?.set(pid, record);
     for (const tag of tagsOf(record)) addToTag(tag, pid);
     clearGroupCache();
   }
@@ -111,6 +114,7 @@ export function createTagIndex() {
   function remove(record) {
     const pid = Number(record.pid);
     if (!Number.isFinite(pid)) return;
+    rows?.delete(pid);
     for (const tag of tagsOf(record)) removeFromTag(tag, pid);
     clearGroupCache();
   }
@@ -126,8 +130,9 @@ export function createTagIndex() {
     const key = Number(pid);
     if (!Number.isFinite(key)) return;
 
-    const before = normalize(oldBookmarkTags);
-    const after = normalize(newBookmarkTags);
+    const work = (lookup ? lookup(String(pid)) : rows.get(key))?.tags ?? [];
+    const before = normalize([...work, ...(oldBookmarkTags ?? [])]);
+    const after = normalize([...work, ...(newBookmarkTags ?? [])]);
 
     let changed = false;
     for (const tag of before) {
@@ -146,11 +151,13 @@ export function createTagIndex() {
   /** 全量重建。启动、同步结束、以及任何「说不清改了哪几条」的场合用它。 */
   function rebuild(records) {
     byTag.clear();
+    rows?.clear();
     clearGroupCache();
     // 不走 add()：它会每次清一遍组缓存，28 万条白清 28 万次
     for (const record of records) {
       const pid = Number(record.pid);
       if (!Number.isFinite(pid)) continue;
+      rows?.set(pid, record);
       for (const tag of tagsOf(record)) addToTag(tag, pid);
     }
   }

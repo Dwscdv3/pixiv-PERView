@@ -626,7 +626,20 @@ function matchWord(node, record, ctx) {
     if (handled !== null) return handled;
   }
 
-  return haystackOf(record).includes(value);
+  // 收藏可复用预热串。散作逐字段比较，避免首次搜索为整座作品库构造并保留长串。
+  if (record.source || value.includes('\0')) return haystackOf(record).includes(value);
+  if (contains(record.title, value) || contains(record.author, value) || contains(record.pid, value)) return true;
+  // 大范围筛选时可复用作品池的标签倒排。保留空白和特殊分隔符的精确语义。
+  if (ctx?.fullTextTags && value.trim() === value && Number.isSafeInteger(Number(record.pid))) {
+    return ctx.tagSet(value).has(Number(record.pid));
+  }
+  if (Array.isArray(record.tags)) for (const tag of record.tags) if (contains(tag, value)) return true;
+  if (Array.isArray(record.bookmark_tags)) for (const tag of record.bookmark_tags) if (contains(tag, value)) return true;
+  return false;
+}
+
+function contains(part, value) {
+  return part != null && String(part).toLowerCase().includes(value);
 }
 
 /* ── 全文搜索串（haystack） ────────────────────────────────────

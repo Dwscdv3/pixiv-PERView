@@ -119,6 +119,7 @@ export async function syncTagsForChannel(
     guard,
     log = () => {},
     commit = () => {},
+    accept,
     // 可选：每条标签检查前的回调，调用方可以在这里抛异常来中断（查看器用它响应「停止」）
     onTagProgress,
   },
@@ -133,7 +134,7 @@ export async function syncTagsForChannel(
   // ---- 差分：只查本次新增的作品，一个作品一次请求 ----
   // 全量才用「逐标签反推」，因为反推一次要把所有标签翻一遍（约 868 个标签）。
   if (!full && !rebuildTags) {
-    const pids = (result?.added ?? []).map((record) => record.pid).filter(Boolean);
+    const pids = [...new Set([...(result?.added ?? []).map((record) => record.pid), ...(result?.recollected ?? [])].filter(Boolean))];
 
     if (pids.length === 0) {
       log('    收藏标签：本次没有新增作品，无需检查');
@@ -143,6 +144,7 @@ export async function syncTagsForChannel(
     const stats = await refreshBookmarkTags(client, {
       records,
       kind: entry.kind,
+      accept,
       pids,
       commit: () => commit(meta),
       onProgress: async (event) => {
@@ -172,7 +174,7 @@ export async function syncTagsForChannel(
     visibility: entry.visibility,
     cacheDir,
     limit: Number(config.pageSize[entry.kind] ?? 100),
-    force: rebuildTags,
+    force: full || rebuildTags,
     onProgress: async (event) => {
       // 和差分一样，先给调用方一次机会：查看器在这里更新进度、检查「停止」。
       // 全量反推是几百个标签、几十分钟，没有进度和停止入口看起来就是死机。
@@ -201,7 +203,7 @@ export async function syncTagsForChannel(
     log(`    收藏标签：扫描 ${stats.scannedTags} 个标签 / ${stats.requests} 次请求，映射 ${stats.mapped} 个作品`);
   }
 
-  const changed = await applyBookmarkTags(records, map, { commit: () => commit(meta) });
+  const changed = await applyBookmarkTags(records, map, { accept, commit: () => commit(meta) });
 
   if (changed > 0) {
     log(`    收藏标签：${changed} 条记录已更新`);

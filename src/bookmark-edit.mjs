@@ -202,9 +202,8 @@ export function sourceKeyOf(kind, isPrivate) {
 /**
  * 本地新收藏 / 搬移时给的顺序键（bid）。
  *
- * 以现有记录的 bid 为准取最大值 +1：既保证它排在最新一位，又不跳出现有的 id 空间。
- * 这个值是本地编的，真 bid 要等下一次同步才拿到 —— 那一次同步看到 bid 变了，
- * 会按「重新收藏」把整条记录换掉，也就顺手纠正了这个临时值。
+ * 本地先取最大值 +1，等远端确认后换成真正的 bid。
+ * pending_bid 让首次确认保留本地评分和标签。
  */
 function nextOrderKey(records) {
   return records.reduce((max, record) => Math.max(max, Number(record.bid ?? record.id) || 0), 0) + 1;
@@ -276,6 +275,7 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
         pid: String(pid),
         id: key,
         bid: key,
+        pending_bid: true,
       };
       created = true;
       targetRecords.push(record);
@@ -296,23 +296,15 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
   const updated = apply({ ...originRecords[originIndex] });
   const existingIndex = targetRecords.findIndex((item) => String(item.pid) === String(pid));
 
-  if (existingIndex >= 0) {
-    // 目标文件里已有同 pid：沿用它的 id，避免同文件出现重复 id
-    updated.id = targetRecords[existingIndex].id;
-    updated.bid = targetRecords[existingIndex].bid ?? updated.id;
-    targetRecords[existingIndex] = updated;
-  } else {
-    const key = nextOrderKey(targetRecords);
-    updated.id = key;
-    updated.bid = key;
-    targetRecords.push(updated);
-  }
+  // 实际收藏的 bid 由远端分配。只有旧的本地序号没有 bid 时才分配兼容 id。
+  updated.id = Number(updated.bid) || targetRecords[existingIndex]?.id || nextOrderKey(targetRecords);
+  if (existingIndex >= 0) targetRecords[existingIndex] = updated;
+  else targetRecords.push(updated);
 
   originRecords.splice(originIndex, 1);
 
-  // 目标那份新增一条，原来那份删一条。两次写各自只碰一行，不会重写整份。
+  // (account, pid) 是唯一键，目标行的 UPSERT 原子改来源。不能在写失败时另删旧行。
   docs.touch(targetKey, { record: updated });
-  docs.remove(originKey, pid);
 
   return { moved: true, created: false, id: updated.id, source: targetKey, tags: [...tags], record: updated };
 }

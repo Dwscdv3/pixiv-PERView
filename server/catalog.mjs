@@ -6,8 +6,36 @@
 import { compileQuery, matches as matchQuery } from '../src/query.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
 import { orderRecords } from '../src/record-order.mjs';
-import { inScope, pageStats, poolFor, scopeIsOpen, scopeOf } from '../src/catalog-scope.mjs';
-import { summarizeTags } from '../src/tag-summary.mjs';
+import { createTagIndex } from '../src/tag-index.mjs';
+import { countSelection, inScope, pageStats, poolFor, scopeIsOpen, scopeOf } from '../src/catalog-scope.mjs';
+import { summarizeTags, tagSteps } from '../src/tag-summary.mjs';
+
+// 与数据库分批读取一起构造独立的标签索引。最后一次合并前查询仍使用完整的旧池。
+export function createPoolStage(lookup) {
+  const tagIndex = createTagIndex(lookup);
+
+  function finish(loose, records, liveLoose) {
+    // 读库期间的收藏、取消收藏和作者刷新优先于 SQL 快照。
+    const owned = new Set(records.map((r) => String(r.pid)));
+    const updates = new Map();
+    for (const row of liveLoose) {
+      const pid = String(row.pid);
+      if (!owned.has(pid)) updates.set(pid, row);
+    }
+    let end = 0;
+    for (const row of loose) {
+      const pid = String(row.pid);
+      if (owned.has(pid) || updates.has(pid)) tagIndex.remove(row);
+      else loose[end++] = row;
+    }
+    loose.length = end;
+    for (const row of records) tagIndex.add(row);
+    for (const row of updates.values()) tagIndex.add(row);
+    return { tagIndex, loose: updates.size ? [...updates.values()].concat(loose) : loose };
+  }
+
+  return { add: tagIndex.add, finish };
+}
 
 // 只解析一次。新条件加入这里后自动参与缓存键，分页和随机种子只影响排序与切片。
 function selectionOf(params) {
@@ -29,9 +57,10 @@ function selectionOf(params) {
   };
 }
 
-function selectParamsKey(uid, selection) {
+function selectParamsKey(uid, selection, trackMedia) {
   // missing 和失效查询依赖随下载更新的媒体索引，不能只按参数缓存。
-  if (selection.missingOnly || selection.conditions.some(([, text]) => /\bis:(dead|lost|unavailable)\b/i.test(text))) {
+  if (selection.missingOnly || selection.conditions.some(([, text]) =>
+    !(trackMedia && text === '-is:lost') && /\bis:(dead|lost|unavailable)\b/i.test(text))) {
     return null;
   }
   return JSON.stringify([uid, selection]);
@@ -51,21 +80,23 @@ function followContext({ follows, privateFollows }) {
  * 各写一遍迟早会出现「网格里 120 个作品，右栏却说 118」这种对不上的情况。
  * 排序不在这里做：统计用不上排序，别为它白排一万多条。
  */
-export function createRecordSelector(getView) {
+export function createRecordSelector(getView, { trackMedia = false, pause = yieldTurn } = {}) {
   // 只缓存上次结果。切账号、更新记录、标签组或关注关系后由调用者显式失效。
   let cached = null;
+  let revision = 0;
 
   function invalidateSelectCache() {
     cached = null;
+    revision++;
   }
 
-  function selectRecords(params, timing = null) {
+  function* selectSteps(params, timing = null) {
     // 每次读取当前引用，不能在启动时捕获某个账号的数组或索引。
     const view = getView();
     const { uid, imageIndex, tagIndex, tagGroups } = view;
     const selection = selectionOf(params);
     const { scope, conditions, tag, authorId, missingOnly, showRemoved, recent } = selection;
-    const cacheKey = selectParamsKey(uid, selection);
+    const cacheKey = selectParamsKey(uid, selection, trackMedia);
     if (cacheKey !== null && cached?.key === cacheKey) {
       timing?.mark('cache', 'hit');
       return { list: cached.list, scope };
@@ -97,6 +128,7 @@ export function createRecordSelector(getView) {
     };
     // is:dead-* 需要知道「本地有没有可看的文件」「还有没有真的元数据」，查询层不猜，由这里给
     const matchCtx = {
+      fullTextTags: list.length >= 50000 && Boolean(tagIndex),
       hasMedia: (record) => pageStats(record, imageIndex).have > 0,
       hasMeta: hasUsableMeta,
       tagSet: (text) => {
@@ -118,7 +150,16 @@ export function createRecordSelector(getView) {
       const ast = compileQuery(text, { groups });
       if (!ast) continue;
       const before = list.length;
-      list = list.filter((r) => matchQuery(ast, r, matchCtx));
+      if (label === 'query' && before > 4096) {
+        const hits = [];
+        for (let i = 0; i < before; i++) {
+          if (i && i % 4096 === 0) yield;
+          if (matchQuery(ast, list[i], matchCtx)) hits.push(list[i]);
+        }
+        list = hits;
+      } else {
+        list = list.filter((r) => matchQuery(ast, r, matchCtx));
+      }
       timing?.mark(label, `${before}->${list.length}${recallCount ? ` recall=${recallMs.toFixed(0)}ms×${recallCount}` : ''}`);
     }
 
@@ -151,20 +192,79 @@ export function createRecordSelector(getView) {
       timing?.mark('viewed', `${before}->${list.length}`);
     }
 
-    if (cacheKey !== null) cached = { key: cacheKey, list };
+    if (cacheKey !== null) cached = { key: cacheKey, list, recent };
     return { list, scope };
   }
 
-  return { selectRecords, invalidateSelectCache };
+  function selectRecords(params, timing) {
+    const steps = selectSteps(params, timing);
+    let item = steps.next();
+    while (!item.done) item = steps.next();
+    return item.value;
+  }
+
+  // 批量操作需要同步取得快照。只读翻页和统计则允许查询中途让出事件循环。
+  async function interactive(params, timing) {
+    const uid = getView().uid;
+    for (;;) {
+      const expected = revision;
+      const steps = selectSteps(params, timing);
+      let start = performance.now();
+      while (expected === revision) {
+        const item = steps.next();
+        if (item.done) return item.value;
+        if (performance.now() - start >= 8) {
+          await pause();
+          if (getView().uid !== uid) throw new Error('账号已切换');
+          start = performance.now();
+        }
+      }
+    }
+  }
+
+  // 只保存一份排序引用。装饰、页长、正在下载状态和加载进度始终按本次请求计算。
+  async function page(params, poolLoad, decorate, timing) {
+    const { list } = await interactive(params, timing);
+    return recordPage(list, params, poolLoad, decorate, timing, (rows, sort, seed) => {
+      const key = sort === 'random' ? sort + ':' + seed : sort;
+      if (cached?.list === rows && cached.orderKey === key) return cached.ordered;
+      const ordered = orderRecords(rows, sort, seed);
+      if (cached?.list === rows) Object.assign(cached, { ordered, orderKey: key });
+      return ordered;
+    });
+  }
+
+  async function counts(params, hasCover, timing) {
+    const { list, scope } = await interactive(params, timing);
+    const reusable = trackMedia && cached?.list === list;
+    if (reusable && cached.counts) return cached.counts;
+    const value = countSelection(list, scope, getView().imageIndex, hasCover);
+    if (reusable) cached.counts = value;
+    timing?.mark('stats', String(list.length));
+    return value;
+  }
+
+  // 只有失效作品的可用性影响默认 -is:lost。其他页变化仍需要重算下载统计。
+  function mediaChanged(affectsMembership = true) {
+    if (affectsMembership) invalidateSelectCache();
+    else if (cached) cached.counts = null;
+  }
+
+  function viewed() {
+    revision++;
+    if (cached?.recent) cached = null;
+  }
+
+  return { selectRecords, invalidateSelectCache, page, counts, mediaChanged, viewed };
 }
 
-export function recordPage(list, params, poolLoad, decorate, timing) {
+export function recordPage(list, params, poolLoad, decorate, timing, order = orderRecords) {
   const sort = params.get('sort') ?? 'asc';
   const seed = Number(params.get('seed') ?? 1) || 1;
   const offset = Number(params.get('offset') ?? 0);
   const limit = Math.min(Number(params.get('limit') ?? 120), 500);
 
-  const ordered = orderRecords(list, sort, seed);
+  const ordered = order(list, sort, seed);
   timing?.mark('sort', sort);
   const total = ordered.length;
   const page = ordered.slice(offset, offset + limit).map(decorate);
@@ -258,9 +358,8 @@ export function listAuthors(view, params, scores, timing) {
   return { total: authors.length, authors };
 }
 
-export function listTags(view, params, timing) {
+function tagInput(view, params) {
   const scope = scopeOf(params);
-  timing?.mark('start');
   const includeWork = params.get('include') === '1';
   // 作品标签的显示门槛（前端「冷门作品标签」那一项）。默认 5，传 0 表示不过滤。
   // 注意它只挡「纯作品标签」：收藏标签（own > 0）和标签组成员永远保留 ——
@@ -268,9 +367,78 @@ export function listTags(view, params, timing) {
   const minWorkRaw = params.get('minWork');
   const minWork = minWorkRaw === null ? 5 : Math.max(0, Math.floor(Number(minWorkRaw)) || 0);
   const groups = view.tagGroups?.list() ?? [];
-  const { tags, groups: summaries, special, distinct } = summarizeTags(
-    poolFor(view, scope), scope, groups, { includeWork, minWork },
-  );
+  return { scope, groups, includeWork, minWork };
+}
+
+function tagResponse({ tags, groups: summaries, special, distinct }, { includeWork, minWork }, timing) {
   timing?.mark('aggregate', `${tags.length}/${distinct} 个标签${includeWork ? ' +作品标签' : ''}${minWork > 0 ? ` · 门槛 ${minWork}` : ''}`);
   return { tags, includeWork, minWork, groups: summaries, special };
+}
+
+export function listTags(view, params, timing) {
+  const input = tagInput(view, params);
+  return tagResponse(summarizeTags(poolFor(view, input.scope), input.scope, input.groups, input), input, timing);
+}
+
+// 按当前账号、范围和标签设置保留最近一次响应。版本变更时丢弃整批，不发布混合结果。
+function yieldTurn() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+export function createTagPanel(getView, pause = yieldTurn, budgetMs = 8) {
+  let version = 0;
+  let latest;
+  let running;
+
+  function invalidate() {
+    version++;
+    latest = null;
+  }
+
+  async function build(view, input, expected, timing) {
+    const records = poolFor(view, input.scope);
+    const steps = tagSteps(records, input.scope, input.groups, input);
+    let start = performance.now();
+    for (;;) {
+      if (version !== expected) return null;
+      const step = steps.next();
+      if (step.done) return JSON.stringify(tagResponse(step.value, input, timing));
+      if (performance.now() - start >= budgetMs) {
+        await pause();
+        start = performance.now();
+      }
+    }
+  }
+
+  async function read(params, timing) {
+    const owner = getView().uid;
+    for (;;) {
+      const view = getView();
+      if (owner !== view.uid) throw new Error('账号已切换');
+      const input = tagInput(view, params);
+      const key = JSON.stringify([owner, input.scope, input.includeWork, input.minWork]);
+      if (latest?.key === key) {
+        timing?.mark('cache', 'hit');
+        return latest.body;
+      }
+      if (running) {
+        const task = running;
+        const body = await task.promise;
+        if (body && task.key === key && task.version === version) return body;
+        continue;
+      }
+      const task = { key, version, promise: build(view, input, version, timing) };
+      running = task;
+      try {
+        const body = await task.promise;
+        if (!body || task.version !== version) continue;
+        if (Buffer.byteLength(body) <= 8 * 1024 * 1024) latest = { key, body };
+        return body;
+      } finally {
+        running = null;
+      }
+    }
+  }
+
+  return { read, invalidate };
 }

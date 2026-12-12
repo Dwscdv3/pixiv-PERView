@@ -2792,11 +2792,13 @@ async function loadPage(reset) {
     state.total = 0;
     hoveredRecord = null; // 旧卡片已经没了，别让 L / C 指到不存在的作品
     document.querySelector('.grid-wrap').scrollTop = 0;
-    // 换了筛选 / 分类，右栏那 4 个数字的口径也跟着换，立刻重算一次
-    void refreshScopeStats(true);
+    scopeStats.seq += 1;
   }
 
+  const seq = gridLoadSeq;
   await loadGridPage(0);
+  // 首屏优先。旧筛选的响应不能发起新统计。
+  if (reset && seq === gridLoadSeq) void refreshScopeStats(true);
 }
 
 /** 把条数写成「12.3 万」这种一眼能读的样子。 */
@@ -4420,7 +4422,14 @@ function hotUpdateEncodedCard({ kind, pid }) {
   }
 }
 
-async function pollQueue() {
+let pendingPoll = null;
+function pollQueue() {
+  // 慢请求期间，定时器和手动刷新共用同一个结果。
+  pendingPoll ??= readQueueSnapshot().finally(() => { pendingPoll = null; });
+  return pendingPoll;
+}
+
+async function readQueueSnapshot() {
   try {
     const snapshot = await api('/api/stats');
     // 刚从「服务没起来」里恢复：把状态与列表重新拉一遍，别停在旧数据上
@@ -5148,7 +5157,7 @@ function unbookmarkedConfirm() {
   return (
     `将删除 ${orphan.works} 件未收藏作品的本地文件：` +
     `${orphan.pages} 页原图与压缩版、缩略图、动图包与视频、小说文本与封面，共 ${formatBytes(orphan.bytes)}。\n` +
-    '这些作品在画廊里会变回「未下载」，需要时重新下载即可。无法撤销，确定继续？'
+    '只清理所有账号都没有收藏记录的可用作品。文件可能无法重新下载，删除无法撤销，确定继续？'
   );
 }
 
@@ -5174,7 +5183,8 @@ async function startMaintenance(kind) {
   if (confirmText && !window.confirm(confirmText)) return;
 
   try {
-    const res = await postJson(MAINT_ENDPOINTS[kind] ?? `/api/media/${kind}`, {});
+    const body = kind === 'cleanup-unbookmarked' ? { preview: lastMediaStats?.unbookmarked?.preview } : {};
+    const res = await postJson(MAINT_ENDPOINTS[kind] ?? `/api/media/${kind}`, body);
     const queued = Number(res?.queued);
     if (Number.isFinite(queued) && queued === 0) {
       toast('没有需要处理的条目');
@@ -6856,7 +6866,9 @@ function renderReaderTags(record) {
     .join('');
 }
 
+let readerSequence = 0;
 async function openReader(record, card) {
+  const sequence = ++readerSequence;
   readerRecord = record;
   els.reader.hidden = false;
   document.body.style.overflow = 'hidden';
@@ -6871,6 +6883,7 @@ async function openReader(record, card) {
 
   try {
     const data = await api(`/api/novel/${record.pid}`);
+    if (sequence !== readerSequence || readerRecord !== record) return;
     // 阅读器封面占满左栏宽，按实际容器宽 × DPR 请求
     const coverTarget = Math.round((els.rdCoverBox.clientWidth || 300) * (window.devicePixelRatio || 1));
     els.rdCoverBox.innerHTML = data.cover
@@ -6882,11 +6895,14 @@ async function openReader(record, card) {
     record.localNovel = true;
     if (card) refreshCard(card, record);
   } catch (err) {
+    if (sequence !== readerSequence || readerRecord !== record) return;
     els.rdBody.innerHTML = `<div class="rd-loading">读取失败：${escapeHtml(err.message)}</div>`;
   }
 }
 
 function closeReader() {
+  readerSequence++;
+  readerRecord = null;
   els.reader.hidden = true;
   els.rdBody.textContent = '';
   document.body.style.overflow = '';
@@ -9096,7 +9112,7 @@ function configControlHtml(field) {
 
   const numeric = field.type === 'int' || field.type === 'float';
   const attrs = [
-    `type="${numeric ? 'number' : 'text'}"`,
+    `type="${numeric ? 'number' : field.type === 'password' ? 'password' : 'text'}"`,
     'class="cfg-input"',
     `data-path="${path}"`,
     `value="${escapeHtml(String(current))}"`,
@@ -9210,6 +9226,7 @@ async function saveConfig() {
     });
 
     configUi.config = data.config ?? configUi.config;
+    if (data.fields) configUi.fields = data.fields;
     configUi.draft.clear();
     configUi.original = new Map(configUi.fields.map((field) => [field.path, configBaseline(field)]));
     renderConfig();

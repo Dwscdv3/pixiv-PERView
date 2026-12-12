@@ -105,7 +105,14 @@ function emptyCounts() {
   return { total: 0, done: 0, removed: 0, unavailable: 0, firstMissing: 0, pages: { total: 0, done: 0 } };
 }
 
-function countWork(counts, record, imageIndex) {
+export function missingFirst(record, imageIndex, hasCover) {
+  const pid = String(record.pid);
+  if (record.type === 'novel') return hasCover ? !hasCover(pid) : false;
+  const entry = imageIndex.get(pid);
+  return record.type === 'ugoira' || entry?.ugoira ? !entry?.ugoira : !entry?.pages?.has(0);
+}
+
+function countWork(counts, record, imageIndex, hasCover) {
   counts.total += 1;
   if (record.removed === 'yes') {
     counts.removed += 1;
@@ -119,17 +126,16 @@ function countWork(counts, record, imageIndex) {
   counts.pages.total += total;
   counts.pages.done += have;
   if (have >= total) counts.done += 1;
-  // 小说没有图片，不参与批量下首页。
-  if (record.type !== 'novel' && have === 0) counts.firstMissing += 1;
+  if (missingFirst(record, imageIndex, hasCover)) counts.firstMissing += 1;
 }
 
 function pageTotals({ total, done }) {
   return { total, done, missing: total - done };
 }
 
-export function countSelection(list, scope, imageIndex) {
+export function countSelection(list, scope, imageIndex, hasCover) {
   const counts = emptyCounts();
-  for (const record of list) countWork(counts, record, imageIndex);
+  for (const record of list) countWork(counts, record, imageIndex, hasCover);
   return {
     sources: scope.sources,
     types: scope.types,
@@ -140,11 +146,11 @@ export function countSelection(list, scope, imageIndex) {
   };
 }
 
-export function countSources(records, definitions, imageIndex) {
+export function countSources(records, definitions, imageIndex, hasCover) {
   const counts = new Map(definitions.map(({ key }) => [key, emptyCounts()]));
   for (const record of records) {
     const row = counts.get(record.source);
-    if (row) countWork(row, record, imageIndex);
+    if (row) countWork(row, record, imageIndex, hasCover);
   }
 
   const all = { total: 0, done: 0 };

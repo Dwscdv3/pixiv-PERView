@@ -27,6 +27,8 @@ npm test
 | 单独运行 | 适用改动 | 至少保留的反例 |
 | --- | --- | --- |
 | `node --test test/catalog.test.mjs` | 筛选、作者和标签聚合、页数、SQLite 投影 | 旧参数切换公开和私密、账号切换、半下载作品、未收藏作品有其他账号的收藏 |
+| `node --test test/audit.test.mjs` | [审计修复](AUDIT-FIXES.md)、切号、导入 | 写入失败、共享文件复核、末来源损坏、临时编号重读、升级中断 |
+| `node --test test/performance.test.mjs` | 大列表、标签统计、索引构建、目录复用 | 失效作品恢复、随机种子、查询中途切号、两批文件不同 |
 | `node --test test/list-media.test.mjs` | 头像后台任务、列表媒体加载与连接占用 | 上游不返回、任务去重、满载、凭据换代、虚拟行回滚、同一头像多处显示、迟到结果 |
 | `node --test test/settings.test.mjs` | 配置字段、文件写入、调度暂停 | 未知字段、非法补丁、超限后补写、两个标签页和调度器同时写 |
 | `node --test test/media-usage.test.mjs` | 文件测量、压缩率、质量升级、缓存 | 同页多质量、多代缩略图、不可读文件、换号与在途缓存失效 |
@@ -40,7 +42,7 @@ npm test
 node docs/review-probes.mjs
 ```
 
-这组探针指向[审查报告](REVIEW.md)的具体边界，运行时只创建自己的临时目录。查看每一行的实际值和期望值。报告模式只在脚本意外出错时失败。`node docs/review-probes.mjs --strict` 会因任一差异返回 1，当前尚有 12 项，不能直接设成合并前全绿要求。修复某项时，把正式行为断言放入 `src/selftest.mjs` 或新建对应集成测试。接口变化时调整探针调用路径，保留业务期望和评审时的历史结果。
+[历史探针](review-probes.mjs)只创建自己的临时目录。`node docs/review-probes.mjs --strict` 在任一差异时返回 1，已由 `npm test` 调用。当前 13 项均应通过。主动清空译文与普通同步缺少译文字段是两个不同操作，两条断言都要保留。新增修复时同时补正式测试，历史现象见[原审查](REVIEW.md)。
 
 ### 需要 SQLite 时
 
@@ -83,12 +85,12 @@ try {
 ### 只有需要运行界面时才启动服务
 
 - 应用从 `server/server.mjs` 所在位置计算根目录，切换终端当前目录无法隔离数据。入口导入即执行 `main`，会检查实例锁、打开并升级库、读取账号、写缓存、可能发请求和启动后台调度。浏览界面也可能触发自动下载。不要在单元测试里 import 入口。
-- 新检出没有 `data/PERView.db`。当前没有空库初始化命令。若要做空库界面冒烟，先准备**独立、无个人数据的项目副本**，只带代码和依赖，不复制 `config.json`、`.secrets`、数据、媒体、缓存或日志。使用无外网的测试环境，确认现有单实例未占用。专门的演示库可按下例建在该副本。若已有数据目录，命令会停止。不要在日用副本执行。
+- 新检出没有 `data/PERView.db`。建空库用显式的 `--init`。若要做空库界面冒烟，先准备**独立、无个人数据的项目副本**，只带代码和依赖，不复制 `config.json`、`.secrets`、数据、媒体、缓存或日志。使用无外网的测试环境，确认现有单实例未占用。专门的演示库可按下例建在该副本。若已有同名库或辅助文件，命令会停止。不要在日用副本执行。
 - 浏览器验收使用单独的临时用户数据目录，不复用日常 Chrome 配置。只向本次启动的服务发退出指令，禁止按进程名关闭 Chrome 或 Node。
 - 在独立副本中，先执行以下建库步骤，检查成功后再单独启动。
 
 ```powershell
-node --input-type=module -e "import {mkdirSync} from 'node:fs'; import {openDb} from './src/db.mjs'; mkdirSync('data'); openDb('data/PERView.db',{create:true}).close()"
+node tools/migrate-sqlite.mjs --init
 ```
 
 ```powershell

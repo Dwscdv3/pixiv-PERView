@@ -100,6 +100,17 @@ function blankState() {
   };
 }
 
+function readLedger(text) {
+  const parsed = JSON.parse(text);
+  if (!isKnownFormat(parsed?.format)) throw new Error('守卫账本格式不正确');
+  const state = { ...blankState(), ...parsed, format: FORMAT };
+  const counters = [state.daily?.files, state.daily?.bytes, state.sinceCheck?.files, state.sinceCheck?.requests];
+  if (!/^\d{4}-\d\d-\d\d$/.test(state.daily?.date) || counters.some((n) => !Number.isSafeInteger(n) || n < 0)) {
+    throw new Error('守卫账本计数不正确');
+  }
+  return state;
+}
+
 /** 在最近收到的站内信里找警告。返回命中的那条，或 null。 */
 function findWarning(payload, now = Date.now()) {
   const threads = payload?.body?.message_threads;
@@ -146,42 +157,55 @@ export function createGuard({ client = null, statePath, thresholds = {}, log = (
   let lastSaveMs = 0; // 本进程最后一次写盘的时间，用来判断文件是不是被别的进程改过
   let checking = null; // 正在进行的巡检，避免并发重复查
 
+  let loading;
+  let saves = Promise.resolve();
+  let revision = 0;
+
   async function load() {
     if (state) return state;
-    try {
-      const text = await fs.readFile(statePath, 'utf8');
-      const parsed = JSON.parse(text);
-      // format 固定成新值：老账本（pixiv-export/guard/1）读进来之后，下次落盘就换成新名。
-      state = isKnownFormat(parsed?.format) ? { ...blankState(), ...parsed, format: FORMAT } : blankState();
-    } catch {
-      state = blankState();
-    }
-    return state;
+    if (!loading) loading = (async () => {
+      try {
+        state = readLedger(await fs.readFile(statePath, 'utf8'));
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+        state = blankState();
+      }
+      return state;
+    })().finally(() => { loading = null; });
+    return loading;
+  }
+
+  function markDirty() {
+    dirty = true;
+    revision += 1;
   }
 
   async function save(force = false) {
-    if (!dirty) return;
-    // 每写 10 次落一次盘就够了：崩了最多丢 10 个文件的计数，
-    // 但省掉每下完一张图就 fs.writeFile 一次。
-    sinceSave += 1;
-    if (!force && sinceSave < 10) return;
-
-    try {
+    if (!dirty) return saves;
+    if (!force && ++sinceSave < 10) return;
+    const run = saves.then(async () => {
+      if (!dirty) return;
+      const version = revision;
+      const text = JSON.stringify(state, null, 2) + '\n';
+      const temp = statePath + '.' + process.pid + '.tmp';
       await fs.mkdir(path.dirname(statePath), { recursive: true });
-      await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-      dirty = false;
-      sinceSave = 0;
+      await fs.writeFile(temp, text, 'utf8');
+      await fs.rename(temp, statePath);
       lastSaveMs = Date.now();
-    } catch (err) {
-      log(`守卫状态写入失败：${err.message}`);
-    }
+      if (version === revision) {
+        dirty = false;
+        sinceSave = 0;
+      }
+    });
+    saves = run.catch((err) => log(`守卫状态写入失败：${err.message}`));
+    return force ? run : saves;
   }
 
   function rollDaily() {
     const today = localDate();
     if (state.daily.date !== today) {
       state.daily = { date: today, files: 0, bytes: 0 };
-      dirty = true;
+      markDirty();
     }
   }
 
@@ -261,13 +285,13 @@ export function createGuard({ client = null, statePath, thresholds = {}, log = (
 
       s.lastCheckAt = new Date().toISOString();
       s.sinceCheck = { files: 0, requests: 0 };
-      dirty = true;
+      markDirty();
 
       const hit = findWarning(payload);
       if (hit) {
         s.warnedAt = new Date().toISOString();
         s.warning = hit;
-        dirty = true;
+        markDirty();
         await save(true);
         notify();
         throw new GuardTripped(
@@ -312,11 +336,11 @@ export function createGuard({ client = null, statePath, thresholds = {}, log = (
       s.daily.files += files;
       s.daily.bytes += bytes;
       s.sinceCheck.files += files;
-      dirty = true;
+      markDirty();
     }
     if (requests > 0) {
       s.sinceCheck.requests += requests;
-      dirty = true;
+      markDirty();
     }
 
     // 每日上限：命中就直接抛，让调用方停下今天的任务
@@ -354,7 +378,7 @@ export function createGuard({ client = null, statePath, thresholds = {}, log = (
     const had = s.warnedAt;
     s.warnedAt = null;
     s.warning = null;
-    dirty = true;
+    markDirty();
     await save(true);
     notify();
     return had;
@@ -368,15 +392,31 @@ export function createGuard({ client = null, statePath, thresholds = {}, log = (
    * 本地有未落盘的账本时不覆盖（那说明本进程才是最权威的）。
    */
   async function refresh() {
+    await load();
+    const version = revision;
     try {
       // 谁最后写的就听谁的：文件比本进程最后一次落盘还晚，说明是别处（手动编辑 / 另一个实例）改的
       const stat = await fs.stat(statePath);
       if (stat.mtimeMs <= lastSaveMs + 500) return;
 
       const text = await fs.readFile(statePath, 'utf8');
-      const parsed = JSON.parse(text);
-      if (!isKnownFormat(parsed?.format)) return;
+      const parsed = readLedger(text);
 
+      if (dirty || version !== revision) {
+        if (parsed.warnedAt && !state.warnedAt) {
+          state.warnedAt = parsed.warnedAt;
+          state.warning = parsed.warning;
+          markDirty();
+          notify();
+        }
+        return;
+      }
+      if (stat.mtimeMs <= lastSaveMs) return;
+      if (parsed.daily?.date === state.daily.date) {
+        parsed.daily.files = Math.max(state.daily.files, parsed.daily.files);
+        parsed.daily.bytes = Math.max(state.daily.bytes, parsed.daily.bytes);
+      }
+      lastSaveMs = stat.mtimeMs;
       state = { ...blankState(), ...parsed, format: FORMAT };
       dirty = false;
       sinceSave = 0;

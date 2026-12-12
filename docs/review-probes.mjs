@@ -15,7 +15,7 @@ import { applyBookmarkTags } from '../src/bookmark-tags.mjs';
 import { createLiveDocs } from '../src/live-docs.mjs';
 import { createTagIndex } from '../src/tag-index.mjs';
 import { haystackOf } from '../src/query.mjs';
-import { applyDelta, createWriter, loadRecords, openDb } from '../src/db.mjs';
+import { applyDelta, clearTranslation, createWriter, loadRecords, openDb } from '../src/db.mjs';
 import { createGuard } from '../src/guard.mjs';
 import { createMediaStore } from '../server/media.mjs';
 
@@ -110,7 +110,9 @@ async function checkPersistence(dir) {
     delete translated.trans_hash;
     applyDelta(db, { account, source, records: [translated], pids: new Set(['7']), writer });
     const read = () => loadRecords(db, account, [source]).get(source);
-    compare('D1 沿用当前删除译文的写法后重读', read()[0].title_trans, undefined);
+    compare('D1a 普通同步缺值保留译文', read()[0].title_trans, 'translation');
+    clearTranslation(db, translated.pid);
+    compare('D1 显式删除译文后重读', read()[0].title_trans, undefined);
 
     const media = createMediaStore(dir, { db });
     media.setCompressed('8', 0, { quality: 50, bytes: 100 });

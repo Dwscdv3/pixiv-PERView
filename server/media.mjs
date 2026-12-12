@@ -73,11 +73,7 @@ async function readSizes(dir, names, batchSize = 400) {
   for (let i = 0; i < names.length; i += batchSize) {
     await Promise.all(
       names.slice(i, i + batchSize).map(async (name) => {
-        try {
-          sizes.set(name, (await fsp.stat(path.join(dir, name))).size);
-        } catch {
-          sizes.set(name, 0);
-        }
+        sizes.set(name, (await fsp.stat(path.join(dir, name))).size);
       }),
     );
   }
@@ -111,6 +107,7 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
 
   /** key -> { ext?, origBytes?, origAt?, avifVersions?: { "<质量>": { file, bytes?, at? } }, 动图那几个 } */
   let files = {};
+  let revision = 0;
 
   const keyOf = (pid, page) => (page === 'cover' ? `${pid}_cover` : `${pid}_p${page}`);
   /** 动图的 key 不带页码：一个 pid 只有一段视频。 */
@@ -130,7 +127,8 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
     `INSERT INTO media_files (${FILE_COLUMNS.join(', ')}) VALUES (${FILE_COLUMNS.map(() => '?').join(', ')})`,
   );
   const stmtInsertVersion = db.prepare(
-    'INSERT INTO media_versions (key, quality, file, bytes, at) VALUES (?, ?, ?, ?, ?)',
+    `INSERT INTO media_versions (key, quality, file, bytes, at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(key,quality) DO UPDATE SET file=excluded.file, bytes=excluded.bytes, at=excluded.at`,
   );
   // 整行覆盖：内存里本来就有全量，省得为每个字段各维护一条 UPDATE
   const stmtUpsertFile = db.prepare(
@@ -178,6 +176,7 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
   /** 写一个 key 的完整文件行（整行覆盖）。 */
   function writeFileRow(key, entry = files[key] ?? {}) {
     stmtUpsertFile.run(...entryToRowArgs(key, entry));
+    revision++;
   }
 
   /* ── 加载：库里优先，空库时一次性导入旧的 media.json ────── */
@@ -186,11 +185,11 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
    * 把内存里的整份索引写回库。只在「导入」和「重建」时用 ——
    * 平时的单条改动走 writeFileRow / stmtInsertVersion，绝不整份重写。
    */
-  function persistAll() {
+  function persistAll(snapshot = files) {
     inTransaction(db, () => {
       stmtDeleteVersions.run();
       stmtDeleteFiles.run();
-      for (const [key, entry] of Object.entries(files)) {
+      for (const [key, entry] of Object.entries(snapshot)) {
         stmtInsertFile.run(...entryToRowArgs(key, entry));
         for (const [quality, version] of Object.entries(entry.avifVersions ?? {})) {
           if (!version?.file) continue;
@@ -198,6 +197,7 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
         }
       }
     });
+    revision++;
   }
 
   /**
@@ -297,12 +297,9 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
     if (Object.keys(files).length === 0) load();
     const seen = new Set();
 
-    let names = [];
-    try {
-      names = await fsp.readdir(imagesDir);
-    } catch {
-      /* 目录还没建 */
-    }
+    const initial = revision;
+    const next = {};
+    const names = await fsp.readdir(imagesDir);
     const sizes = await readSizes(imagesDir, names);
 
     /** key -> { [quality]: { file, tagged } }；同质量优先带后缀的明确版本 */
@@ -347,16 +344,11 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
         if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
         const key = keyOf(match[1], 'cover');
         seen.add(key);
-        files[key] = { ...(files[key] ?? {}), ext: match[2].toLowerCase() };
+        next[key] = { ...(files[key] ?? {}), ext: match[2].toLowerCase() };
       }
     }
 
-    let origNames = [];
-    try {
-      origNames = await fsp.readdir(origDir);
-    } catch {
-      /* 还没有原图目录 */
-    }
+    const origNames = await fsp.readdir(origDir);
     const origSizes = await readSizes(origDir, origNames);
     for (const name of origNames) {
       const match = name.match(/^(\d+)_p(\d+)\.([a-z0-9]+)$/i);
@@ -367,7 +359,7 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
         if (size < MIN_VALID_BYTES) continue;
         const key = keyOf(match[1], match[2]);
         seen.add(key);
-        files[key] = { ...(files[key] ?? {}), ext };
+        next[key] = { ...(files[key] ?? {}), ext };
         continue;
       }
       const coverMatch = name.match(/^(\d+)_cover\.([a-z0-9]+)$/i);
@@ -377,7 +369,7 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
         if ((origSizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
         const key = keyOf(coverMatch[1], 'cover');
         seen.add(key);
-        files[key] = { ...(files[key] ?? {}), ext };
+        next[key] = { ...(files[key] ?? {}), ext };
       }
     }
 
@@ -388,44 +380,49 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
       if ((sizes.get(name) ?? 0) < MIN_VALID_BYTES) continue;
       const key = ugoiraKeyOf(match[1]);
       seen.add(key);
-      files[key] = { ...(files[key] ?? {}) };
+      next[key] = { ...(files[key] ?? {}) };
     }
 
     // 用磁盘上的 AVIF 版本重建索引；同质量旧条目保留 bytes / at，只更新文件名
     for (const [key, byQuality] of diskVersions) {
-      const entry = files[key] ?? {};
+      const entry = next[key] ?? { ...files[key] };
       const versions = {};
       for (const [quality, info] of Object.entries(byQuality)) {
-        versions[quality] = { ...(entry.avifVersions?.[quality] ?? {}), file: info.file };
+        versions[quality] = { ...entry.avifVersions?.[quality], file: info.file, bytes: sizes.get(info.file) };
       }
       entry.avifVersions = versions;
-      files[key] = entry;
+      next[key] = entry;
     }
-    for (const [key, entry] of Object.entries(files)) {
-      if (!diskVersions.has(key)) {
-        delete entry.avifVersions;
-        continue;
-      }
-      const byQuality = diskVersions.get(key);
-      for (const quality of Object.keys(entry.avifVersions ?? {})) {
-        if (!byQuality[quality]) delete entry.avifVersions[quality];
-      }
-      if (Object.keys(entry.avifVersions ?? {}).length === 0) delete entry.avifVersions;
+    for (const [key, entry] of Object.entries(next)) {
+      if (!diskVersions.has(key)) delete entry.avifVersions;
     }
-
-    // 手动删过文件的条目要清掉，否则界面会显示一个不存在的版本
-    for (const key of Object.keys(files)) {
-      if (!seen.has(key)) delete files[key];
-    }
-
-    persistAll();
+    if (revision !== initial) throw new Error('扫描期间媒体索引有变动，请稍后重新扫描');
+    persistAll(next);
+    files = next;
     return { entries: seen.size };
   }
 
   /* ── 查询 ─────────────────────────────────────────────── */
 
   /** 磁盘上实际存在的路径；索引只是加速，存在性以文件系统为准。 */
-  function resolve(pid, page) {
+  // 仅在同一个同步批次内共享目录快照。文件仍逐个校验，跨请求重新读取。
+  function batchResolver() {
+    let byKey;
+    function originals(key) {
+      if (!byKey) {
+        byKey = new Map();
+        for (const name of fs.readdirSync(origDir)) {
+          const base = name.split('.', 1)[0];
+          if (!byKey.has(base)) byKey.set(base, []);
+          byKey.get(base).push(name);
+        }
+      }
+      return byKey.get(key) ?? [];
+    }
+    return (pid, page) => resolve(pid, page, originals);
+  }
+
+  function resolve(pid, page, originals = null) {
     const key = keyOf(pid, page);
     const entry = files[key] ?? null;
 
@@ -463,7 +460,7 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
       // /api/records 拖垮；封面文件由重建索引登记，之后自然认得。
       try {
         const prefix = `${key}.`;
-        for (const name of fs.readdirSync(origDir)) {
+        for (const name of originals ? originals(key) : fs.readdirSync(origDir)) {
           if (!name.startsWith(prefix)) continue;
           const ext = name.slice(prefix.length).toLowerCase();
           if (!ORIG_EXTENSIONS.has(ext)) continue;
@@ -540,24 +537,26 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
     const key = keyOf(pid, page);
     const q = String(quality);
     const name = file ?? `${key}_q${quality}.avif`;
-    const entry = files[key] ?? {};
+    const entry = { ...files[key] };
     entry.avifVersions = {
       ...(entry.avifVersions ?? {}),
       [q]: { file: name, bytes, at: Date.now() },
     };
+    inTransaction(db, () => {
+      writeFileRow(key, entry);
+      stmtInsertVersion.run(key, Number(quality), name, bytes ?? null, entry.avifVersions[q].at);
+    });
     files[key] = entry;
-    // 先确保文件行存在：版本行没有宿主时，下次从库里读回来会被丢掉
-    writeFileRow(key, entry);
-    stmtInsertVersion.run(key, Number(quality), name, bytes ?? null, entry.avifVersions[q].at);
   }
 
   function removeCompressed(pid, page, quality) {
     const key = keyOf(pid, page);
     const entry = files[key];
     if (!entry?.avifVersions) return;
+    stmtDeleteVersion.run(key, Number(quality));
+    revision++;
     delete entry.avifVersions[String(quality)];
     if (Object.keys(entry.avifVersions).length === 0) delete entry.avifVersions;
-    stmtDeleteVersion.run(key, Number(quality));
   }
 
   /* ── 动图视频 ─────────────────────────────────────────── */
@@ -609,9 +608,12 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
 
   function forgetUgoira(pid) {
     const key = ugoiraKeyOf(pid);
+    inTransaction(db, () => {
+      stmtDeleteFileVersions.run(key);
+      stmtDeleteFile.run(key);
+    });
     delete files[key];
-    stmtDeleteFileVersions.run(key);
-    stmtDeleteFile.run(key);
+    revision++;
   }
 
   /** 给批量任务用：把索引摊平成一维，调用方自己过滤。 */
@@ -621,9 +623,12 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
 
   function forget(pid, page) {
     const key = keyOf(pid, page);
+    inTransaction(db, () => {
+      stmtDeleteFileVersions.run(key);
+      stmtDeleteFile.run(key);
+    });
     delete files[key];
-    stmtDeleteFileVersions.run(key);
-    stmtDeleteFile.run(key);
+    revision++;
   }
 
   return {
@@ -633,6 +638,8 @@ export function createMediaStore(imagesDir, { db, log = () => {} } = {}) {
     /** 媒体维护里手动触发：扫目录校正索引，整份写回库。 */
     rebuild,
     resolve,
+    batchResolver,
+    hasCoverEntry: (pid) => Boolean(files[keyOf(pid, 'cover')]),
     info,
     setOriginal,
     setCompressed,

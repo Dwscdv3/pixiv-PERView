@@ -2,7 +2,7 @@
 
 [Agent 入口](../AGENTS.md) · [开发与验证](DEVELOPMENT.md) · [审查证据](REVIEW.md) · [拟议改造](REFACTORING.md)
 
-本文描述 2026-12-12 的工作树。表中的「约束」是维护时应守住的语义，现有实现的例外见审查报告。代码位置用符号名检索。服务端未特别标注的函数均在 [server/server.mjs](../server/server.mjs)，浏览器端在 [web/app.js](../web/app.js)。
+本文描述 2026-12-12 的工作树。表中的「约束」是维护时应守住的语义，当前风险和回归入口见[审计修复](AUDIT-FIXES.md)。代码位置用符号名检索。服务端未特别标注的函数均在 [server/server.mjs](../server/server.mjs)，浏览器端在 [web/app.js](../web/app.js)。
 
 ## 1. 进程和依赖
 
@@ -48,9 +48,9 @@ flowchart LR
 2. `loadConfig → withDefaults`，建立共享 pacer、接口和图片两个 limiter、客户端与守卫。`initAccounts` 选择账号并处理旧布局。`applyUserDataDir` 改运行时路径。无可识别账号时 `loadBookmarkRecords` 还可能用库内账号兜底，不能据此推断远端凭据有效。
 3. `createLiveDocs` 注册四源，先加载收藏、作者、关注和头像缺失记录。`refreshIndex → scanImages` 仍会扫描磁盘。媒体表加载与页面完成度扫描是两条路径。
 4. 启动关注调度、监听回环地址。端口从配置值起尝试，默认 7788。托盘认标准输出 `[launch] url=` 实际地址、`browser=`、`maximize=` 和 `opening=app`。`--no-open` 只关闭 Node 自动开窗。
-5. `startPoolLoad → buildPool` 分批补未收藏作品，重建索引、预热搜索串。`/api/state` 的 `pool` 和列表的 `poolLoading` 表达部分就绪。前端 `watchPoolLoad` 完成后重拉。自动作者扫描在池加载成功后开启。
-6. `switchAccount` 检查部分任务、尝试刷盘、切换凭据及路径、写账号库、清理旧状态、重载记录、关注和标签组。该过程跨多个等待点，当前没有完整的切换屏障。切号中不得假设所有字段已经属于新账号。
-7. 托盘向 stdin 写 `shutdown`。`gracefulShutdown` 停部分任务、释放等待、限时等活动下载、刷文档、关库和 HTTP，再打印 `[launch] bye`。托盘有 30 秒兜底。当前 `bye` 不能证明所有任务落盘成功。详见 [R03](REVIEW.md#r03)。
+5. `startPoolLoad → buildPool` 每批加载未收藏作品时构造独立的标签索引，合并最新编辑后一次发布。只预热收藏的搜索串。`/api/state` 的 `pool` 和列表的 `poolLoading` 表达部分就绪。前端 `watchPoolLoad` 完成后重拉。自动作者扫描在池加载成功后开启。
+6. [会话入口](../server/session.mjs)在请求第一次等待前互斥切号和凭据变更。`accountSwitchBlocked` 检查后台任务。`switchAccount` 先排空文档与作品重试，再切换凭据和路径。新账号载入成功后写账号库，失败时尝试恢复旧账号。
+7. 托盘向 stdin 写 `shutdown`。`gracefulShutdown` 停止接单、解除等待、限时等待任务，并分别排空文档、作品和守卫写入。失败输出错误、退出码为 1，成功才打印 `[launch] bye`。托盘有 30 秒兜底，强制退出仍可能丢失尚未写入的改动。
 
 ## 2. 数据归属
 
@@ -71,7 +71,7 @@ flowchart LR
 
 - `pid` 为作品号字符串，`uid` 为账号 ID 字符串，`author_id` 为作者号字符串。`author_id = '0'` 是失效占位。倒排内部有意用数字 PID，传入 `Set.has` 前统一类型。作品类型为 `illust / manga / ugoira / novel`，收藏通道只有 `illustPublic / illustPrivate / novelPublic / novelPrivate`。
 - 目前库、`byPid` 和媒体命名都假定 `pid` 可独立标识作品。不能仅在一处换成 `type + pid`。需要改变身份模型时，先审计冲突，再统一迁移所有外键语义、索引、文件名、API 和缓存。
-- `id` 是兼容的收藏顺序键，重读时由 `bid` 派生。本地新收藏可能暂用目标来源最大值加一。已知远端编号与临时编号要分开处理。`removed === 'yes'` 是同步发现收藏已移除，`status === 'unavailable'` 是作品失效，互不等价。手动取消成功则直接移除收藏行。
+- `id` 是兼容的收藏顺序键，重读时由 `bid` 派生。本地新收藏可能暂用目标来源最大值加一。临时顺序以 `meta` 的 `pending-bid:账号:作品` 标识，值要与本条 `bid` 一致。首次远端确认清标记，跨来源搬移保留真实编号。`removed === 'yes'` 是同步发现收藏已移除，`status === 'unavailable'` 是作品失效，互不等价。手动取消成功则直接移除收藏行。
 - `published` 内存和库内用 UTC 毫秒。`publishedMsOf` 接收数字或 ISO，`publishedIsoOf` 对外给固定 `+09:00`，`date:` 以日本日界解析。`last_viewed` 来自 `artwork_views.viewed_at`，同为毫秒。作者调度时间保存为 ISO 字符串。作品 URL 由 `workUrlOf` 补出，小说 `cover_url` 是独立字段。
 - 静态页码从 0 起。UI 页码与 Telegram `pages` 从 1 起，转换只做一次。`n/10` 作品评分占用收藏标签名额，作者评分单独落表。两处 0 分都表示清除。
 
@@ -82,10 +82,10 @@ flowchart LR
 ```text
 编辑   → withBookmarkLock → editBookmark / setBookmarkRating / removeBookmark
        → 远端成功 → writeLocalBookmark 或摘除记录 → touch / remove
-同步   → buildChannels → syncKind → commit → docs.replace → rebuildRecordIndex
+同步   → buildChannels → syncKind → commit → reconcileSource → docs.replace → rebuildRecordIndex
        → syncTagsForChannel → 按作品补抓或逐标签反推 → touch
 落盘   → live-docs 每来源一条 Promise 链 → saveDoc → applyDelta → inTransaction
-未收藏 → saveArtworkFields → writer.artwork
+未收藏 → saveArtworkFields → createArtworkRetry → writer.artwork
 作者   → fetchArtistWorks → writer.artworksOnly + updateArtist → absorbLooseForArtist
 ```
 
@@ -107,11 +107,11 @@ flowchart LR
 | 媒体增删、失效变化 | `media`、`imageIndex`、缩略图、统计缓存、媒体相关筛选 | 核对 `resolve`、`pageStats`、页数统计、详情、重新启动后是否一致 |
 | 换号 | 文档、池、关注、组、账号级任务及其回调、筛选和界面缓存 | 用相同查询、相同组 ID、不同关注关系做 A→B→A，延迟旧请求至 B 就绪之后 |
 
-[服务端查询](../server/catalog.mjs)通过 `createRecordSelector(catalogView)` 创建选择器。`selectRecords` 每次调用都取当前账号和索引引用。`selectionOf` 只解析一次参数，`selectParamsKey` 使用 UID 和解析结果。旧版单来源 `source` 只在 `sources` 为空时生效。排序中仅 `recent` 改变成员资格。分页和随机种子不影响筛选缓存。`missing=1` 和依赖媒体的失效查询跳过缓存。更新原地对象时仍要显式调用 `invalidateSelectCache`。
+[服务端查询](../server/catalog.mjs)按 UID 和 `selectionOf` 的解析结果缓存一个筛选集合、一个排序和一份统计。`source` 只在 `sources` 为空时生效。排序中只有 `recent` 改变成员资格，随机种子参与排序键。`missing=1` 和依赖媒体的失效查询跳过缓存，例外是开启媒体变更跟踪后独立的 `-is:lost` 条件。修改记录、关注或标签组要调用 `invalidateSelectCache`，媒体写入后用 `mediaChanged(pid)`，浏览后用 `selector.viewed()`。
 
-`selectRecords` 组合 `q/f/follow/r/special` 各自编译的 AST，维度间 AND。`tag` 参数精确筛收藏标签，`tag:词` 走作品和收藏标签的子串召回，普通词走 `haystackOf`。`sort=recent` 还改变成员资格。列表再经 `orderRecords → slice → decorate`。`/api/pagescope` 和 `/api/enqueue-all` 复用筛选，下载另排除已取消、失效、已完成等不可执行项。左栏聚合有自己的范围，不能强行等同于搜索结果。
+`selectRecords` 组合 `q/f/follow/r/special` 各自编译的 AST，维度间 AND。`tag` 参数精确筛收藏标签，`tag:词` 走作品和收藏标签的子串召回，普通词在收藏上走 `haystackOf`，散作逐字段比较，大范围检索还复用标签倒排。分页及统计可以在长查询中途让出执行权，写操作同步选取候选。`sort=recent` 还改变成员资格。列表再经 `orderRecords → slice → decorate`。`/api/pagescope` 和 `/api/enqueue-all` 复用筛选，下载另排除已取消、失效、已完成等不可执行项。左栏聚合有自己的范围，不能强行等同于搜索结果。
 
-[范围与页数](../src/catalog-scope.mjs)中的 `countSelection` 面向当前筛选，`countSources` 一次遍历全部收藏，按四个来源输出。两者共用 `countWork`。已取消优先于失效，均按作品记且不计页数。小说正文和动图各计一页，静态多页最多按总页数计。`firstMissing` 仍表示非小说且本地零页的作品数，不能据此推断某个文件一定缺失。
+[范围与页数](../src/catalog-scope.mjs)中的 `countSelection` 面向当前筛选，`countSources` 一次遍历全部收藏，按四个来源输出。两者共用 `countWork`。已取消优先于失效，均按作品记且不计页数。小说正文和动图各计一页，静态多页最多按总页数计。`firstMissing` 与批量补首张共用 `missingFirst`，静态图查第 0 页，动图查可用副本，小说查封面。统计排除已移除和失效作品。
 
 `db.mjs` 由 `ARTWORK_FIELDS` 生成读取列，收藏、作者页和未收藏作品都经 `toRecord`。批量、同步、单作者读取未收藏作品共用 `LOOSE_SELECT` 和 `LOOSE_ORDER`。不要合并作者页与未收藏页的排序，前者还要返回当前账号的收藏信息。变更字段时要对照 [跨账号读取测试](../test/catalog.test.mjs)。
 
@@ -136,7 +136,7 @@ flowchart LR
 1. `GET /api/media/stats` 经 [扫描器](../server/media-scan.mjs)的 `createMediaStatsCache` 按当前 UID 复用一次并发扫描。只保留最近一份，成功后缓存 30 秒。原有的下载、压缩、清理和配置更新点通过 `mediaStats.invalidate()` 丢弃缓存。旧请求可继续返回给原调用者，不能回填新缓存。
 2. `scanMediaFiles` 分别列举主图、原图、缩略图目录。仅对识别出的媒体文件取大小，每个目录每批最多 64 个。缩略图的实际占用包含旧文件与动图海报，质量升级另按 `parseThumbName` 排名。头像只看文件名。缺目录、部分文件不可读时统计可能偏小。
 3. [计算规则](../src/media-usage.mjs)的 `mediaUsage` 只读扫描结果和入口提供的尺寸、账号收藏及配置。主图计入所有版本的磁盘大小，压缩率只取最高档与已登记的原始大小。动图缺登记时可用磁盘 zip 取样。`missingPageSizes` 同时服务于面板计数和补录任务，只有任务需要构造并排序明细。
-4. [面板渲染](../web/media-panel.js)按响应生成标题和行，`app.js` 负责请求、刷新、DOM 和按钮动作。可清理项与现存文件重叠，不重复计入总量。**未收藏按当前账号统计，不能据此断言跨账号删除安全。** 实际维护仍走单独的目标选择和确认逻辑，风险见 [R01](REVIEW.md#r01)。
+4. [面板](../web/media-panel.js)根据统计生成行。未收藏清理排除任一账号仍有收藏记录或标为失效的作品。执行携带 `preview`，由[清理模块](../server/cleanup.mjs)校验账号、时效和预览文件，在删除前重查引用、活动任务及文件身份。
 
 ## 5. 浏览器契约
 

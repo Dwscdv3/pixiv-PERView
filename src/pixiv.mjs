@@ -448,6 +448,9 @@ export class PixivClient {
       lang: 'zh',
     });
 
+    if (body?.total == null || !Array.isArray(body.works ?? body.novels ?? body.items)) {
+      throw new Error('收藏列表响应不完整');
+    }
     return { total: Number(body?.total ?? 0), items: extractItems(body) };
   }
 
@@ -487,6 +490,7 @@ export class PixivClient {
       rest,
       lang: 'zh',
     });
+    if (body?.total == null || !Array.isArray(body.users)) throw new Error('关注列表响应不完整');
     return {
       total: Number(body?.total ?? 0),
       users: Array.isArray(body?.users) ? body.users : [],

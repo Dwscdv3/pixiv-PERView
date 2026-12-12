@@ -207,6 +207,7 @@ export async function syncKind(client, options) {
   let page = 0;
   let consecutiveKnownPages = 0;
   let stoppedReason = '';
+  let complete = false;
   let maxBidSeen = 0;
   const startedAt = Date.now();
 
@@ -221,11 +222,17 @@ export async function syncKind(client, options) {
       visibility,
     });
 
+    if (!Number.isSafeInteger(serverTotal) || serverTotal < 0 || !Array.isArray(items) ||
+        (page && serverTotal !== total) || offset + items.length > serverTotal) {
+      throw new SyncAbort(`${label}：分页总数异常或发生变化，请重新同步`);
+    }
     if (page === 0) total = serverTotal;
 
     page += 1;
 
     if (items.length === 0) {
+      if (offset !== total) throw new SyncAbort(`${label}：提前返回空页，保留原列表`);
+      complete = true;
       stoppedReason = '服务端返回空页';
       break;
     }
@@ -272,6 +279,7 @@ export async function syncKind(client, options) {
     offset += items.length;
 
     if (offset >= total) {
+      complete = true;
       stoppedReason = '已翻到列表末尾';
       break;
     }
@@ -304,10 +312,24 @@ export async function syncKind(client, options) {
   //
   // 拿不到 bid 的极少数情况（接口没给 bookmarkData）就沿用本地旧值；本地也没有就留空。
   // 留空在排序里会垫到最前，比编一个假号更不容易误导。
+  if ((full && !complete) || (complete && fetchedIds.size !== total)) {
+    throw new SyncAbort(`${label}：分页不完整，保留原列表和水位`);
+  }
+  const recollected = [];
   for (const record of fetched) {
     const previous = existingById.get(String(record.pid));
-    if (!(Number(record.bid) > 0) && Number(previous?.bid) > 0) record.bid = Number(previous.bid);
+    if (!(Number(record.bid) > 0) && Number(previous?.bid) > 0) {
+      record.bid = Number(previous.bid);
+      if (previous.pending_bid) record.pending_bid = true;
+    }
     if (Number(record.bid) > 0) record.id = Number(record.bid);
+    if (!previous) continue;
+    if (previous.last_viewed != null) record.last_viewed = previous.last_viewed;
+    const renewed = previous.removed === 'yes' ||
+      (!previous.pending_bid && trustedMaxBid > 0 && Number(previous.bid) > 0 && Number(record.bid) > 0 &&
+        Number(previous.bid) !== Number(record.bid));
+    if (renewed) recollected.push(record.pid);
+    else if (previous.bookmark_tags !== undefined) record.bookmark_tags = previous.bookmark_tags;
   }
 
   // ---- 合并 ----
@@ -321,7 +343,12 @@ export async function syncKind(client, options) {
       if (fetchedIds.has(String(record.pid))) continue;
       kept.push(record.removed ? record : { ...record, removed: 'yes' });
     }
-    merged = [...fetched.map((record) => keepPreviousMeta(record, existingById.get(String(record.pid)))), ...kept];
+    const renewed = new Set(recollected);
+    merged = [...fetched.map((record) => {
+      const fresh = keepPreviousMeta(record, existingById.get(String(record.pid)));
+      if (renewed.has(record.pid)) delete fresh.bookmark_tags;
+      return fresh;
+    }), ...kept];
   } else {
     // 增量：只追加新记录，已有记录原样保留（增量只翻头部几页，没有完整更新视野，
     // 而且接口返回的 tags 顺序并不稳定，拿它覆盖旧值只会制造假 diff）。
@@ -332,35 +359,27 @@ export async function syncKind(client, options) {
     //   前提是本地 bid 可信（水位已建立），否则迁移期的 seq 伪值会让每条都看着像重收藏。
     // 例外二：过渡期补值。bid 还不可信时只把 bid 补成真实值，其余字段一律不动，
     //   免得把 tags 顺序之类的噪声（甚至本地收藏标签）写丢。
-    const bidChanged = (prev, next) => {
-      if (!(trustedMaxBid > 0)) return false;
-      const a = Number(prev?.bid);
-      const b = Number(next?.bid);
-      return a > 0 && b > 0 && a !== b;
-    };
-    const revived = new Set(
-      fetched
-        .filter((r) => {
-          const previous = existingById.get(String(r.pid));
-          return previous?.removed || bidChanged(previous, r);
-        })
-        .map((r) => String(r.pid)),
-    );
-    merged = existing.filter((r) => !revived.has(String(r.pid)));
+    const revived = new Set(recollected.map(String));
+    const received = new Map(fetched.map((r) => [String(r.pid), r]));
+    merged = existing.filter((r) => !revived.has(String(r.pid))).map((r) => {
+      const fresh = received.get(String(r.pid));
+      const bid = Number(fresh?.bid);
+      if (!bid || fresh.pending_bid || (!r.pending_bid && (trustedMaxBid || bid === Number(r.bid)))) return r;
+      const confirmed = { ...r, bid, id: bid };
+      delete confirmed.pending_bid;
+      return confirmed;
+    });
     for (const record of fetched) {
       const previous = existingById.get(String(record.pid));
-      if (!previous || previous.removed || bidChanged(previous, record)) {
-        merged.push(record);
-      } else if (!(trustedMaxBid > 0) && Number(record.bid) > 0 && Number(previous.bid) !== Number(record.bid)) {
-        previous.bid = Number(record.bid);
-        previous.id = Number(record.bid);
+      if (!previous || revived.has(String(record.pid))) {
+        merged.push(keepPreviousMeta(record, previous));
       }
     }
   }
 
   // ---- 安全阀：结果异常缩水时拒绝写入 ----
   if (full && existing.length >= SHRINK_GUARD_MIN_COUNT) {
-    const vanished = kept.filter((r) => !existingById.get(String(r.id))?.removed).length;
+    const vanished = kept.filter((r) => !existingById.get(String(r.pid))?.removed).length;
     if (vanished > existing.length * SHRINK_GUARD_RATIO) {
       throw new SyncAbort(
         `${label}：本次有 ${vanished} 条记录没在服务端出现（本地共 ${existing.length} 条），` +
@@ -378,6 +397,7 @@ export async function syncKind(client, options) {
   // 增量只翻头部永远够不到它 —— 而覆盖率又够高，于是每次都判追平，这条就再也补不上。
   // 所以追平之后核一次账：差得太多就提示跑全量。抓不到零星几条，但能抓住大洞。
   const caughtUp =
+    complete ||
     stoppedReason === '已翻到列表末尾' ||
     stoppedReason === '连续两页均为已知收藏，判定已追平' ||
     stoppedReason === '已翻到本地已有区间（收藏 id 回落）';
@@ -390,7 +410,7 @@ export async function syncKind(client, options) {
       : '';
 
   // 「已移除」单独统计；把只含 removed 变化的条目从 changed 里剔除，避免数字虚高。
-  const newlyRemoved = kept.filter((r) => !existingById.get(String(r.id))?.removed);
+  const newlyRemoved = kept.filter((r) => !existingById.get(String(r.pid))?.removed);
   const changed = diff.changed.filter((item) => item.fields.some((f) => f.key !== 'removed'));
 
   const meta = {
@@ -406,7 +426,7 @@ export async function syncKind(client, options) {
   if (!dryRun) {
     // 交给内存层：合并结果替换这个通道的记录，标脏之后由定时器落盘。
     // 这里不需要锁 —— 没有「读文件 → 改 → 写回」这段，就不会有谁盖掉谁的问题。
-    if (commit) commit(merged, meta);
+    if (commit) await commit(merged, meta);
   }
 
   return {
@@ -421,6 +441,7 @@ export async function syncKind(client, options) {
     unavailableCount: merged.filter((r) => r.status === 'unavailable').length,
     removedCount: merged.filter((r) => r.removed).length,
     added: diff.added,
+    recollected,
     removed: newlyRemoved,
     changed,
     stoppedReason,

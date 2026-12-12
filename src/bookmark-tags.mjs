@@ -32,6 +32,7 @@
  *   · 只有变化的标签才重扫，日常增量通常只多 1 次请求
  *   · 扫到一半中断也不会白跑 —— 进度按标签落盘，下次接着来
  */
+import { invalidateHaystack } from './query.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -106,6 +107,8 @@ async function scanTag(client, { kind, visibility, tag, limit, onPage }) {
     }
 
     offset += items.length;
+    if (!Number.isSafeInteger(total) || offset > total || (!items.length && offset < total) ||
+        (offset === total && new Set(pids).size !== total)) throw new Error('标签分页不完整，保留原标签');
     if (onPage) onPage();
     if (items.length === 0 || offset >= total) break;
   }
@@ -131,6 +134,7 @@ export async function updateBookmarkTagMap(client, options) {
   const cachePath = path.join(cacheDir, `tags-${kind}-${visibility}.json`);
 
   const tagInfo = await client.fetchBookmarkTags(kind);
+  if (tagInfo.truncated) throw new Error('标签列表被截断，本轮保留原标签');
   const tagList = visibility === 'private' ? tagInfo.private : tagInfo.public;
   // 签名排除默认标签：它的计数会随「打了标签的作品数」反向变动，
   // 把它算进去会让每次打标签都触发全量重扫。
@@ -278,18 +282,20 @@ export async function updateBookmarkTagMap(client, options) {
  * @param {Map<string, string[]>} map pid → 收藏标签
  * @param {{ commit?: () => void }} [options]
  */
-export async function applyBookmarkTags(records, map, { commit } = {}) {
+export async function applyBookmarkTags(records, map, { commit, accept = () => true } = {}) {
   if (!Array.isArray(records) || records.length === 0) return 0;
 
   let changed = 0;
 
   for (const record of records) {
+    if (!accept(String(record.pid))) continue;
     const tags = map.get(String(record.pid)) ?? [];
     const current = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
 
     if (JSON.stringify(tags) !== JSON.stringify(current)) {
       if (tags.length > 0) record.bookmark_tags = tags;
       else delete record.bookmark_tags;
+      invalidateHaystack(record);
       changed += 1;
     }
   }
@@ -399,13 +405,14 @@ export async function refreshBookmarkTags(client, options) {
 
       const tags = await fetchWorkBookmarkTags(client, kind, pid).catch(() => null);
 
-      if (tags === null) {
+      if (tags === null || (options.accept && !options.accept(pid))) {
         failed += 1;
       } else {
         const current = Array.isArray(record.bookmark_tags) ? record.bookmark_tags : [];
         if (!sameTagSet(tags, current)) {
           if (tags.length > 0) record.bookmark_tags = tags;
           else delete record.bookmark_tags;
+          invalidateHaystack(record);
           changed += 1;
         }
         checked += 1;

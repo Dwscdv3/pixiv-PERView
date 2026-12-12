@@ -6,12 +6,13 @@
 
 ### 相对稳定版 `c5cbb48` 的进度
 
-| 已落地 | 验证入口 | 仍需单独处理 |
+| 已落地 | 验证入口 | 维护要点 |
 | --- | --- | --- |
-| `9f812f7` 提取筛选、标签和页数统计，统一 SQLite 读取列。修正 R11 的旧来源缓存 | [查询测试](../test/catalog.test.mjs) | 作品池写入、增量索引、首张与小说封面判定仍沿用原逻辑 |
-| `1541867` 分开配置编辑与偏好存储，分离浏览器筛选与偏好，修正 R15 的在途设置确认 | [偏好和配置](../test/settings.test.mjs)、[前端](../test/web.test.mjs) | 配置敏感值回显、并发配置写、阅读器异步响应仍待处理 |
-| 存储统计按目录单次扫描、按账号复用缓存，提取计算与面板渲染 | [模拟文件与缓存](../test/media-usage.test.mjs)、[面板](../test/web.test.mjs) | 维护任务的跨账号引用复核、删除保护、媒体登记与重建仍需单独验证 |
+| 查询、统计、SQLite 投影、列表媒体调度 | [查询](../test/catalog.test.mjs)、[连接](../test/list-media.test.mjs) | 统一范围、不可变排序和有上限的预取 |
+| 配置编辑、偏好存储、浏览器筛选和存储面板 | [偏好](../test/settings.test.mjs)、[前端](../test/web.test.mjs)、[存储](../test/media-usage.test.mjs) | 按账号失效、凭据脱敏、写入串行、预览与执行分离 |
+| R01–R15 的修复与 R16 热点改造 | [逐项说明](AUDIT-FIXES.md)、[故障回归](../test/audit.test.mjs)、[缓存回归](../test/performance.test.mjs) | 运行 `npm test`，核对严格探针及未覆盖的集成场景 |
 
+下文保留原设计讨论。新增改动前先核对[已实现的契约](ARCHITECTURE.md)，不要照草案重复实现。
 本轮只调整读取、聚合和设置边界。下文的跨账号清理、异步归属和持久化修复仍是独立任务。运行 `npm test` 检查现有契约，另用 `node docs/review-probes.mjs` 跟踪历史差异。
 
 ## 1. 架构判断

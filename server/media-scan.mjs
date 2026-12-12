@@ -28,13 +28,20 @@ export function parseThumbName(name) {
 
 // 统计是尽力读取的快照。缺目录或 stat 失败的文件跳过，结果不能作为删除依据。
 // 先按名字筛选，再分批测量。按 readdir 的顺序归并，保留同键旧文件的覆盖顺序。
-async function scanDirectory(io, dir, classify) {
+async function scanDirectory(io, dir, classify, capture) {
   const names = await io.readdir(dir).catch(() => []);
   const batch = [];
   async function flush() {
     const stats = await Promise.all(batch.map(({ name }) => io.stat(path.join(dir, name)).catch(() => null)));
     for (let i = 0; i < batch.length; i += 1) {
-      if (stats[i]) batch[i].accept(stats[i].size);
+      const stat = stats[i];
+      if (!stat) continue;
+      batch[i].accept(stat.size);
+      if (capture && stat.isFile()) {
+        const name = batch[i].name;
+        const pid = /^(?:ugoira-)?(\d+)[_.]/.exec(name)?.[1];
+        if (pid) capture(pid, { path: path.join(dir, name), bytes: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino });
+      }
     }
     batch.length = 0;
   }
@@ -61,7 +68,7 @@ function addVersion(map, key, quality, bytes) {
 }
 
 // 所有路径由入口传入。三个目录各列举一次，头像只判断文件名。
-export async function scanMediaFiles({ images, originals, thumbnails }, io = fsp) {
+export async function scanMediaFiles({ images, originals, thumbnails, capture }, io = fsp) {
   const pages = new Map();
   const covers = new Map();
   const orig = new Map();
@@ -92,9 +99,9 @@ export async function scanMediaFiles({ images, originals, thumbnails }, io = fsp
   }
 
   function original(name) {
-    const page = name.match(/^(\d+)_p(\d+)\.[a-z0-9]+$/i);
+    const page = name.match(/^(\d+)_p(\d+)\.(?:jpe?g|png|gif|webp)$/i);
     if (page) return (bytes) => orig.set(page[1] + '_p' + page[2], bytes);
-    const cover = name.match(/^(\d+)_cover\.[a-z0-9]+$/i);
+    const cover = name.match(/^(\d+)_cover\.(?:jpe?g|png|gif|webp)$/i);
     if (cover) return (bytes) => coverOrig.set(cover[1], bytes);
   }
 
@@ -119,9 +126,9 @@ export async function scanMediaFiles({ images, originals, thumbnails }, io = fsp
   }
 
   await Promise.all([
-    scanDirectory(io, images, image),
-    scanDirectory(io, originals, original),
-    scanDirectory(io, thumbnails, thumbnail),
+    scanDirectory(io, images, image, capture),
+    scanDirectory(io, originals, original, capture),
+    scanDirectory(io, thumbnails, thumbnail, capture),
   ]);
   return { pages, covers, orig, coverOrig, coverLegacy, zip, video, texts, thumbs, thumbRanks, avatarIds };
 }

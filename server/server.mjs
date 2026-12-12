@@ -48,10 +48,10 @@ import {
   accountsInDb,
   applyDelta,
   createWriter,
+  clearTranslation,
   dbPath,
   artistWorkCount,
   artistWorks,
-  bookmarkedPids,
   ensureArtist,
   loadArtists,
   loadPageOrigSize,
@@ -103,7 +103,9 @@ import { planTagConversion } from '../src/tag-convert.mjs';
 import { createGuard, DEFAULT_GUARD } from '../src/guard.mjs';
 import { acquireInstanceLock, formatBusyMessage } from './instance-lock.mjs';
 import { RequestPacer, DEFAULT_PACER } from '../src/pacer.mjs';
-import { configFieldsForClient, planConfigPatch, readConfigFile, writeConfigFile } from './config-editor.mjs';
+import { publicConfig, configFieldsForClient, planConfigPatch, readConfigFile, writeConfigFile } from './config-editor.mjs';
+import { createCleanupPreview, protectedMedia, removePreviewed } from './cleanup.mjs';
+import { createArtworkRetry, createBookmarkQueue, createSessionGate, drainDocuments, reconcileSource } from './session.mjs';
 import { withDefaults } from '../src/config.mjs';
 import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
 import { dueArtists, nextCheckSchedule } from '../src/artist-schedule.mjs';
@@ -118,8 +120,8 @@ import { mediaUsage, missingPageSizes } from '../src/media-usage.mjs';
 import { encodeUgoira, resolveFfmpeg } from './ugoira.mjs';
 import { translateWithGoogle, AiError } from '../src/ai.mjs';
 import { htmlToText } from '../src/html-text.mjs';
-import { inScope, pageStats, poolFor, scopeIsOpen, scopeOf, countSelection, countSources } from '../src/catalog-scope.mjs';
-import { createRecordSelector, listAuthors, listTags, recordPage } from './catalog.mjs';
+import { inScope, pageStats, missingFirst, poolFor, scopeIsOpen, scopeOf, countSources } from '../src/catalog-scope.mjs';
+import { createPoolStage, createRecordSelector, listAuthors, createTagPanel } from './catalog.mjs';
 import { createAvatarRequests } from './avatar-requests.mjs';
 import {
   applyUserDataDir,
@@ -198,7 +200,7 @@ const state = {
   tagGroups: null, // 标签组，见 src/tag-groups.mjs
   // 标签倒排（tag: 语法用），见 src/tag-index.mjs。启动时按整个查询池建一次，
   // 之后跟着增删 / 改收藏标签 / 同步做增量
-  tagIndex: createTagIndex(),
+  tagIndex: createTagIndex((pid) => state.byPid.get(pid)),
   media: null, // 原图 / 压缩版的索引，见 server/media.mjs
   convert: null, // 正在跑的「组内标签批量转换」任务
   // 全部作品池的后台载入进度。窗口先开、池子后灌，界面靠它显示「正在载入 N / M」。
@@ -214,7 +216,18 @@ function catalogView() {
   return { uid, records, pool, imageIndex, tagIndex, tagGroups, follows, privateFollows, artists, artistWorks };
 }
 
-const { selectRecords, invalidateSelectCache } = createRecordSelector(catalogView);
+const selector = createRecordSelector(catalogView, { trackMedia: true });
+const { selectRecords } = selector;
+const tagPanel = createTagPanel(catalogView);
+
+function invalidateSelectCache() {
+  selector.invalidateSelectCache();
+  tagPanel.invalidate();
+}
+
+function mediaChanged(pid) {
+  selector.mediaChanged(pid == null || state.byPid.get(String(pid))?.status === 'unavailable');
+}
 
 /**
  * 下载队列。
@@ -323,7 +336,10 @@ async function statMany(dir, names, batchSize = 200) {
 }
 
 /** 扫描 images/ 目录，建立 pid -> 已下载文件 的索引。明显损坏的文件当未下载处理。 */
+let legacyCovers = new Set();
+
 async function scanImages() {
+  const covers = new Set();
   const index = new Map();
   let names = [];
   try {
@@ -336,6 +352,8 @@ async function scanImages() {
 
   for (const { name, size } of stats) {
     if (size < MIN_VALID_BYTES) continue; // 0 字节或截断，视为没下载
+    const cover = /^(\d+)_cover\.avif$/.exec(name);
+    if (cover) covers.add(cover[1]);
 
     const pageMatch = name.match(/^(\d+)_p(\d+)(?:_q\d+)?\.avif$/);
     if (pageMatch) {
@@ -385,6 +403,7 @@ async function scanImages() {
     index.get(pid).pages.add(page);
   }
 
+  legacyCovers = covers;
   return index;
 }
 
@@ -407,7 +426,7 @@ function rebuildRecordIndex() {
     for (const record of doc.records) {
       if (record.source !== doc.key) record.source = doc.key;
     }
-    all.push(...doc.records);
+    for (const row of doc.records) all.push(row);
   }
 
   const typeCounts = new Map();
@@ -422,7 +441,9 @@ function rebuildRecordIndex() {
   // 查询池 = 收藏 + 未收藏。来源筛选一个都不选时网格要连没收藏的一起列出来，
   // 每次请求都 concat 一遍（1.5 万条引用）不值当，索引重建时算一次。
   state.pool = all.concat(state.looseRecords ?? []);
-  state.byPid = new Map(state.pool.map((record) => [String(record.pid), record]));
+  const byPid = new Map();
+  for (const record of state.pool) byPid.set(String(record.pid), record);
+  state.byPid = byPid;
 }
 
 /**
@@ -477,47 +498,21 @@ async function loadBookmarkRecords() {
  * 但所有请求都卡着不响应。详见 src/db.mjs 的 loadLooseArtworksBatched。
  */
 async function buildPool() {
+  const stage = createPoolStage((pid) => state.byPid.get(pid));
   const loose = await loadLooseArtworksBatched(state.db, state.uid, {
     batchSize: 2000,
+    onRecord: stage.add,
     onProgress: (n) => {
       state.poolLoad.loaded = n;
     },
   });
 
-  // 载入这十几秒里用户可能又收藏了几件：SQL 快照是在收藏之前取的，
-  // 它们会同时出现在 records（新收藏）和 loose（旧快照）里 ——
-  // 直接 concat 就是这个 pid 两条，一条带 source 一条不带，界面上重复出现。
-  // 以 records 为准，从 loose 里剔掉。
-  const owned = new Set(state.records.map((record) => String(record.pid)));
-  if (owned.size > 0) {
-    let dropped = 0;
-    for (let i = loose.length - 1; i >= 0; i -= 1) {
-      if (owned.has(String(loose[i].pid))) {
-        loose.splice(i, 1);
-        dropped += 1;
-      }
-    }
-    if (dropped > 0) {
-      console.log(`  [池] 载入期间新增收藏 ${dropped} 件，已从池里剔除`);
-    }
-  }
-
-  state.looseRecords = loose;
+  const next = stage.finish(loose, state.records, state.looseRecords);
+  state.looseRecords = next.loose;
   rebuildRecordIndex();
-  // 池子变了，任何在载入期间算过、被缓存下来的筛选结果都不能再用 ——
-  // 否则会出现「池子明明载完了，网格还是只有收藏」这种看起来像数据丢了的情况。
+  state.tagIndex = next.tagIndex;
   invalidateSelectCache();
-  // 池子整份换了，倒排只能重建（增量对不上）
-  state.tagIndex.rebuild(state.pool);
-  // 预热搜索串。六十万条一次性跑要一秒多，同样分批让出 ——
-  // 池子刚载完界面正在重拉，这时候卡住比慢慢来更难受。
-  let warmed = 0;
-  for (const record of state.pool) {
-    haystackOf(record);
-    warmed += 1;
-    if (warmed % 5000 === 0) await new Promise((resolve) => setImmediate(resolve));
-  }
-  return loose;
+  return next.loose;
 }
 
 /** 正在跑（或跑过）的池子载入任务。切账号时置空，让下一次重新来。 */
@@ -602,7 +597,17 @@ function absorbLooseForArtist(artistId) {
   let added = 0;
   for (const row of rows) {
     const key = String(row.pid);
-    if (have.has(key)) continue;
+    if (have.has(key)) {
+      const current = state.byPid.get(key);
+      if (current && !current.source) {
+        state.tagIndex.remove(current);
+        Object.assign(current, row);
+        invalidateHaystack(current);
+        state.tagIndex.add(current);
+        invalidateSelectCache();
+      }
+      continue;
+    }
     (state.looseRecords ??= []).unshift(row);
     state.tagIndex.add(row);
     have.add(key);
@@ -619,6 +624,7 @@ function absorbLooseForArtist(artistId) {
 function restoreLoose(record) {
   // 收藏标签要跟着摘掉：倒排里还留着的话，搜那个标签仍会命中它。
   // 作品标签不受影响，留在索引里即可。
+  syncEdits?.add(String(record.pid));
   state.tagIndex.update(record.pid, record.bookmark_tags ?? [], []);
   invalidateHaystack(record);
   invalidateSelectCache();
@@ -627,6 +633,8 @@ function restoreLoose(record) {
   delete copy.source;
   delete copy.id;
   delete copy.bookmark_tags;
+  delete copy.bid;
+  delete copy.pending_bid;
   delete copy.private_bookmark;
   delete copy.removed;
   state.looseRecords.unshift(copy);
@@ -649,15 +657,14 @@ function restoreLoose(record) {
  * 没收藏的那些（作品层里有、bookmarks 里没有）没有来源可 touch，
  * 直接写 artworks 这一行 —— 不然简介 / 失效标记改完只在内存里活到重启。
  */
+const artworkWrites = createArtworkRetry(
+  (row) => inTransaction(state.db, () => state.dbWriter.artwork(row)),
+  (pid) => state.byPid.get(pid),
+);
+
 function saveArtworkFields(record) {
   if (record.source) return state.docs.touch(record.source, { record });
-  try {
-    inTransaction(state.db, () => state.dbWriter.artwork(record));
-    return Promise.resolve(true);
-  } catch (err) {
-    console.warn(`[作品层] 写 ${record.pid} 失败：${err.message}`);
-    return Promise.resolve(false);
-  }
+  return Promise.resolve(artworkWrites.save(record));
 }
 
 function saveDoc(key, { records, pids, deleted, meta, persist }) {
@@ -800,7 +807,8 @@ async function loadFollowsIntoState() {
  * 早就取关的人算进来。新关注的人顺便补进作者索引 —— 否则他们连一行都没有。
  */
 async function syncFollowingList({ log = () => {} } = {}) {
-  if (followsJob.running) return null;
+  if (followsJob.running || session.changing || shuttingDown) return null;
+  const owner = state.uid;
   if (!state.uid) throw new Error('还没有识别出当前账号');
 
   const stopError = () => {
@@ -845,7 +853,10 @@ async function syncFollowingList({ log = () => {} } = {}) {
       for (;;) {
         if (followsJob.stopRequested) throw stopError();
         const page = await state.client.fetchFollowingPage(offset, { limit: 100, rest });
-        total = Math.max(total, page.total);
+        if (!Number.isSafeInteger(page.total) || page.total < 0 || (offset && total !== page.total)) {
+          throw new Error('关注列表总数无效或变化，保留原列表');
+        }
+        total = page.total;
         followsJob.listTotal = total;
         followsJob.pages = Math.max(1, Math.ceil(total / 100));
         if (rest === 'hide') followsJob.privateTotal = total;
@@ -869,12 +880,16 @@ async function syncFollowingList({ log = () => {} } = {}) {
         await state.guard.bump({ requests: 1 });
         if (page.users.length === 0 || offset >= total) break;
       }
+      if (new Set(out.map((item) => item.id)).size !== total || offset !== total || out.length !== total) {
+        throw new Error('关注分页缺失或重复，保留原列表');
+      }
       return out;
     };
 
     const publicList = await collect('show');
     const privateList = await collect('hide');
     if (followsJob.stopRequested) throw stopError();
+    if (owner !== state.uid) throw stopError();
 
     // 同一个人两边都出现时以私密那条为准（信息更具体）
     const merged = new Map();
@@ -888,12 +903,12 @@ async function syncFollowingList({ log = () => {} } = {}) {
     followsJob.phase = 'write';
     const at = new Date().toISOString();
     inTransaction(state.db, () => {
-      replaceFollows(state.db, state.uid, [...merged.values()]);
+      replaceFollows(state.db, owner, [...merged.values()]);
       for (const item of merged.values()) {
         ensureArtist(state.db, item.id, item.name || null);
         if (item.bio) updateArtist(state.db, item.id, { bio: item.bio });
       }
-      writeMetaValue(state.db, followsMetaKey(), at);
+      writeMetaValue(state.db, 'follows:' + owner, at);
     });
 
     state.follows = new Map([...merged.keys()].map((id) => [id, true]));
@@ -959,6 +974,7 @@ function startFollowsScheduler() {
 
 async function refreshIndex() {
   state.imageIndex = await scanImages();
+  mediaChanged();
 }
 
 /**
@@ -1024,16 +1040,8 @@ function findRecord(pid, source) {
  * （内存里只有一份），但 pixiv 那边有，所以两边都还得一个一个来。
  * 代价是编辑时要排队，可以接受。
  */
-let bookmarkEditTail = Promise.resolve();
-
-function withBookmarkLock(task) {
-  const run = bookmarkEditTail.then(task, task);
-  bookmarkEditTail = run.then(
-    () => {},
-    () => {},
-  );
-  return run;
-}
+const bookmarkQueue = createBookmarkQueue();
+const withBookmarkLock = bookmarkQueue.run;
 
 function kindOf(record) {
   return record.type === 'novel' ? 'novel' : 'illust';
@@ -1052,6 +1060,7 @@ function kindOf(record) {
  */
 function absorbEditResult(record, result, oldBookmarkTags = null) {
   const target = result.record;
+  syncEdits?.add(String(record.pid));
 
   // 收藏标签可能变了：haystack 缓存作废；倒排按新旧差集更新。
   // 两个对象都失效 —— 跨来源搬移时 target 是新对象，旧对象的缓存也没用了。
@@ -1063,7 +1072,7 @@ function absorbEditResult(record, result, oldBookmarkTags = null) {
     state.tagIndex?.update(
       target?.pid ?? record.pid,
       oldBookmarkTags,
-      target?.bookmark_tags ?? record.bookmark_tags ?? [],
+      (target ?? record).bookmark_tags ?? [],
     );
   }
 
@@ -1141,7 +1150,7 @@ function startConversion({ source, target, group, items }) {
       try {
         // 旧标签要在写之前取：writeLocalBookmark 会就地改 record.bookmark_tags
         const oldBookmarkTags = [...(record.bookmark_tags ?? [])];
-        const result = await withBookmarkLock(() =>
+        const result = await withBookmarkLock(item.pid, () =>
           editBookmark({
             client: state.client,
             docs: state.docs,
@@ -1296,6 +1305,8 @@ async function fetchPageNow(pid, page, version = 'avif') {
   const jobKey = `${pid}#${page}#${version}`;
   const existing = queue.pageJobs.get(jobKey);
   if (existing) return existing;
+  const blocked = guardBlocked();
+  if (blocked) throw new Error(blocked === 'daily' ? '今日下载额度已用完' : '守卫已暂停下载');
 
   const job = (async () => {
     const key = String(pid);
@@ -1372,7 +1383,9 @@ async function fetchPageNow(pid, page, version = 'avif') {
  */
 function findPageTask(pid, page, version) {
   const keys = [pageTaskKey(pid, page, version)];
-  if (version === 'avif') keys.push(pageTaskKey(pid, page, 'auto'));
+  const auto = state.config?.download?.keepOriginal ? 'orig' : 'avif';
+  if (version === 'auto') keys.push(pageTaskKey(pid, page, auto));
+  if (version === auto) keys.push(pageTaskKey(pid, page, 'auto'));
   for (const key of keys) {
     const task = queue.queued.get(key);
     if (task) return task;
@@ -1541,6 +1554,7 @@ async function finishPageEncode({ pid, page, srcFile, target, quality, totalPage
   const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: false };
   entry.pages.add(Number(page));
   state.imageIndex.set(key, entry);
+  mediaChanged(key);
 
   let bytes = 0;
   try {
@@ -1643,6 +1657,7 @@ async function downloadOriginalNow(pid, page, { fast = false, onBytes = null } =
   const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: false };
   entry.pages.add(page);
   state.imageIndex.set(key, entry);
+  mediaChanged(key);
 
   thumbSkip.delete(`${key}#p${page}`);
   void generateThumb(key, page, {
@@ -1657,6 +1672,19 @@ async function downloadOriginalNow(pid, page, { fast = false, onBytes = null } =
  * 用原图压一份 AVIF。压缩是派生动作，没有原图就不做（不能拿压缩版再压压缩版）。
  * 写完后删掉旧缩略图，否则界面上还是旧画质的缓存。
  */
+// 保留已有成品，只有工具成功退出并生成有效文件才替换。
+async function encodeAvif(args, options) {
+  const target = args.at(-1);
+  const temp = target + '.' + crypto.randomUUID() + '.tmp.avif';
+  try {
+    await runProcess('magick', [...args.slice(0, -1), temp], options);
+    if ((await fsp.stat(temp)).size < MIN_VALID_BYTES) throw new Error('编码产物为空或被截断');
+    await fsp.rename(temp, target);
+  } finally {
+    await fsp.rm(temp, { force: true }).catch(() => {});
+  }
+}
+
 async function compressPage(pid, page, quality, onProgress = null) {
   const resolved = state.media.resolve(pid, page);
   if (!resolved.hasOriginal) throw new Error('这一页没有原图，无法压缩');
@@ -1669,7 +1697,7 @@ async function compressPage(pid, page, quality, onProgress = null) {
 
   const weight = encodeWeights(true);
   // -monitor 让 magick 把「写到第几行 / 共几行」打到 stderr，进度条靠它
-  await runProcess('magick', [resolved.origPath, '-monitor', '-quality', String(quality), target], {
+  await encodeAvif([resolved.origPath, '-monitor', '-quality', String(quality), target], {
     onStderr: (text) => {
       const progress = lastMagickProgress(text);
       if (progress) onProgress?.(progress.ratio * weight.main);
@@ -1716,7 +1744,7 @@ async function compressSrcToAvif(task, onProgress = null) {
   const weight = encodeWeights(hasThumb);
   thumbSkip.delete(`${pid}#p${page}`);
 
-  await runProcess('magick', [srcFile, '-monitor', '-quality', String(quality), target], {
+  await encodeAvif([srcFile, '-monitor', '-quality', String(quality), target], {
     onStderr: (text) => {
       const progress = lastMagickProgress(text);
       if (progress) onProgress?.(progress.ratio * weight.main);
@@ -1762,6 +1790,7 @@ async function writeNovelText(pid, body) {
   const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: false };
   entry.novel = true;
   state.imageIndex.set(key, entry);
+  mediaChanged(key);
   pushRecent(queue.novelDone, key);
   return Buffer.byteLength(text);
 }
@@ -1805,6 +1834,7 @@ async function finishCoverEncode({ pid, srcFile, target, quality }) {
   }
 
   state.media?.setCompressed(key, 'cover', { quality, bytes, file: path.basename(target) });
+  mediaChanged(key);
   state.coverPending.delete(key);
   mediaStats.invalidate();
   pushRecent(queue.coverDone, key);
@@ -1820,7 +1850,7 @@ async function finishCoverEncode({ pid, srcFile, target, quality }) {
 /** 编码队列里的封面任务：临时原图 → AVIF，顺手从原图生成封面缩略图。 */
 async function compressCoverSrc(task, onProgress = null) {
   const { pid, srcFile, target, quality } = task;
-  await runProcess('magick', [srcFile, '-monitor', '-quality', String(quality), target], {
+  await encodeAvif([srcFile, '-monitor', '-quality', String(quality), target], {
     onStderr: (text) => {
       const progress = lastMagickProgress(text);
       if (progress) onProgress?.(progress.ratio);
@@ -1841,9 +1871,10 @@ async function compressCoverFromOriginal(pid, quality) {
   const resolved = resolveCover(key);
   if (!resolved?.hasOriginal) throw new Error('封面没有原图，无法升级');
   const target = path.join(IMAGES_DIR, `${key}_cover_q${quality}.avif`);
-  await runProcess('magick', [resolved.origPath, '-quality', String(quality), target]);
+  await encodeAvif([resolved.origPath, '-quality', String(quality), target]);
   const stat = await fsp.stat(target).catch(() => null);
   state.media.setCompressed(key, 'cover', { quality, bytes: stat?.size ?? 0, file: path.basename(target) });
+  mediaChanged(key);
   mediaStats.invalidate();
   coverThumbSkip.delete(key);
   // 封面主图升级后，当前缩略图可能还是旧图压的：删掉重建，源用最高质量封面
@@ -1908,6 +1939,7 @@ async function ensureCoverDownload(pid, { fast = false, record = null, coverUrl 
       const target = path.join(ORIG_DIR, `${key}_cover.${ext}`);
       await fsp.rename(tempFile, target);
       state.media.setOriginal(key, 'cover', { ext, bytes: res.buffer.length });
+      mediaChanged(key);
       mediaStats.invalidate();
       pushRecent(queue.coverDone, key);
       coverThumbSkip.delete(key);
@@ -2071,6 +2103,7 @@ async function encodeOneUgoira(pid, crfOverride, onProgress = null) {
   entry.ugoira = true;
   entry.video = true;
   state.imageIndex.set(key, entry);
+  mediaChanged(key);
 
   // 关掉「保留 zip」时编完就删：视频已经能看，留着只是多占一份空间
   if (video.keepZip === false) {
@@ -2140,6 +2173,8 @@ function pushEncode(task, { priority = false } = {}) {
   const same = (item) =>
     item.kind === task.kind &&
     String(item.pid) === String(task.pid) &&
+    (item.quality ?? null) === (task.quality ?? null) &&
+    (item.crf ?? null) === (task.crf ?? null) &&
     (item.page ?? null) === (task.page ?? null);
 
   // 正在编的那一条也算数：同一页再排一条只会白跑一遍 magick
@@ -2358,21 +2393,26 @@ function startMediaJob(kind, preset = null) {
 
 async function removeFile(filePath) {
   if (!filePath) return 0;
-  const stat = await fsp.stat(filePath).catch(() => null);
-  if (!stat) return 0;
-  await fsp.rm(filePath, { force: true }).catch(() => {});
-  return stat.size;
+  try {
+    const stat = await fsp.stat(filePath);
+    await fsp.unlink(filePath);
+    return stat.size;
+  } catch (err) {
+    if (err.code === 'ENOENT') return 0;
+    throw err;
+  }
 }
 
 function mediaEntriesOf(kind) {
   const targetQuality = Math.min(100, Math.max(1, Number(state.config?.download?.avifQuality) || 50));
   const out = [];
+  const resolve = state.media.batchResolver();
   for (const entry of state.media.list()) {
     const pageMatch = entry.key.match(/^(\d+)_p(\d+)$/);
     if (pageMatch) {
       const pid = pageMatch[1];
       const page = Number(pageMatch[2]);
-      const resolved = state.media.resolve(pid, page);
+      const resolved = resolve(pid, page);
       if (kind === 'backfill' && resolved.hasCompressed && !resolved.hasOriginal) {
         out.push({ pid, page });
       }
@@ -2512,43 +2552,22 @@ async function backfillOneOrigSize(target, urlCache) {
   return size;
 }
 
-/**
- * 「清理未收藏作品」的目标：磁盘上有东西、当前账号却没收藏的作品。
- *
- * 按作品整个删（原图 / 压缩版 / 缩略图 / 动图包与视频 / 小说文本），粒度到作品而不是页 ——
- * 这些作品已经不打算留了，留半页没有意义。
- *
- * 正在下载或编码的作品跳过：那批文件正被别的流程读写，删了进去只会两头难看；
- * 这一轮不删，下次点还有。
- */
-function unbookmarkedWorkEntries() {
-  if (!state.uid || !state.db) return [];
+const cleanupPreview = createCleanupPreview();
 
-  const bookmarked = bookmarkedPids(state.db, state.uid);
-  const busy = new Set();
-  for (const task of queue.actives.values()) busy.add(String(task.pid));
-  if (encodeJob.current?.pid !== undefined) busy.add(String(encodeJob.current.pid));
+function mediaBusy(pid) {
+  if (bookmarkQueue.has(pid)) return true;
+  const same = (task) => task && String(task.pid) === pid;
+  for (const task of queue.queued.values()) if (same(task)) return true;
+  for (const key of state.thumbJobs.keys()) if (key.startsWith(pid + '#')) return true;
+  return same(encodeJob.current) || encodeQueue.some(same) || state.coverPending.has(pid) ||
+    state.coverJobs.has(pid) || state.coverThumbJobs.has(pid + '#cover');
+}
 
-  const out = [];
-  const seen = new Set();
-  for (const [pid, entry] of state.imageIndex) {
-    if (bookmarked.has(String(pid)) || busy.has(String(pid))) continue;
-    if (entry.pages.size === 0 && !entry.ugoira && !entry.video && !entry.novel) continue;
-    seen.add(String(pid));
-    out.push({ pid: String(pid) });
-  }
-
-  // 只有封面、没有正文的小说不进 imageIndex，单独从媒体索引补一遍
-  for (const item of state.media?.list() ?? []) {
-    const match = item.key.match(/^(\d+)_cover$/);
-    if (!match) continue;
-    const pid = match[1];
-    if (seen.has(pid) || bookmarked.has(pid) || busy.has(pid)) continue;
-    if (!hasLocalCover(pid)) continue;
-    seen.add(pid);
-    out.push({ pid });
-  }
-  return out;
+function protectedNow({ uid, pid }, referenced) {
+  const row = state.byPid.get(pid);
+  return uid !== state.uid || mediaJob.stopRequested || syncJob.running || state.convert?.running ||
+    Boolean(row?.source) || row?.status === 'unavailable' || mediaBusy(pid) ||
+    Boolean(referenced.get(pid, pid));
 }
 
 /**
@@ -2556,6 +2575,11 @@ function unbookmarkedWorkEntries() {
  *
  * 只清编好的那些 —— 视频还在，作品照样能看；没编码的 zip 是唯一的源，删了就再也编不出来。
  */
+async function usableVideo(pid) {
+  const stat = await fsp.stat(ugoiraVideoPath(pid)).catch(() => null);
+  return stat?.isFile() && stat.size >= MIN_VALID_BYTES;
+}
+
 async function ugoiraZipEntries() {
   const out = [];
   let names = [];
@@ -2568,7 +2592,7 @@ async function ugoiraZipEntries() {
     const match = name.match(/^(\d+)_ugoira\.zip$/);
     if (!match) continue;
     const pid = match[1];
-    if (!fs.existsSync(ugoiraVideoPath(pid))) continue;
+    if (!(await usableVideo(pid))) continue;
     out.push({ pid });
   }
   return out;
@@ -2886,6 +2910,9 @@ async function runLowQualityCleanup() {
 }
 
 async function runMediaJob(kind, preset = null) {
+  const referenced = kind === 'cleanup-unbookmarked' ? state.db.prepare(
+    "SELECT 1 FROM bookmarks WHERE pid=? UNION ALL SELECT 1 FROM artworks WHERE pid=? AND status='unavailable' LIMIT 1",
+  ) : null;
   // 补齐封面有自己的两段式流程（先核对地址、再补文件），不走下面的 target 循环
   if (kind === 'covers') {
     try {
@@ -2943,6 +2970,8 @@ async function runMediaJob(kind, preset = null) {
     try {
       mediaJob.phase = 'scan';
       const result = await state.media.rebuild();
+      await refreshIndex();
+      invalidateSelectCache();
       mediaJob.total = result.entries;
       mediaJob.done = result.entries;
     } catch (err) {
@@ -3008,23 +3037,20 @@ async function runMediaJob(kind, preset = null) {
           mediaJob.bytes += stat?.size ?? 0;
         }
       } else if (kind === 'cleanup-ugoira') {
+        if (!await usableVideo(target.pid) || encodeQueued(target.pid)) throw new Error('没有可保留的视频或仍在编码');
         mediaJob.bytes += await removeFile(ugoiraZipPath(target.pid));
         // 索引里的 ugoira 标记不动：有视频就算「有图可看」，和启动扫描的口径保持一致
       } else if (kind === 'backfill-orig-sizes') {
         // 只问大小、不下载：量到就写库，下一次点这个按钮自然跳过已经量过的页
         mediaJob.bytes += await backfillOneOrigSize(target, urlCache);
       } else if (kind === 'cleanup-unbookmarked') {
-        // 按作品整个删：两版、缩略图、动图包与视频都在 deleteWorkMedia 里，
-        // 小说文本不在它的范围内，单独补一刀，然后把索引里那条整个摘掉
-        const pid = String(target.pid);
-        mediaJob.bytes += await deleteWorkMedia(pid);
-        mediaJob.bytes += await removeFile(path.join(IMAGES_DIR, `${pid}.txt`));
-        const entry = state.imageIndex.get(pid);
-        if (entry) {
-          entry.novel = false;
-          if (entry.pages.size === 0 && !entry.ugoira && !entry.video) state.imageIndex.delete(pid);
-        }
+        removePreviewed(target, (item) => protectedNow(item, referenced), (bytes) => { mediaJob.bytes += bytes; });
+        await new Promise((resolve) => setImmediate(resolve));
       } else {
+        const current = state.media.resolve(target.pid, target.page);
+        if (mediaBusy(String(target.pid)) || !current.hasCompressed || current.origPath !== target.origPath) {
+          throw new Error('原图或保留副本已变化，跳过清理');
+        }
         mediaJob.bytes += await removeFile(target.origPath);
         // 索引里还留着 ext，但 resolve() 以文件是否存在为准，界面不会误报
       }
@@ -3035,6 +3061,17 @@ async function runMediaJob(kind, preset = null) {
     }
   }
 
+  if (kind === 'cleanup-unbookmarked') {
+    try {
+      await refreshIndex();
+      invalidateSelectCache();
+      thumbIndex = null;
+      await state.media.rebuild();
+    } catch (err) {
+      mediaJob.failed++;
+      mediaJob.lastError = '清理后的索引复核失败，请重建媒体索引。' + err.message;
+    }
+  }
   mediaStats.invalidate();
   mediaJob.running = false;
   mediaJob.current = null;
@@ -3070,6 +3107,7 @@ async function deletePageMedia(pid, page, what) {
     if (!stillOrig && !stillAvif) entry.pages.delete(page);
     if (entry.pages.size === 0 && !entry.ugoira && !entry.novel) state.imageIndex.delete(key);
   }
+  mediaChanged(key);
 
   mediaStats.invalidate();
   return bytes;
@@ -3116,6 +3154,7 @@ async function deleteWorkMedia(pid) {
     entry.video = false;
     if (!entry.novel) state.imageIndex.delete(key);
   }
+  mediaChanged(key);
 
   mediaStats.invalidate();
   return bytes;
@@ -3123,20 +3162,46 @@ async function deleteWorkMedia(pid) {
 
 // 文件扫描无需数据库连接。完成异步读取后，在同一同步段提取账号数据和质量配置。
 const mediaStats = createMediaStatsCache(async (uid) => {
-  const files = await scanMediaFiles({ images: IMAGES_DIR, originals: ORIG_DIR, thumbnails: THUMB_DIR });
+  const candidates = new Map();
+  const bookmarked = uid && state.db ? protectedMedia(state.db) : null;
+  if (bookmarked) {
+    for (const row of state.records) bookmarked.add(String(row.pid));
+    for (const task of queue.queued.values()) bookmarked.add(String(task.pid));
+    for (const task of encodeQueue) bookmarked.add(String(task.pid));
+    if (encodeJob.current) bookmarked.add(String(encodeJob.current.pid));
+  }
+  const files = await scanMediaFiles({
+    images: IMAGES_DIR, originals: ORIG_DIR, thumbnails: THUMB_DIR,
+    capture(pid, item) {
+      if (!bookmarked || bookmarked.has(pid) || bookmarkQueue.has(pid)) return;
+      if (!candidates.has(pid)) candidates.set(pid, []);
+      candidates.get(pid).push(item);
+    },
+  });
   const database = await databaseSize();
   const sizes = loadPageOrigSizes(state.db);
-  return mediaUsage(files, {
+  const summary = mediaUsage(files, {
     database,
     sizes,
     missingSizes: state.db ? missingPageSizes(state.imageIndex, sizes) : 0,
-    bookmarked: uid && state.db ? bookmarkedPids(state.db, uid) : null,
+    bookmarked,
     target: Math.min(100, Math.max(1, Number(state.config?.download?.avifQuality) || 50)),
     thumbTarget: thumbQuality(),
     thumbSkip,
     coverThumbSkip,
     avatars: avatarStatus(files.avatarIds),
   });
+  if (summary.unbookmarked) {
+    summary.unbookmarked.preview = cleanupPreview.publish(uid, candidates);
+    summary.unbookmarked.works = candidates.size;
+    summary.unbookmarked.bytes = 0;
+    summary.unbookmarked.files = 0;
+    for (const items of candidates.values()) {
+      for (const item of items) summary.unbookmarked.bytes += item.bytes;
+      summary.unbookmarked.files += items.length;
+    }
+  }
+  return summary;
 });
 
 /**
@@ -3197,7 +3262,8 @@ function vacuumEstimate(pageCount = 0) {
 
 /** 记一页的进度：更新当前 worker 的页码，并累加「本次完成页数」。 */
 function notePageProgress(pid, page, total) {
-  const task = queue.actives.get(String(pid));
+  const task = [...queue.actives.values()].find((item) =>
+    String(item.pid) === String(pid) && (item.page == null || Number(item.page) === Number(page)));
   if (task) {
     task.currentPage = page;
     task.totalPages = total;
@@ -3455,7 +3521,8 @@ function markRecordUnavailable(record) {
 
   record.status = 'unavailable';
   state.unavailable.add(String(record.pid));
-  queue.failed.delete(String(record.pid));
+  for (const key of queue.failed.keys()) if (key.startsWith(record.pid + '#')) queue.failed.delete(key);
+  invalidateSelectCache();
 
   // 改的就是内存里的那一条，交给内存层写那一行
   saveArtworkFields(record);
@@ -3862,7 +3929,7 @@ function autoFetchStatus() {
 }
 
 async function autoFetchScan() {
-  if (autoFetch.paused || autoFetch.scanning) return;
+  if (session.changing || shuttingDown || autoFetch.paused || autoFetch.scanning) return;
   if (!state.uid || !state.client) return;
 
   autoFetch.scanning = true;
@@ -3949,7 +4016,9 @@ function syncLog(text) {
   if (syncJob.log.length > 200) syncJob.log.shift();
 }
 
+let syncEdits = null;
 async function runSyncJob(channels, { full, dryRun }) {
+  syncEdits = new Set();
   try {
     // 开跑前再看一眼禁令：排队期间它可能已经被改写（手动编辑 / 另一个实例）
     await state.guard.assertAllowed();
@@ -3976,8 +4045,13 @@ async function runSyncJob(channels, { full, dryRun }) {
         // 合并结果整份替换这份文件的记录：新增/移除都在这时候生效。
         // dryRun 不会走到这里（syncKind 内部判断）。
         commit: (records, meta) => {
-          state.docs.replace(sourceKey, records, meta);
+          const next = reconcileSource(state.docs, sourceKey, records, syncEdits, state.looseRecords);
+          state.looseRecords = next.loose;
+          const saved = state.docs.replace(sourceKey, next.records, meta);
           rebuildRecordIndex();
+          state.tagIndex.rebuild(state.pool);
+          invalidateSelectCache();
+          return saved;
         },
         limit: Number(state.config.pageSize?.[entry.kind] ?? 100),
         full,
@@ -4013,11 +4087,13 @@ async function runSyncJob(channels, { full, dryRun }) {
         await syncTagsForChannel(state.client, {
           entry,
           config: state.config,
+          accept: (pid) => !syncEdits.has(String(pid)),
           records: state.docs.recordsOf(sourceKey),
           // 标签是原地改的，这里只需要把文件头的时间戳更新掉再标脏
           commit: (meta) => {
             if (meta) Object.assign(state.docs.metaOf(sourceKey) ?? {}, meta);
             state.docs.touch(sourceKey);
+            invalidateSelectCache();
           },
           full,
           rebuildTags: false,
@@ -4065,12 +4141,14 @@ async function runSyncJob(channels, { full, dryRun }) {
         state.tagIndex.rebuild(state.pool ?? state.records);
         invalidateSelectCache();
         // 批量任务结束就把这次的结果写下去，不等到下一个落盘周期
-        await state.docs.flushAll();
+          await drainDocuments(state.docs, artworkWrites);
         syncLog(`同步完成，共 ${state.records.length} 条记录`);
       } catch (err) {
+          syncJob.error = err.message;
         syncLog(`收尾失败：${err.message}`);
       }
     }
+    syncEdits = null;
     syncJob.running = false;
     syncJob.finishedAt = Date.now();
     syncJob.current = '';
@@ -4106,8 +4184,8 @@ function coverTaskKey(pid) {
  * 这一页是否已有指定版本。
  * version='auto' 时任一版本都算有 —— 开了「保留原图」的作品只有原图，也属于已下载。
  */
-function pageHas(pid, page, version) {
-  const resolved = state.media?.resolve(pid, page);
+function pageHas(pid, page, version, resolve = state.media?.resolve) {
+  const resolved = resolve?.(pid, page);
   if (!resolved) return false;
   if (version === 'orig') return Boolean(resolved.hasOriginal);
   if (version === 'avif') return Boolean(resolved.hasCompressed);
@@ -4214,7 +4292,8 @@ function enqueuePages(
   // head 时要提升的老队列页：先收集、最后一次性插队（第 19 条）
   const promoted = [];
   let addedUgoira = 0;
-  const pidList = Array.isArray(pids) ? pids : [...pids];
+  const pidList = [...new Set(Array.from(pids, String))];
+  const resolvePage = state.media?.batchResolver();
 
   for (const raw of pidList) {
     const pid = String(raw ?? '');
@@ -4239,13 +4318,13 @@ function enqueuePages(
         ? Array.from({ length: total }, (_, index) => index)
         : [0];
 
-    for (const page of wanted) {
+    for (const page of new Set(wanted)) {
       const key = pageTaskKey(pid, page, version);
       // 同一页只排一份：已经在排队 / 正在下的，用户又点了一次就提到快速车道
-      const queued = queue.queued.get(key);
+      const queued = findPageTask(pid, page, version);
       if (queued) {
         // head 的先收起来 —— 在升序循环里逐条 unshift 会把页码整个翻过来
-        if (priority) {
+        if (priority && !queue.actives.has(queued.key)) {
           if (head) promoted.push(queued);
           else promoteTask(queued);
         }
@@ -4253,7 +4332,7 @@ function enqueuePages(
       }
       if (retryFailed) queue.failed.delete(key);
       else if (queue.failed.has(key)) continue;
-      if (pageHas(pid, page, version)) continue;
+      if (pageHas(pid, page, version, resolvePage)) continue;
 
       // 图其实已经下完了，只是还在编码队列里等压：这一页的下载已经做完，
       // 不能再排一条（以前只看磁盘，压缩没跑完就会被当成「没有」，点一次重下一遍）
@@ -4399,6 +4478,7 @@ function enqueueOrigPages(targets, { priority = false, fast = false, retryFailed
 
   let added = 0;
 
+  const resolvePage = state.media?.batchResolver();
   for (const target of targets) {
     const pid = String(target.pid ?? '');
     const page = Math.max(0, Number(target.page) || 0);
@@ -4412,7 +4492,7 @@ function enqueueOrigPages(targets, { priority = false, fast = false, retryFailed
     }
     if (retryFailed) queue.failed.delete(key);
     else if (queue.failed.has(key)) continue;
-    if (pageHas(pid, page, 'orig')) continue;
+    if (pageHas(pid, page, 'orig', resolvePage)) continue;
 
     const task = {
       key,
@@ -4783,6 +4863,7 @@ async function downloadUgoiraZip(pid, onBytes = null) {
   const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: true };
   entry.ugoira = fs.existsSync(ugoiraZipPath(key));
   state.imageIndex.set(key, entry);
+  mediaChanged(key);
   mediaStats.invalidate();
 
   // zip 就是动图的原图：大小记一份，清了包之后压缩率还有分母
@@ -4893,6 +4974,7 @@ async function runVerify() {
           const entry = state.imageIndex.get(match[1]);
           if (entry) {
             entry.pages.delete(Number(match[2]));
+            mediaChanged(match[1]);
             if (entry.pages.size === 0 && !entry.ugoira && !entry.novel) {
               state.imageIndex.delete(match[1]);
             }
@@ -5148,7 +5230,7 @@ async function ensureThumb(pid, page, { sourcePath = null, width = 0, height = 0
       String(thumbQuality()),
       target,
     );
-    await runProcess('magick', args);
+    await encodeAvif(args);
     rememberThumb(indexKey, {
       quality: thumbQuality(),
       ext: 'avif',
@@ -5215,6 +5297,12 @@ function hasLocalCover(pid) {
   return Boolean(resolved && (resolved.hasOriginal || resolved.hasCompressed));
 }
 
+
+// 范围统计复用扫描结果，避免为每本从未下载的小说同步访问磁盘。
+function catalogHasCover(pid) {
+  return Boolean((legacyCovers.has(String(pid)) || state.media?.hasCoverEntry(pid)) && hasLocalCover(pid));
+}
+
 /**
  * 封面缩略图同样只有短边 512 一档，但封面在卡片里是 contain 显示，
  * 不做比例裁切，免得把封面内容裁掉。
@@ -5257,7 +5345,7 @@ async function ensureCoverThumb(pid, { sourcePath = null, width = 0, height = 0 
 
   const job = withThumbSlot(async () => {
     await fsp.mkdir(THUMB_DIR, { recursive: true });
-    await runProcess('magick', [
+    await encodeAvif([
       source,
       '-filter',
       'Lanczos',
@@ -5378,8 +5466,11 @@ function logTiming(timing, total) {
 }
 
 function sendJson(res, status, payload) {
+  return sendJsonBody(res, status, JSON.stringify(payload));
+}
+
+function sendJsonBody(res, status, body) {
   const timing = res._timing;
-  const body = JSON.stringify(payload);
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -5669,6 +5760,7 @@ function isDescriptionPayload(body) {
  * 免得留下 trans_hash 让界面以为还有译文。
  */
 const TRANSLATION_FIELDS = ['title_trans', 'desc_trans', 'trans_hash', 'trans_at', 'trans_model'];
+const translationRequests = new WeakMap();
 
 /**
  * 翻译对应的原文指纹。
@@ -6197,7 +6289,7 @@ function serveFallbackAvatar(res, { noStore = false, headers = null } = {}) {
   res.end(svg);
 }
 
-function decorate(record) {
+function decorate(record, downloading) {
   const entry = state.imageIndex.get(String(record.pid));
   const pages = entry ? [...entry.pages].sort((a, b) => a - b) : [];
   const stats = pageStats(record, state.imageIndex);
@@ -6247,7 +6339,9 @@ function decorate(record) {
     trans_fresh: record.trans_hash
       ? record.trans_hash === translationHash(String(record.title ?? ''), description === '-----' ? '' : description)
       : false,
-    downloading: queue.queued.has(String(record.pid)),
+    downloading: downloading instanceof Set
+      ? downloading.has(String(record.pid))
+      : [...queue.queued.values()].some((task) => String(task.pid) === String(record.pid)),
   };
 }
 
@@ -6302,7 +6396,7 @@ async function handleApi(req, res, url) {
     const at = Date.now();
     recordView(state.db, state.uid, pid, at);
     record.last_viewed = at;
-    invalidateSelectCache();
+    selector.viewed();
     return sendJson(res, 200, { ok: true, last_viewed: at });
   }
 
@@ -6411,15 +6505,12 @@ async function handleApi(req, res, url) {
   }
 
   if (url.startsWith('/api/records')) {
-    const { list } = selectRecords(params, timing);
-    return sendJson(res, 200, recordPage(list, params, state.poolLoad, decorate, timing));
+    const downloading = new Set(Array.from(queue.queued.values(), (task) => String(task.pid)));
+    return sendJson(res, 200, await selector.page(params, state.poolLoad, (row) => decorate(row, downloading), timing));
   }
 
   if (url.startsWith('/api/pagescope')) {
-    const { list, scope } = selectRecords(params, timing);
-    const counts = countSelection(list, scope, state.imageIndex);
-    timing?.mark('stats', `${list.length} 条`);
-    return sendJson(res, 200, counts);
+    return sendJson(res, 200, await selector.counts(params, catalogHasCover, timing));
   }
 
   if (url.startsWith('/api/authors')) {
@@ -6715,9 +6806,11 @@ async function handleApi(req, res, url) {
       // telegram.* 存在 .secrets/telegram.json，读盘时补进返回体：
       // 面板还是照同一份字段表渲染，不用为它单独写一套控件
       const telegram = await loadTelegramSettings(ROOT);
-      return sendJson(res, 200, { config: { ...state.config, telegram }, fields: configFieldsForClient() });
+      const config = { ...state.config, telegram };
+      return sendJson(res, 200, { config: publicConfig(config), fields: configFieldsForClient(config) });
     }
 
+    if (req.method !== 'POST') return sendJson(res, 405, { error: '只接受 GET 或 POST' });
     const body = await readBody(req);
     const patch = body?.patch && typeof body.patch === 'object' ? body.patch : null;
     if (!patch) return sendJson(res, 400, { error: '缺少 patch' });
@@ -6769,7 +6862,7 @@ async function handleApi(req, res, url) {
           }
         } catch (err) {
           // 探不通不影响保存：token 可能是刚建的、代理可能刚好断了
-          applied.push(`连通性检查失败：${err.description || err.message}`);
+          applied.push('连通性检查失败，请检查令牌、频道和代理设置');
         }
       }
     }
@@ -6819,7 +6912,8 @@ async function handleApi(req, res, url) {
     }
 
     return sendJson(res, 200, {
-      config: next,
+      config: publicConfig(state.config),
+      fields: configFieldsForClient(state.config),
       applied,
       // 只剩端口需要重启；检查逻辑留着，以后再加「改不动」的项不用动前端
       needsRestart: touched.filter((field) => field.effect === 'restart').map((field) => field.label),
@@ -6946,12 +7040,12 @@ async function handleApi(req, res, url) {
         name: state.accounts.accounts.find((item) => item.uid === state.uid)?.name ?? '',
       },
       // 落盘状态：前端轮询时看它，写失败就在界面上提示一次
-      save: state.docs.status(),
+      save: artworkWrites.status(state.docs.status()),
     });
   }
 
   if (url.startsWith('/api/tags')) {
-    return sendJson(res, 200, listTags(catalogView(), params, timing));
+    return sendJsonBody(res, 200, await tagPanel.read(params, timing));
   }
 
   /* ── 标签组 ────────────────────────────────────────────────
@@ -7425,7 +7519,9 @@ async function handleApi(req, res, url) {
   // 清理未收藏作品：按作品整个删掉（两版 + 缩略图 + 动图包与视频 + 小说文本）
   if (url === '/api/media/cleanup-unbookmarked' && req.method === 'POST') {
     try {
-      const targets = unbookmarkedWorkEntries();
+      const body = await readBody(req);
+      const targets = cleanupPreview.take(state.uid, body.preview);
+      mediaStats.invalidate();
       const job = startMediaJob('cleanup-unbookmarked', targets);
       return sendJson(res, 200, { ok: true, queued: targets.length, job });
     } catch (err) {
@@ -7456,6 +7552,7 @@ async function handleApi(req, res, url) {
         if (entry) {
           entry.video = false;
           entry.ugoira = fs.existsSync(ugoiraZipPath(pid));
+          mediaChanged(pid);
           if (!entry.ugoira && entry.pages.size === 0 && !entry.novel) state.imageIndex.delete(pid);
         }
         mediaStats.invalidate();
@@ -7580,8 +7677,9 @@ async function handleApi(req, res, url) {
 
     // 删译文：只清这条作品的翻译字段，原文一个字都不动
     if (action === 'delete') {
+      translationRequests.delete(record);
+      clearTranslation(state.db, pid);
       for (const field of TRANSLATION_FIELDS) delete record[field];
-      saveArtworkFields(record);
       return sendJson(res, 200, { ok: true });
     }
     if (action) return sendJson(res, 404, { error: '未知操作' });
@@ -7598,6 +7696,8 @@ async function handleApi(req, res, url) {
     const apiKey = String(ai.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '');
 
     // 「编辑」按钮追加的提示词：只作用于这一次翻译，不写进 data/
+    const request = Symbol();
+    translationRequests.set(record, request);
     const body = await readBody(req);
     const extra = typeof body?.extra === 'string' ? body.extra.trim().slice(0, 800) : '';
 
@@ -7613,13 +7713,16 @@ async function handleApi(req, res, url) {
         extra,
       });
 
+      if (translationRequests.get(record) !== request || state.byPid.get(pid) !== record) {
+        return sendJson(res, 409, { error: '作品或译文已变更，请刷新' });
+      }
       record.title_trans = result.title || '';
       record.desc_trans = result.description || '';
       record.trans_hash = translationHash(title, description);
       record.trans_at = Date.now();
       record.trans_model = result.model;
       // 翻译花了额度，改完就写（译文在作品层，没收藏的作品也存得住）
-      saveArtworkFields(record);
+      if (!await saveArtworkFields(record)) return sendJson(res, 500, { error: '译文未保存' });
 
       return sendJson(res, 200, {
         ok: true,
@@ -7720,7 +7823,7 @@ async function handleApi(req, res, url) {
     try {
       // 旧标签要在写之前取：writeLocalBookmark 会就地改 record.bookmark_tags
       const oldBookmarkTags = [...(record.bookmark_tags ?? [])];
-      const result = await withBookmarkLock(() =>
+      const result = await withBookmarkLock(pid, () =>
         editBookmark({
           client: state.client,
           docs: state.docs,
@@ -7770,7 +7873,7 @@ async function handleApi(req, res, url) {
     if (!record.source) return sendJson(res, 400, { error: '这件作品现在没有被收藏' });
 
     try {
-      const result = await withBookmarkLock(() =>
+      const result = await withBookmarkLock(pid, () =>
         removeBookmark({
           client: state.client,
           docs: state.docs,
@@ -7818,7 +7921,7 @@ async function handleApi(req, res, url) {
     try {
       // 旧标签要在写之前取：评分也是收藏标签，setBookmarkRating 会就地改它
       const oldBookmarkTags = [...(record.bookmark_tags ?? [])];
-      const result = await withBookmarkLock(() =>
+      const result = await withBookmarkLock(pid, () =>
         setBookmarkRating({
           client: state.client,
           docs: state.docs,
@@ -7881,7 +7984,8 @@ async function handleApi(req, res, url) {
   }
 
   // 队列状态：前端轮询这个来更新卡片
-  if (url.startsWith('/api/queue/clear')) {
+  if (url.split('?')[0] === '/api/queue/clear') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: '只接受 POST' });
     // 清空要把两条车道都清 —— 只清一条的话，快速车道那一半会继续跑
     const dropped = [...queue.pending.splice(0), ...queue.pendingFast.splice(0)];
     let droppedOrig = 0;
@@ -8122,7 +8226,7 @@ async function handleApi(req, res, url) {
     // 磁盘上的禁令可能比内存新（手动改过 / 另一个实例写的），先同步进来
     if (state.guard) await state.guard.refresh();
 
-    const { sources, pages } = countSources(state.records, SOURCES, state.imageIndex);
+    const { sources, pages } = countSources(state.records, SOURCES, state.imageIndex, catalogHasCover);
 
     return sendJson(res, 200, {
       sources,
@@ -8142,12 +8246,13 @@ async function handleApi(req, res, url) {
       unavailable: [...state.unavailable],
       pages,
       // 落盘状态跟着这个每秒一次的轮询走，前端发现写失败就提示，不用另开通道
-      save: state.docs.status(),
+      save: artworkWrites.status(state.docs.status()),
     });
   }
 
   // 把「所有还没下载的」一次性塞进队列
-  if (url.startsWith('/api/enqueue-all')) {
+  if (url.split('?')[0] === '/api/enqueue-all') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: '只接受 POST' });
     // 范围 = 完整当前筛选（来源 × 类型 × 搜索 × 作者 × 评分 × 标签 × 默认过滤器），
     // 和右栏页数统计、/api/records 共用 selectRecords 这一套口径。
     const { list } = selectRecords(params);
@@ -8174,7 +8279,7 @@ async function handleApi(req, res, url) {
 
       if (wantMode === 'first') {
         // 已经有任意一页就等于「首张已下」，不用再排
-        if (stats.have > 0) continue;
+        if (!missingFirst(record, state.imageIndex, hasLocalCover)) continue;
       } else if (stats.have >= stats.total) {
         if (!hasDesc) descOnly.push(String(record.pid));
         continue;
@@ -8205,7 +8310,8 @@ async function handleApi(req, res, url) {
   }
 
   // 手动触发全量完整性校验
-  if (url.startsWith('/api/verify')) {
+  if (url.split('?')[0] === '/api/verify') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: '只接受 POST' });
     if (!verifyState.running) runVerify();
     return sendJson(res, 202, verifyState);
   }
@@ -8241,8 +8347,9 @@ async function handleApi(req, res, url) {
 
     const total = Math.max(1, Number(record.pages) || 1);
     const missing = [];
+    const resolvePage = state.media?.batchResolver();
     for (let page = 0; page < total; page += 1) {
-      if (pageHas(pid, page, 'auto')) continue;
+      if (pageHas(pid, page, 'auto', resolvePage)) continue;
       // 已经下完、正在编码队列里等压的：不缺「下载」，只缺压缩 —— 把它往前挪，别再下一遍
       if (pageQueuedForEncode(pid, page, 'auto')) {
         promoteEncodeTask(pid, page);
@@ -8374,20 +8481,26 @@ function serveStatic(req, res, url) {
   sendFile(res, filePath, CONTENT_TYPES[ext] ?? 'application/octet-stream');
 }
 
+const session = createSessionGate(accountSwitchBlocked);
 const server = http.createServer(async (req, res) => {
   try {
     const url = req.url ?? '/';
+    if (shuttingDown) return sendJson(res, 503, { error: '服务正在退出' });
 
     if (url.startsWith('/api/thumb/') || url.startsWith('/api/full/')) {
       const kind = url.startsWith('/api/thumb/') ? 'thumb' : 'full';
-      return await serveImage(req, res, url, kind);
+      return await session.run({}, () => serveImage(req, res, url, kind), (error) => sendJson(res, 409, { error }));
     }
 
     if (url.startsWith('/api/video/')) return serveVideo(req, res, url);
     if (url.startsWith('/api/ugoira/poster/')) return await serveUgoiraPoster(res, url);
 
     if (url.startsWith('/api/')) {
-      return await handleApi(req, res, url);
+      const route = url.split('?')[0];
+      const change = /^\/api\/accounts\/(?:switch|\d+\/cookie)\/?$/.test(route) && req.method !== 'GET';
+      const config = route === '/api/config' && req.method === 'POST';
+      return await session.run({ change, config }, () => handleApi(req, res, url),
+        (error) => sendJson(res, 409, { error }));
     }
 
     return serveStatic(req, res, url);
@@ -8571,7 +8684,7 @@ async function gracefulShutdown(reason) {
 
   // 3. 等在途任务落地。上限 20 秒：真卡住了也不能一直不退。
   const deadline = Date.now() + 20000;
-  while (queue.actives.size > 0 && Date.now() < deadline) {
+  while ((queue.actives.size || session.active || accountSwitchBlocked()) && Date.now() < deadline) {
     await sleep(100);
   }
   if (queue.actives.size > 0) {
@@ -8580,12 +8693,17 @@ async function gracefulShutdown(reason) {
 
   // 4. 内存里还没落盘的改动先写掉，再关库。正常情况下此刻是干净的（改完就写），
   //    这一步是给「刚才那次写失败、还在等重试」留的兜底。
+  let exitCode = 0;
   try {
-    await state.docs.flushAll();
+    const results = await Promise.allSettled([drainDocuments(state.docs, artworkWrites), state.guard.flush()]);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    if (session.active || accountSwitchBlocked()) throw new Error('仍有未完成的任务');
     state.docs.stop();
     state.db?.close();
-  } catch {
-    /* 写不进去也不能挡着退出 */
+  } catch (err) {
+    exitCode = 1;
+    console.error('[launch] 退出时未能确认全部写入', err.message);
   }
 
   // 5. 关服务器。keep-alive 连接可能连着不放，所以自己也压一个上限。
@@ -8598,8 +8716,8 @@ async function gracefulShutdown(reason) {
   });
 
   // 6. 握手行：「软退」和「崩溃」在 launcher 那边必须能区分开
-  console.log('[launch] bye');
-  process.exit(0);
+  if (exitCode === 0) console.log('[launch] bye');
+  process.exit(exitCode);
 }
 
 /**
@@ -8863,6 +8981,9 @@ function accountSwitchBlocked() {
   if (queue.queued.size > 0 || queue.running) return '还有下载任务在跑或排队';
   if (syncJob.running) return '收藏同步正在运行';
   if (state.convert?.running) return '批量转换标签正在运行';
+  if (followsJob.running || accountAuthCheck) return '正在读取关注或验证账号';
+  if (state.poolLoad?.loading || autoFetch.scanning) return '作品池或自动检查尚未完成';
+  if (profileJob.running || descJob.running || descJobs.size || verifyState.running) return '还有资料或媒体任务';
   if (encodeJob.running || encodeQueue.length > 0) return '编码队列还有任务';
   if (mediaJob.running) return '媒体维护正在运行';
   return '';
@@ -8872,6 +8993,15 @@ function accountSwitchBlocked() {
  * 切到另一个账号：热换 cookie + uid，重读数据与标签组，images 索引不动（共用）。
  * 不走重启 —— 用户点在右上角就该立刻看到另一个账号的收藏。
  */
+async function reloadAccountData() {
+  state.docs.clear();
+  invalidateSelectCache();
+  state.tagIndex.clearGroups();
+  await loadRecords();
+  await loadFollowsIntoState();
+  state.tagGroups = createTagGroupStore({ db: state.db, account: state.uid, log: console.log });
+}
+
 async function switchAccount(uid) {
   const doc = state.accounts;
   const target = doc.accounts.find((item) => item.uid === String(uid));
@@ -8890,20 +9020,29 @@ async function switchAccount(uid) {
 
   // 切之前先把旧账号没写完的写下去。晚一步 dataDir 就变了，这些改动会跟着
   // 新账号的路径落盘 —— 等于把 A 的收藏写进 B 的文件。
-  await state.docs.flushAll();
+  await drainDocuments(state.docs, artworkWrites);
 
-  requestAvatar.reset();
-  state.client.setCredentials({ cookie: target.cookie, userId: target.uid });
-  state.uid = target.uid;
-  // 新账号第一次开菜单要能立刻验一次，别被上一个账号的冷却时间挡住
-  lastAuthCheckAt = 0;
-  state.dataDir = userPaths(ROOT, target.uid).dataDir;
-  applyUserDataDir(state.config, ROOT, target.uid);
   await ensureUserDirs(ROOT, target.uid);
-
-  doc.current = target.uid;
-  await writeAccounts(ROOT, doc);
-  state.accounts = doc;
+  const old = { uid: state.uid, cookie: state.client.cookie, dir: state.dataDir };
+  requestAvatar.reset();
+  try {
+    state.client.setCredentials({ cookie: target.cookie, userId: target.uid });
+    state.uid = target.uid;
+    state.dataDir = userPaths(ROOT, target.uid).dataDir;
+    applyUserDataDir(state.config, ROOT, target.uid);
+    await reloadAccountData();
+    if (state.poolLoad.error) throw new Error(state.poolLoad.error);
+    await writeAccounts(ROOT, { ...doc, current: target.uid });
+    doc.current = target.uid;
+    lastAuthCheckAt = 0;
+  } catch (err) {
+    state.client.setCredentials({ cookie: old.cookie, userId: old.uid });
+    state.uid = old.uid;
+    state.dataDir = old.dir;
+    applyUserDataDir(state.config, ROOT, old.uid);
+    await reloadAccountData();
+    throw err;
+  }
 
   // 上一个账号的内存痕迹要清掉：失效标记、批量转换快照、失败账与「最近完成」
   // 都是跟这一套收藏走的，串到另一个账号会让卡片莫名显示失败或已下载。
@@ -8913,20 +9052,6 @@ async function switchAccount(uid) {
   queue.recentDone.splice(0);
   queue.donePages.splice(0);
   // 内存里的文档整批换掉：新账号少一份文件时，不能把旧账号那份留着顶上
-  state.docs.clear();
-  // 换账号后：筛选缓存、组并集缓存都不能再用了（组 id 可能同名不同人）
-  invalidateSelectCache();
-  state.tagIndex.clearGroups();
-
-  await loadRecords();
-  // 关注是账号维度的：换人之后必须换一份，否则「只看关注」会把上个账号的人算进来
-  await loadFollowsIntoState();
-  // 标签组跟着账号走，但存在共用的库里（tag_groups.account），不再有单独的文件
-  state.tagGroups = createTagGroupStore({
-    db: state.db,
-    account: state.uid,
-    log: (text) => console.log(`  [标签组] ${text}`),
-  });
 
   console.log(
     `[账号] 已切换到 ${target.name}（uid ${target.uid}），${state.records.length} 条记录`,
@@ -8955,8 +9080,8 @@ async function main() {
   try {
     state.db = openDb(dbPath(ROOT), { create: false });
   } catch (err) {
-    console.error(`\n找不到数据库：${path.relative(ROOT, dbPath(ROOT))}`);
-    console.error('  先把 data/ 里的收藏 JSON 导进来：npm run migrate:sqlite');
+    console.error('无法打开数据库，请保留原库和 WAL 并检查下面的错误。');
+    if (!fs.existsSync(dbPath(ROOT))) console.error('旧数据导入用 npm run migrate:sqlite，首次空库用 npm run migrate:sqlite -- --init');
     console.error(`  （${err.message}）\n`);
     process.exit(1);
   }
@@ -9007,6 +9132,7 @@ async function main() {
     thresholds: { ...DEFAULT_GUARD, ...(state.config.guard ?? {}) },
     log: (text) => console.log(`  ${text}`),
   });
+  await state.guard.load();
 
   // 账号库决定 dataDir，必须在读记录之前定下来
   await initAccounts();

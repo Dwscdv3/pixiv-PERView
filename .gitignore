@@ -1,5 +1,6 @@
 # 认证信息绝不入库
 config.json
+config.json*.tmp
 .secrets/
 cookies.txt
 *.cookie

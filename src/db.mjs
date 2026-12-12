@@ -547,62 +547,65 @@ export function dbPath(root) {
  * `create: false` 时文件不存在会直接报错 —— 迁移脚本用这种方式避免「路径写错了
  * 却悄悄建出一个空库」。查看器启动时传 true。
  */
-export function openDb(filePath, { create = false } = {}) {
+export function openDb(filePath, { create = false, onUpgrade } = {}) {
   const absolute = path.resolve(filePath);
   if (!create && !fs.existsSync(absolute)) {
     throw new Error(`数据库不存在：${absolute}`);
   }
   fs.mkdirSync(path.dirname(absolute), { recursive: true });
   const db = new DatabaseSync(absolute);
-  // WAL：读写不互相堵，崩溃后恢复也只需重放日志。synchronous=NORMAL 是 WAL 下的
-  // 常用档位，断电最多丢最后几个事务，够用且明显快于 FULL。
-  db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA synchronous = NORMAL');
-  db.exec('PRAGMA busy_timeout = 5000');
-  db.exec('PRAGMA foreign_keys = ON');
-  // 整库映射进来读，不再走 read() 系统调用逐页拷贝。实测纯读盘（扫一遍 artworks
-  // 60 万行）从 5.35 秒降到 1.22 秒。2048MB 是 SQLite 的编译上限
-  // （SQLITE_MAX_MMAP_SIZE），设更大只会被静默截断 —— 库现在 190MB，这个值够涨十倍。
-  // 注意它占的是虚拟地址空间、按需分页：访问过的文件页会算进 rss，但那是可回收的
-  // 干净页，不是匿名内存，不会把机器撑爆。
-  db.exec('PRAGMA mmap_size = 2147483648');
-  // 64MB 页缓存。它只对「没有映射的页」有用（B 树中间节点、临时排序结构）——
-  // 实测继续加到 256MB 对全表扫零收益（1.22s → 1.23s），只是白吃内存。
-  db.exec('PRAGMA cache_size = -65536');
+  try {
+    // 空库（user_version = 0）算新建，直接升到当前版本；比代码新的库拒绝打开；
+    // 比代码旧的库逐版升级 —— 结构小改动不值得让人删库重建。
+    const version = db.prepare('PRAGMA user_version').get().user_version;
+    if (version > SCHEMA_VERSION) {
+      throw new Error(
+        `数据库结构版本是 ${version}，当前代码只认识到 ${SCHEMA_VERSION}。` +
+        '请使用匹配的新版程序打开，保留原库和备份。',
+      );
+    }
 
-  // 空库（user_version = 0）算新建，直接升到当前版本；比代码新的库拒绝打开；
-  // 比代码旧的库逐版升级 —— 结构小改动不值得让人删库重建。
-  let version = db.prepare('PRAGMA user_version').get().user_version;
-  if (version > SCHEMA_VERSION) {
-    db.close();
-    throw new Error(
-      `数据库结构版本是 ${version}，当前代码只认识到 ${SCHEMA_VERSION}。` +
-        '这个库是新版程序写的，用新版打开，或者删掉 data/PERView.db 重跑 tools/migrate-sqlite.mjs。',
-    );
-  }
+    // WAL：读写不互相堵，崩溃后恢复也只需重放日志。synchronous=NORMAL 是 WAL 下的
+    // 常用档位，断电最多丢最后几个事务，够用且明显快于 FULL。
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec('PRAGMA synchronous = NORMAL');
+    db.exec('PRAGMA busy_timeout = 5000');
+    db.exec('PRAGMA foreign_keys = ON');
+    // 整库映射进来读，不再走 read() 系统调用逐页拷贝。实测纯读盘（扫一遍 artworks
+    // 60 万行）从 5.35 秒降到 1.22 秒。2048MB 是 SQLite 的编译上限
+    // （SQLITE_MAX_MMAP_SIZE），设更大只会被静默截断 —— 库现在 190MB，这个值够涨十倍。
+    // 注意它占的是虚拟地址空间、按需分页：访问过的文件页会算进 rss，但那是可回收的
+    // 干净页，不是匿名内存，不会把机器撑爆。
+    db.exec('PRAGMA mmap_size = 2147483648');
+    // 64MB 页缓存。它只对「没有映射的页」有用（B 树中间节点、临时排序结构）——
+    // 实测继续加到 256MB 对全表扫零收益（1.22s → 1.23s），只是白吃内存。
+    db.exec('PRAGMA cache_size = -65536');
 
-  db.exec(SCHEMA);
-  if (version === 0) {
-    version = SCHEMA_VERSION;
-  } else if (version < SCHEMA_VERSION) {
     inTransaction(db, () => {
-      for (let next = version + 1; next <= SCHEMA_VERSION; next += 1) {
-        MIGRATIONS[next]?.(db);
+      db.exec(SCHEMA);
+      if (version > 0 && version < SCHEMA_VERSION) {
+        for (let next = version + 1; next <= SCHEMA_VERSION; next += 1) {
+          MIGRATIONS[next]?.(db);
+        }
       }
+      // bid 的索引放在迁移之后建：老库在跑迁移前根本没有这一列，SCHEMA 里的 CREATE INDEX
+      // 会在建表语句里连带执行，直接报 "no such column: bid"。
+      db.exec('CREATE INDEX IF NOT EXISTS bookmarks_bid ON bookmarks(account, bid)');
+      // 元信息里的 format 只是个标记，不过顺手把旧名换成新名：新库直接写新值，
+      // 旧库（dollery/db/1、perview/db/1）原地升级，不留旧字符串。
+      const formatRow = db.prepare('SELECT value FROM meta WHERE key = ?').get('format');
+      if (!formatRow) {
+        db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run('format', DB_FORMAT);
+      } else if (LEGACY_DB_FORMATS.has(String(formatRow.value))) {
+        db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(DB_FORMAT, 'format');
+      }
+      if (version !== SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      // 旧数据导入出错时，连同 DDL 和版本号一起回滚。
+      if (typeof onUpgrade?.(db)?.then === 'function') throw new Error('升级回调必须是同步函数');
     });
-    version = SCHEMA_VERSION;
-  }
-  db.exec(`PRAGMA user_version = ${version}`);
-  // bid 的索引放在迁移之后建：老库在跑迁移前根本没有这一列，SCHEMA 里的 CREATE INDEX
-  // 会在建表语句里连带执行，直接报 "no such column: bid"。
-  db.exec('CREATE INDEX IF NOT EXISTS bookmarks_bid ON bookmarks(account, bid)');
-  // 元信息里的 format 只是个标记，不过顺手把旧名换成新名：新库直接写新值，
-  // 旧库（dollery/db/1、perview/db/1）原地升级，不留旧字符串。
-  const formatRow = db.prepare('SELECT value FROM meta WHERE key = ?').get('format');
-  if (!formatRow) {
-    db.prepare('INSERT INTO meta(key, value) VALUES(?, ?)').run('format', DB_FORMAT);
-  } else if (LEGACY_DB_FORMATS.has(String(formatRow.value))) {
-    db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(DB_FORMAT, 'format');
+  } catch (err) {
+    db.close();
+    throw err;
   }
   return db;
 }
@@ -732,6 +735,7 @@ export function toRecord(artworkRow, bookmarkRow) {
   }
   // 内存层仍然用 `id` 指代「收藏顺序键」（编辑接口会把它原样回传），语义就是 bid。
   if (record.bid !== undefined) record.id = record.bid;
+  if (bookmarkRow?.pending_bid) record.pending_bid = true;
   if (bookmarkRow?.source) record.source = bookmarkRow.source;
   return record;
 }
@@ -790,6 +794,13 @@ export function inTransaction(db, task) {
   }
 }
 
+// 翻译是共享作品的一个字段组。普通更新缺值保留，只有显式删除才能清空。
+export function clearTranslation(db, pid) {
+  const result = db.prepare(`UPDATE artworks SET title_trans=NULL, desc_trans=NULL,
+    trans_hash=NULL, trans_at=NULL, trans_model=NULL WHERE pid=?`).run(String(pid));
+  if (result.changes !== 1) throw new Error('译文对应的作品不存在');
+}
+
 export function createWriter(db) {
   const artStmt = db.prepare(
     upsertSql('artworks', ARTWORK_COLUMNS, ['pid'], { keepExisting: true, overwrite: ['status'] }),
@@ -809,17 +820,28 @@ export function createWriter(db) {
     return values;
   };
 
+  // 本地排序号只在等待站点确认时登记。沿用 meta，旧版本仍能按原有顺序读取。
+  const markPending = db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)');
+  const clearPending = db.prepare('DELETE FROM meta WHERE key = ?');
+  const pendingKey = (account, pid) => 'pending-bid:' + account + ':' + pid;
+  function writeMark(record, account, source) {
+    markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
+    const key = pendingKey(account, record.pid);
+    if (record.pending_bid) markPending.run(key, String(record.bid));
+    else clearPending.run(key);
+  }
+
   return {
     artwork(record) {
       artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
     },
     bookmark(record, { account, source }) {
-      markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
+      writeMark(record, account, source);
     },
     /** 作品 + 收藏一起写，同步/编辑走这个，保证两层不会写出半条记录。 */
     record(record, { account, source }) {
       artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
-      markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
+      writeMark(record, account, source);
     },
     /**
      * 只写作品层，不碰收藏层。
@@ -832,7 +854,9 @@ export function createWriter(db) {
     },
     /** 取消收藏 / 搬到别的来源：只摘用户层那一行，作品层的元数据留着。 */
     deleteBookmark(account, pid, source) {
-      dropMarkStmt.run(String(account), String(pid), String(source));
+      if (dropMarkStmt.run(String(account), String(pid), String(source)).changes) {
+        clearPending.run(pendingKey(account, pid));
+      }
     },
     /**
      * 整份重写一个来源（同步合并出新数组时走这里）。
@@ -844,7 +868,7 @@ export function createWriter(db) {
       dropSourceStmt.run(String(account), String(source));
       for (const record of records) {
         artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
-        markStmt.run(...pick(toBookmarkRow(record, { account, source }), BOOKMARK_COLUMNS));
+        writeMark(record, account, source);
       }
     },
     sourceMeta(account, source, meta = {}) {
@@ -982,7 +1006,9 @@ export function counts(db) {
 
 // 作品字段只在 ARTWORK_FIELDS 维护。浏览时间和收藏信息都必须限定账号。
 const ART_SELECT = ARTWORK_FIELDS.map((key) => 'a.' + key).join(', ');
-const BOOKMARK_SELECT = 'b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.removed';
+const BOOKMARK_SELECT = `b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.removed,
+    EXISTS(SELECT 1 FROM meta m WHERE m.key = 'pending-bid:' || b.account || ':' || b.pid
+      AND m.value = CAST(b.bid AS TEXT)) AS pending_bid`;
 const VIEW_SELECT = 'v.viewed_at AS last_viewed';
 const FROM_ARTWORKS = `FROM artworks a
     LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
@@ -1050,12 +1076,14 @@ export function loadLooseArtworks(db, account) {
  *
  * @param {(loaded: number) => void} [onProgress] 每让出一次报一次已读条数
  */
-export async function loadLooseArtworksBatched(db, account, { batchSize = 2000, onProgress } = {}) {
+export async function loadLooseArtworksBatched(db, account, { batchSize = 2000, onProgress, onRecord } = {}) {
   const stmt = db.prepare(LOOSE_QUERY);
 
   const out = [];
   for (const row of stmt.iterate(String(account), String(account))) {
-    out.push(toRecord(row, null));
+    const record = toRecord(row, null);
+    out.push(record);
+    onRecord?.(record);
     if (out.length % batchSize === 0) {
       onProgress?.(out.length);
       await new Promise((resolve) => setImmediate(resolve));

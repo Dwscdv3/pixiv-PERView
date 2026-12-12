@@ -104,7 +104,7 @@ function createMediaPanel(formatBytes, TRASH_ICON) {
     if (orphan) {
       rows.push(
         row({
-          name: '未收藏的作品',
+          name: '所有账号均未收藏的作品',
           // files 是后加的字段：老后端没这个值就先留空，别在格子里写个 0
           files: orphan.files ? num(orphan.files) : '',
           size: formatBytes(orphan.bytes ?? 0),
@@ -113,7 +113,7 @@ function createMediaPanel(formatBytes, TRASH_ICON) {
             '删除这些作品的本地文件：原图、压缩版、缩略图、动图包与视频、小说文本与封面，无法撤销',
             (orphan.works ?? 0) > 0,
           ),
-          title: `${orphan.works ?? 0} 件作品 / ${orphan.pages ?? 0} 页，按作品整件删（含缩略图、动图包与视频、小说文本）`,
+          title: `${orphan.works ?? 0} 件作品 / ${orphan.pages ?? 0} 页，保留有历史收藏或标为失效的作品，仅删除本次预览中的文件`,
         }),
       );
     }
