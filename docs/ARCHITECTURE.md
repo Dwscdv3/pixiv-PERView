@@ -1,0 +1,136 @@
+# 色廊的运行架构和数据契约
+
+[Agent 入口](../AGENTS.md) · [开发与验证](DEVELOPMENT.md) · [审查证据](REVIEW.md) · [拟议改造](REFACTORING.md)
+
+本文描述 2026-12-12 的工作树。表中的「约束」是维护时应守住的语义，现有实现的例外见审查报告。代码位置用符号名检索。服务端未特别标注的函数均在 [server/server.mjs](../server/server.mjs)，浏览器端在 [web/app.js](../web/app.js)。
+
+## 1. 进程和依赖
+
+```mermaid
+flowchart LR
+    Tray["Windows 托盘 PERView.exe"] -->|"子进程与标准流"| S["Node 单实例服务"]
+    Cmd["PERView.cmd"] --> S
+    W["浏览器 web/"] <-->|"127.0.0.1 HTTP"| S
+    S --> Rules["查询、同步、调度、任务排序"]
+    S --> Docs["live-docs 收藏内存文档"]
+    Docs -->|"saveDoc 回调"| DB["db.mjs / SQLite"]
+    S --> DB
+    S --> M["media.mjs 媒体索引"]
+    M --> DB
+    M --> Files["images / 缩略图"]
+    S --> Workers["下载、压缩、动图"]
+    Workers --> Files
+    Workers --> Enc["ImageMagick / ffmpeg"]
+    S --> Api["PixivClient / AI / Telegram"]
+    Api --> Net["http.mjs"]
+```
+
+没有前端打包器、ORM 或独立任务服务。单个 Node 进程同时处理本地 HTTP、调度、内存索引、同步 SQLite 调用和子进程管理。单线程只能保证同一同步调用栈内没有其他 JS 回调插入。每个 `await`、回调和定时器都是状态可能变化的位置。进程锁不能替代账号切换协调或事务。
+
+| 职责 | 当前实现 | 扩展边界 |
+| --- | --- | --- |
+| 启停、集成、接口 | `server/server.mjs`、`server/instance-lock.mjs`、`launcher/PERView.cs` | 保持入口薄，新增可测逻辑显式接收依赖。不要让其他生产模块导入启动脚本 |
+| 纯规则和索引 | `src/query.mjs`、`tag-index.mjs`、`rating.mjs`、`tag-convert.mjs`、`record-order.mjs`、`queue-order.mjs`、`artist-schedule.mjs` | 输入对象、上下文和时钟，输出结果或维护实例自己的索引。规则层不认识 HTTP、SQLite、页面和全局服务 |
+| 归一化 | `pixiv.mjs`、`time.mjs`、`html-text.mjs`、`placeholder.mjs`、`intern.mjs` | 第三方字段在入口归一。字符串池只优化内存，业务判断按值比较 |
+| 用例 | `sync.mjs`、`channels.mjs`、`bookmark-tags.mjs`、`bookmark-edit.mjs`、`artist-fetch.mjs` | 接收客户端、记录和回调。合并策略、进度和取消可注入假实现 |
+| 落盘 | `db.mjs`、`live-docs.mjs`、`accounts.mjs`、`tag-groups.mjs`、`server/media.mjs` | 区分按账号、跨账号和文件。`store.mjs` 仍参与旧 JSON、差分和文件工具，日常收藏写入走 SQLite |
+| 传输与外部服务 | `http.mjs`、`pixiv.mjs`、`guard.mjs`、`pacer.mjs`、`ai.mjs`、`telegram.mjs` | 复用代理、限速、鉴权及有效的停止路径。外部写操作单独处理部分成功，避免无条件重试 |
+| 媒体 | `download.mjs`、`magick.mjs`、`server/media.mjs`、`server/ugoira.mjs` 和服务端队列 | 文件、索引、任务状态分别维护。图像进度解析与执行子进程分开 |
+| 浏览器 | `web/index.html`、`app.js`、`style.css`、`edge-scroll.js` | 原生 DOM、稀疏分页和虚拟网格。UI 传意图，后端决定全集与任务状态 |
+
+### 启动、换号与退出
+
+1. `main` 先取单实例锁，失败退出码 3。创建媒体目录后 `openDb(dbPath(ROOT), { create: false })` 打开现有库并按版本升级。`createMediaStore().load()` 读媒体表，空表可能导入并删除旧 `images/media.json`。
+2. `loadConfig → withDefaults`，建立共享 pacer、接口和图片两个 limiter、客户端与守卫。`initAccounts` 选择账号并处理旧布局。`applyUserDataDir` 改运行时路径。无可识别账号时 `loadBookmarkRecords` 还可能用库内账号兜底，不能据此推断远端凭据有效。
+3. `createLiveDocs` 注册四源，先加载收藏、作者、关注和头像缺失记录。`refreshIndex → scanImages` 仍会扫描磁盘。媒体表加载与页面完成度扫描是两条路径。
+4. 启动关注调度、监听回环地址。端口从配置值起尝试，默认 7788。托盘认标准输出 `[launch] url=` 实际地址、`browser=`、`maximize=` 和 `opening=app`。`--no-open` 只关闭 Node 自动开窗。
+5. `startPoolLoad → buildPool` 分批补未收藏作品，重建索引、预热搜索串。`/api/state` 的 `pool` 和列表的 `poolLoading` 表达部分就绪。前端 `watchPoolLoad` 完成后重拉。自动作者扫描在池加载成功后开启。
+6. `switchAccount` 检查部分任务、尝试刷盘、切换凭据及路径、写账号库、清理旧状态、重载记录、关注和标签组。该过程跨多个等待点，当前没有完整的切换屏障。切号中不得假设所有字段已经属于新账号。
+7. 托盘向 stdin 写 `shutdown`。`gracefulShutdown` 停部分任务、释放等待、限时等活动下载、刷文档、关库和 HTTP，再打印 `[launch] bye`。托盘有 30 秒兜底。当前 `bye` 不能证明所有任务落盘成功。详见 [R03](REVIEW.md#r03)。
+
+## 2. 数据归属
+
+| 实体 | 标识和持久化 | 修改时要保留的事实 |
+| --- | --- | --- |
+| 作品 | `artworks(pid)` 跨账号 | 标题、简介、译文与指纹、作者、类型、时间、作品标签、封面地址、失效状态。作者抓取和取消收藏均不得凭空改其他账号收藏 |
+| 收藏 | `bookmarks(account,pid)` | `source` 是属性。`bid`、`bookmark_tags`、`private_bookmark`、`removed` 在此层。一个账号同一作品至多一条 |
+| 同步进度 | `source_meta(account,source)` | `max_bid` 对应内存 `maxBid`，按账号和来源独立推进。`source_total` 为远端报告数量 |
+| 浏览与分享 | `artwork_views(account,pid)`、`share_log` | 前者最后查看时间，后者追加分享事件，可有多条。浏览不产生收藏，分享目标和成功页数按发送时记录 |
+| 作者 | `artists(artist_id)` 跨账号 | 资料、`last_sync`、`next_check_at` 共享。`artist_ratings(account,artist_id)` 独立，调度读跨账号最高分 |
+| 关注和标签组 | `follows(account,artist_id)`、`tag_groups(account,group_id,tag)` | 私密关注是关系属性。`meta` 的 `follows:<uid>` 记录刷新时间。标签组替换按账号事务执行 |
+| 媒体 | `media_files(key)`、`media_versions(key,quality)`、`page_sizes(pid,page)` | 共享。媒体表记原图、版本和视频参数。`page_sizes` 保存历史原始大小，原件清理后还用于统计，动图包页号 `-1` |
+| 账号与守卫 | `.secrets/accounts.json`、`.secrets/guard-state.json` | Cookie 跟账号，额度账本跨账号。换 Cookie 用 `setCredentials` 使会话缓存失效 |
+| 参数与偏好 | `config.json`、`.secrets/telegram.json`、`data/viewer-settings.json` | 后端参数、分享配置、全局界面偏好分开。AI 配置可从环境取密钥。`localStorage` 只作偏好兜底 |
+| 文件和缓存 | `images/`、`images/orig/`、`.cache/thumbs/`、`.cache/<uid>/`、`data/avatar-missing.json` | 正文、原图和编码文件可以是唯一副本。标签映射、缩略图可重新生成。头像缺失名单是后续调度依据 |
+
+**标识与单位**
+
+- `pid` 为作品号字符串，`uid` 为账号 ID 字符串，`author_id` 为作者号字符串。`author_id = '0'` 是失效占位。倒排内部有意用数字 PID，传入 `Set.has` 前统一类型。作品类型为 `illust / manga / ugoira / novel`，收藏通道只有 `illustPublic / illustPrivate / novelPublic / novelPrivate`。
+- 目前库、`byPid` 和媒体命名都假定 `pid` 可独立标识作品。不能仅在一处换成 `type + pid`。需要改变身份模型时，先审计冲突，再统一迁移所有外键语义、索引、文件名、API 和缓存。
+- `id` 是兼容的收藏顺序键，重读时由 `bid` 派生。本地新收藏可能暂用目标来源最大值加一。已知远端编号与临时编号要分开处理。`removed === 'yes'` 是同步发现收藏已移除，`status === 'unavailable'` 是作品失效，互不等价。手动取消成功则直接移除收藏行。
+- `published` 内存和库内用 UTC 毫秒。`publishedMsOf` 接收数字或 ISO，`publishedIsoOf` 对外给固定 `+09:00`，`date:` 以日本日界解析。`last_viewed` 来自 `artwork_views.viewed_at`，同为毫秒。作者调度时间保存为 ISO 字符串。作品 URL 由 `workUrlOf` 补出，小说 `cover_url` 是独立字段。
+- 静态页码从 0 起。UI 页码与 Telegram `pages` 从 1 起，转换只做一次。`n/10` 作品评分占用收藏标签名额，作者评分单独落表。两处 0 分都表示清除。
+
+## 3. 写入及派生状态
+
+### 收藏编辑与同步
+
+```text
+编辑   → withBookmarkLock → editBookmark / setBookmarkRating / removeBookmark
+       → 远端成功 → writeLocalBookmark 或摘除记录 → touch / remove
+同步   → buildChannels → syncKind → commit → docs.replace → rebuildRecordIndex
+       → syncTagsForChannel → 按作品补抓或逐标签反推 → touch
+落盘   → live-docs 每来源一条 Promise 链 → saveDoc → applyDelta → inTransaction
+未收藏 → saveArtworkFields → writer.artwork
+作者   → fetchArtistWorks → writer.artworksOnly + updateArtist → absorbLooseForArtist
+```
+
+- 文档数组是运行中可编辑的收藏。`state.records` 和文档共享记录引用。`replace` 后应重新查找对象。`touch(key,{record})` 定位一条，`touch(key)` 和 `replace` 请求整源写入。`remove` 要配合从数组摘除。`persist.account/source` 决定落库归属。
+- `pids === null` 会在事务中删除该账号该来源的收藏并重写。指定 `pids` 仍会映射作品和收藏整行。作品 UPSERT 对多数空值用 `COALESCE` 保旧，`status` 直接覆盖。收藏缺字段可写 NULL。明确删除值应设计专门写操作。`applyDelta` 不是任意列补丁接口。
+- `inTransaction` 用 `BEGIN IMMEDIATE`，回调内禁用异步等待。先收集和校验外部数据，再进同步事务。数据库回滚不会撤销已发生的网络请求、文件变更或内存赋值。`touch` 失败会保留脏标记并返回 `false`，`flushAll` 返回成功次数。确认持久化需另查脏状态和在途写入。
+- 增量按来源水位回落，缺水位时用连续已知页和覆盖率。全量才有资格推断缺失。远端改公开性可能保持原 `bid`，增量存在盲区。全量分页结束、停止、超限、异常空页要区分。详见 [R04](REVIEW.md#r04) 至 [R06](REVIEW.md#r06)。
+
+### 读模型与失效矩阵
+
+`state.records` 汇总收藏，`state.looseRecords` 是当前账号未收藏作品，`pool` 为两者拼接，`byPid` 为单值索引。来源留空使用全部作品，选择任一来源则只取收藏。`rebuildRecordIndex` 只更新来源、类型计数、列表和 PID 映射，其他缓存需要调用方处理。
+
+| 变化 | 需要维护 | 验证方法 |
+| --- | --- | --- |
+| 新收藏、取消、跨来源、同步替换 | 文档成员、未收藏池、`pool/byPid`、统计、标签索引、筛选缓存 | 每个 PID 至多出现一次，`byPid.get(pid)` 与列表对象相同。新旧账号重读对照 |
+| 作品标签或收藏标签 | `tagIndex.update/rebuild`、组并集、`invalidateHaystack`、`invalidateSelectCache` | 作品标签与收藏标签并集去重，同名大小写变化也比较增量和重建结果 |
+| 标题、作者名 | 普通搜索串、筛选结果、对应行 | 同对象改字段后旧词不再命中，新词可命中 |
+| 标签组、关注、浏览 | `clearGroups`、`follows/privateFollows`、`last_viewed` 各按需更新，重算筛选 | `tag:`、`follow:`、`sort=recent` 对比数据重载 |
+| 媒体增删、失效变化 | `media`、`imageIndex`、缩略图、统计缓存、媒体相关筛选 | 核对 `resolve`、`pageStats`、页数统计、详情、重新启动后是否一致 |
+| 换号 | 文档、池、关注、组、账号级任务及其回调、筛选和界面缓存 | 用相同查询、相同组 ID、不同关注关系做 A→B→A，延迟旧请求至 B 就绪之后 |
+
+`selectRecords` 组合 `q/f/follow/r/special` 各自编译的 AST，维度间 AND。`tag` 参数精确筛收藏标签，`tag:词` 走作品和收藏标签的子串召回，普通词走 `haystackOf`。`sort=recent` 还改变成员资格。列表再经 `orderRecords → slice → decorate`。`/api/pagescope` 和 `/api/enqueue-all` 复用筛选，下载另排除已取消、失效、已完成等不可执行项。左栏聚合有自己的范围，不能强行等同于搜索结果。
+
+## 4. 媒体和后台任务
+
+| 种类 | 下载键 | 本地表示 |
+| --- | --- | --- |
+| 静态页 | `pid#p页码#auto/orig/avif`，末段为三者之一 | `orig/<pid>_p<n>.<ext>`、`<pid>_p<n>_q<质量>.avif`，兼容无质量后缀版本 |
+| 动图 | `pid#u` | `<pid>_ugoira.zip`、帧元数据、`<pid>_ugoira.mp4` 和首帧缓存 |
+| 小说正文 | `pid#novel` | `<pid>.txt`，缺封面仍能阅读 |
+| 小说封面 | `pid#cover` | `<pid>_cover` 独立的原图、压缩和缩略图 |
+
+- `queue.queued` 覆盖排队加活动任务。`pending/pendingFast` 按车道排队，`actives` 按任务键保存执行项。`spliceOut → mergeHeadPages → insertBatch` 保证提升顺序。`auto` 与显式版本有重叠，检查等价任务及已交编码的页。`queue.failed` 按任务记录，UI 可按作品汇总。
+- `laneWorker` 负责下载分派。`pushEncode → pumpEncodeQueue` 串行处理主编码，`waitEncode` 等结果。缩略图有独立并发限制。`mediaJob` 是批量维护的进度和停止入口，`verifyState` 管完整性校验。停止待办、正在运行、编码中、失败、已完成的语义需分别验证。
+- API 和图片请求分用 `RateLimiter`。`fast` 走独立链，`bypassPacer` 仅跳过一次长暂停。共享 `RequestPacer` 管节奏，`createGuard` 管警告、日额度和巡检。交互优先级不改变账号、额度或禁令。守卫的启动、入队、开始执行和完成记账不能互相替代。
+- `state.media.resolve` 按版本和磁盘可用性选文件，`state.imageIndex` 用于快速判断页面完成度，`computeMediaStats` 另有缓存。三者一致是目标。原图仅有一份时禁止把“已有索引行”直接当作“已有可用替代文件”。
+
+## 5. 浏览器契约
+
+`init → loadSettings → applySettings → loadState` 后，再加载账号、标签用量和缩略图版本，启动网格、侧栏和轮询。服务端设置优先，读取失败可用本机副本。`settingsSaved` 是已确认快照。偏好只发变化键，后端 `queueSettingsWrite` 串行浅合并。配置面板另走 `/api/config`。
+
+| 入口 | 主要契约 | 消费者 |
+| --- | --- | --- |
+| `GET /api/state` | `sources/types/artists/records/pool/account/save`，部分载入时数量会变 | `loadState`、`watchPoolLoad` |
+| `GET /api/records` | `sources/types/q/f/follow/r/special/tag/author_id/sort/seed/offset/limit`，返回 `items/total/offset/limit` 及池进度 | `loadGridPage`，默认 120 条，后端上限 500 |
+| `GET /api/pagescope` | `works/dead/firstMissing/pages.{total,done,missing}`，使用相同列表参数 | `refreshScopeStats` |
+| `GET /api/queue`、`/api/stats`、`/api/progress` | 快照、慢统计和任务进度，长任务由轮询收尾 | `fastPoll`、`pollQueue`、进度组件 |
+| `POST /api/bookmark`、`POST /api/bookmark/remove`、`POST /api/bookmark/rating` | 传 PID、来源和编辑意图。评分标签满时 409 交用户选择 | 收藏编辑器、快速评分、卡片更新 |
+| `POST /api/sync/start`、`/api/sync/stop` | 范围与 `full/dryRun`，启动应答和最终结果分开 | `renderSync` 读 `/api/stats` 的 `sync` 字段 |
+| `POST /api/telegram/share` | 成功才记账。409 `SHARED_BEFORE` 需要用户决定是否重发 | 分享面板。测试不得向真实频道发送 |
+
+`loadPage(true)` 递增 `gridLoadSeq` 并清稀疏页缓存。侧栏和统计各有序号。详情、阅读器、翻译等迟到响应也应检查当前对象和打开代次。`reloadAll` 当前只调用 `loadPage(true)`，侧栏需要显式刷新。

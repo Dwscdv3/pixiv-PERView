@@ -35,7 +35,6 @@
  */
 import { decodeHtmlEntities } from './html-text.mjs';
 import { applyRating, findRating } from './rating.mjs';
-import { localDateString } from './sync.mjs';
 
 /** Pixiv 的收藏标签上限，编辑页的 `data-limit` 也是 10。 */
 export const BOOKMARK_TAG_LIMIT = 10;
@@ -277,7 +276,6 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
         pid: String(pid),
         id: key,
         bid: key,
-        first_seen: localDateString(),
       };
       created = true;
       targetRecords.push(record);
@@ -299,12 +297,9 @@ export async function writeLocalBookmark({ docs, kind, pid, tags, isPrivate, sou
   const existingIndex = targetRecords.findIndex((item) => String(item.pid) === String(pid));
 
   if (existingIndex >= 0) {
-    // 目标文件里已有同 pid：沿用它的 id / first_seen，避免同文件出现重复 id
+    // 目标文件里已有同 pid：沿用它的 id，避免同文件出现重复 id
     updated.id = targetRecords[existingIndex].id;
     updated.bid = targetRecords[existingIndex].bid ?? updated.id;
-    if (targetRecords[existingIndex].first_seen) {
-      updated.first_seen = targetRecords[existingIndex].first_seen;
-    }
     targetRecords[existingIndex] = updated;
   } else {
     const key = nextOrderKey(targetRecords);

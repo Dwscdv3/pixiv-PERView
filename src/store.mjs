@@ -72,7 +72,6 @@ export const FIELD_ORDER = [
   'private_bookmark',
   'status',
   'removed',
-  'first_seen',
   'url',
 ];
 

@@ -59,6 +59,7 @@ import {
   openReadOnly,
 } from '../src/db.mjs';
 import { parse } from '../src/store.mjs';
+import { publishedMsOf } from '../src/time.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -289,8 +290,10 @@ function compareRecord(jsonRecord, dbRecord, sourceKey) {
     // cover_url 是 v11 才加的列，由「媒体维护 → 补齐封面」现填，老快照里也没有。
     if (field === 'bid' || field === 'cover_url') continue;
     const sourceValue = field === 'id' ? jsonRecord.id : jsonRecord[field];
-    const a = JSON.stringify(normalize(sourceValue));
-    const b = JSON.stringify(normalize(dbRecord?.[field]));
+    // 发布时间库里是毫秒整数、老快照里是 ISO 字符串，比之前先统一
+    const norm = (value) => (field === 'published' ? (publishedMsOf(value) ?? null) : normalize(value));
+    const a = JSON.stringify(norm(sourceValue));
+    const b = JSON.stringify(norm(dbRecord?.[field]));
     if (a !== b) {
       problems.push({ source: sourceKey, pid: String(jsonRecord.pid), field, json: normalize(sourceValue), db: normalize(dbRecord?.[field]) });
     }

@@ -46,6 +46,7 @@ import {
   bookmarkedPids,
   counts,
   createWriter,
+  estimateVacuumSize,
   inTransaction,
   lastShare,
   loadArtists,
@@ -65,9 +66,12 @@ import {
   recordPageOrigSize,
   recordView,
   replaceFollows,
+  toRecord,
   writeMetaValue,
   UGOIRA_ORIG_PAGE,
+  VACUUM_FILL_RATIO,
 } from './db.mjs';
+import { createStringPool } from './intern.mjs';
 import {
   ArtistFetchStop,
   fetchArtistWorks,
@@ -139,7 +143,6 @@ const sample = [
     x_restrict: 1,
     ai_type: 0,
     private_bookmark: 'no',
-    first_seen: '2026-11-17',
     url: 'https://www.pixiv.net/artworks/120000003',
   },
   {
@@ -154,7 +157,6 @@ const sample = [
     tags: [],
     x_restrict: 0,
     private_bookmark: 'yes',
-    first_seen: '2026-11-17',
     url: 'https://www.pixiv.net/artworks/120000001',
   },
 ];
@@ -524,16 +526,6 @@ await test('迁移期伪 bid：增量只把它补成真实值，别的字段一�
   assert.deepEqual(record.bookmark_tags, ['留着'], '标签不该被增量覆盖');
 });
 
-await test('已有记录的 first_seen 不会被后续全量同步覆盖', async () => {
-  syncDocs.recordsOf('illustPublic').find((r) => r.pid === '200').first_seen = '2020-01-01';
-
-  await runSync(makeFakeServer([300, 299, 298, ...serverIds]), syncDocs, 'illustPublic', { full: true });
-
-  const after = syncDocs.recordsOf('illustPublic');
-  assert.equal(after.find((r) => r.pid === '200').first_seen, '2020-01-01');
-  assert.equal(after.length, 103);
-});
-
 await test('全量发现取消收藏时只打 removed 标记，不删除记录', async () => {
   const shrunk = makeFakeServer([300, 299, 298, ...serverIds.slice(0, 95)]);
   const result = await runSync(shrunk, syncDocs, 'illustPublic', { full: true });
@@ -876,7 +868,7 @@ await test('编辑落盘：同文件改标签不动 id，跨文件按目标 max+
     },
     illustPrivate: {
       records: [
-        { id: 9, pid: '111', type: 'illust', title: 'A', removed: 'yes', private_bookmark: 'yes', first_seen: '2025-12-01' },
+        { id: 9, pid: '111', type: 'illust', title: 'A', removed: 'yes', private_bookmark: 'yes' },
       ],
     },
     novelPublic: {},
@@ -898,7 +890,7 @@ await test('编辑落盘：同文件改标签不动 id，跨文件按目标 max+
   assert.deepEqual(pub.find((r) => r.pid === '111').bookmark_tags, ['新', '标签']);
   assert.equal(docs.metaOf('illustPublic').sourceTotal, 42, '改字段不该动文件头');
 
-  // 跨文件：私密侧还留着这条作品的「已取消」旧记录，应当复活它并沿用 id / first_seen
+  // 跨文件：私密侧还留着这条作品的「已取消」旧记录，应当复活它并沿用 id
   const moved = await writeLocalBookmark({
     docs,
     kind: 'illust',
@@ -918,7 +910,6 @@ await test('编辑落盘：同文件改标签不动 id，跨文件按目标 max+
   assert.equal(revived.length, 1, '目标文件里不能出现两条同 pid');
   assert.equal(revived[0].id, 9, '应当沿用旧记录的 id');
   assert.equal(revived[0].removed, undefined, '重新收藏后要清掉 removed');
-  assert.equal(revived[0].first_seen, '2025-12-01');
   assert.equal(revived[0].source, 'illustPrivate', '搬移后来源标记要跟着改');
 
   // 再搬回公开：目标里没有记录，编号接在末尾
@@ -966,7 +957,6 @@ await test('未收藏的作品第一次收藏：作品层那条当底子，id �
   assert.equal(record.title, '作品层里的标题', '作品层字段照抄');
   assert.deepEqual(record.bookmark_tags, ['新']);
   assert.equal(record.source, 'illustPublic');
-  assert.match(record.first_seen ?? '', /^\d{4}-\d{2}-\d{2}$/, 'first_seen 记成今天');
 
   // 没给 seed 就还是报错：不能凭空造一条记录出来
   await assert.rejects(() =>
@@ -1916,7 +1906,6 @@ await test('记录写进两层再拼回来，字段一致（含 0 值与数组�
     id: 7,
     bookmark_tags: ['R-18'],
     private_bookmark: 'yes',
-    first_seen: '2026-01-02',
   };
   inTransaction(db, () => writer.record(source, { account: '42', source: 'illustPrivate' }));
 
@@ -2072,7 +2061,8 @@ await test('作者排期取数：最高分跨账号，作品发布时间升序',
   assert.equal(bestArtistRating(db, '404'), null, '没有评分是 null，不是 0');
   assert.deepEqual(
     publishedTimesOfArtist(db, '9'),
-    ['2024-01-01T00:00:00+09:00', '2024-03-01T00:00:00+09:00'],
+    // 2024-01-01 / 2024-03-01 的 +09:00 零点，换成 UTC 毫秒
+    [1704034800000, 1709218800000],
     '只取这位作者的，且升序',
   );
   db.close();
@@ -2285,10 +2275,12 @@ await test('比一天还频繁的作者：周期夹到 1 天，并在 1～1.5 �
   assert.notEqual(a.next, b.next, '同一批高频作者要错开');
 });
 
-await test('95% 分位已过时只退避一小段，不会每轮重新到期', () => {
+await test('95% 分位已过：从现在起重排一个完整周期，不会下一轮又到期', () => {
   const now = Date.parse('2026-03-01T00:00:00+09:00');
   const plan = nextCheckSchedule({ published: scheduleSample, score: 9, now, random: () => 0.5 });
-  assert.equal(Date.parse(plan.next) - now, 2 * 86400000, '间隔 8.64 天，退避封顶 2 天');
+  const period = plan.intervalDays * 86400000;
+  assert.ok(Math.abs(Date.parse(plan.next) - (now + period)) < 1000, '下次 = 现在 + 一个周期');
+  assert.ok(Date.parse(plan.next) - now >= 86400000, '至少隔一天');
 });
 
 await test('抖动把同一批作者错开', () => {
@@ -2486,12 +2478,38 @@ await test('抓完作者增量进池：loadLooseByArtist 只给这一位、这�
   db.close();
 });
 
+await test('搜索 date:：按 +09:00 的区间比较（published 是毫秒）', () => {
+  const at = (iso) => Date.parse(iso);
+  const hit = (published, expr) => matchQuery(compileQuery(expr), { pid: '1', published });
+
+  assert.equal(hit(at('2023-05-11T00:00:00+09:00'), 'date:2023-05-11'), true, '当天零点算在内');
+  assert.equal(hit(at('2023-05-11T23:59:59+09:00'), 'date:2023-05-11'), true, '当天最后一秒也算');
+  assert.equal(hit(at('2023-05-12T00:00:00+09:00'), 'date:2023-05-11'), false, '次日零点不算');
+
+  assert.equal(hit(at('2023-01-01T00:00:00+09:00'), 'date:2023'), true, '年初算在内');
+  assert.equal(hit(at('2024-01-01T00:00:00+09:00'), 'date:2023'), false, '次年零点出界');
+  assert.equal(hit(at('2023-06-01T00:00:00+09:00'), 'date:2023-05'), false, '次月零点出界');
+
+  assert.equal(hit(at('2023-01-01T12:00:00+09:00'), 'date:>2023-01-01'), false, '> 不含当天');
+  assert.equal(hit(at('2023-01-02T00:00:00+09:00'), 'date:>2023-01-01'), true, '> 从次日零点起');
+  assert.equal(hit(at('2023-01-01T00:00:00+09:00'), 'date:>=2023-01-01'), true, '>= 含当天');
+  assert.equal(hit(at('2022-12-31T23:59:59+09:00'), 'date:<2023-01-01'), true);
+  assert.equal(hit(at('2023-01-01T00:00:00+09:00'), 'date:<2023-01-01'), false, '< 不含当天');
+  assert.equal(hit(at('2023-01-01T23:59:59+09:00'), 'date:<=2023-01-01'), true, '<= 含当天');
+
+  assert.equal(hit(at('2022-12-31T00:00:00+09:00'), 'date:2020..2022'), true, '闭区间含右端');
+  assert.equal(hit(at('2023-01-01T00:00:00+09:00'), 'date:2020..2022'), false, '右端之外');
+  assert.equal(hit(at('2019-12-31T00:00:00+09:00'), 'date:2020..2022'), false, '左端之外');
+
+  assert.equal(hit(undefined, 'date:2023'), false, '没有日期不匹配');
+  assert.equal(hit(at('1970-01-01T00:00:00+09:00'), 'date:1970'), true, '1970 占位仍能按年命中');
+});
 await test('排序：发布日期正倒序、缺日期沉底、收藏序号两档不变', () => {
   const list = [
-    { pid: '3', id: 30, published: '2024-05-01T10:00:00+09:00' },
-    { pid: '1', id: 10, published: '2022-01-01T00:00:00+09:00' },
+    { pid: '3', id: 30, published: Date.parse('2024-05-01T10:00:00+09:00') },
+    { pid: '1', id: 10, published: Date.parse('2022-01-01T00:00:00+09:00') },
     { pid: '4', id: 40, published: '' },
-    { pid: '2', id: 20, published: '2023-03-02T09:00:00+09:00' },
+    { pid: '2', id: 20, published: Date.parse('2023-03-02T09:00:00+09:00') },
   ];
   assert.deepEqual(orderRecords(list, 'asc').map((r) => r.pid), ['1', '2', '3', '4'], 'asc 按收藏序号升序');
   assert.deepEqual(orderRecords(list, 'desc').map((r) => r.pid), ['4', '3', '2', '1'], 'desc 按收藏序号降序');
@@ -2500,8 +2518,8 @@ await test('排序：发布日期正倒序、缺日期沉底、收藏序号两�
 
   // 同一时刻的作品按 pid 兜底，避免分页之间顺序漂移
   const tie = [
-    { pid: '9', published: '2024-01-01T00:00:00+09:00' },
-    { pid: '5', published: '2024-01-01T00:00:00+09:00' },
+    { pid: '9', published: Date.parse('2024-01-01T00:00:00+09:00') },
+    { pid: '5', published: Date.parse('2024-01-01T00:00:00+09:00') },
   ];
   assert.deepEqual(orderRecords(tie, 'pubDesc').map((r) => r.pid), ['5', '9'], '同日作品按 pid 升序兜底，顺序稳定');
   assert.deepEqual(orderRecords(list, 'unknown').map((r) => r.pid), ['1', '2', '3', '4'], '未知档位回落到收藏序号升序');
@@ -2695,6 +2713,99 @@ await test('分享记录：追加不覆盖、取最近一次、按账号隔离',
   assert.equal(db.prepare('SELECT COUNT(*) AS c FROM share_log').get().c, 2, '两次都在，不是覆盖');
   assert.equal(lastShare(db, 'B', '1'), null, '别的账号看不到');
   db.close();
+});
+
+await test('字符串池：只复用实例，不改变任何值', () => {
+  const pool = createStringPool();
+  const a = pool('初音ミク');
+  const b = pool('初音ミク');
+  assert.equal(a, b, '同一个标签拿到等值的字符串');
+  assert.equal(a, '初音ミク', '值没变');
+  assert.equal(typeof a, 'string', '仍然是字符串');
+
+  // 关键保证：字符串是原始值，池化不影响任何按值比较的语义
+  assert.equal(new Set([a, '初音ミク']).size, 1, 'Set 仍然按值去重');
+  assert.equal(new Map([[a, 1]]).get('初音ミク'), 1, 'Map 键仍然按值命中');
+  assert.deepEqual([a, 'p'].sort(), ['p', '初音ミク'].sort(), '排序结果不变');
+
+  // 空串和非字符串原样返回，不做任何转换
+  assert.equal(pool(''), '', '空串原样');
+  assert.equal(pool(null), null, 'null 原样');
+  assert.equal(pool(undefined), undefined, 'undefined 原样');
+  assert.equal(pool(42), 42, '数字原样');
+});
+
+await test('读库：标签解析后仍与原文等值（池化不影响 toRecord）', () => {
+  const row = {
+    pid: '1', type: 'illust', author: '某某', author_id: '9',
+    tags: '["初音ミク","オリジナル","初音ミク"]',
+    bookmark_tags: '["收藏用"]',
+  };
+  const record = toRecord(row, row);
+  assert.deepEqual(record.tags, ['初音ミク', 'オリジナル', '初音ミク'], '标签逐项等值');
+  assert.deepEqual(record.bookmark_tags, ['收藏用'], '收藏标签逐项等值');
+  assert.equal(record.author, '某某', '作者名等值');
+  assert.equal(record.type, 'illust', '类型等值');
+  assert.equal(record.pid, '1', 'pid 等值');
+});
+
+console.log('\n数据库整理 —— VACUUM 能回收多少（纯算术）\n');
+
+await test('预估：重建后体积 = 内容 × 1.132，向上取整到整页', () => {
+  // 100 MB 内容 → 113.2 MB → 按 4096 取整
+  const payload = 100 * 1024 * 1024;
+  const est = estimateVacuumSize({ payloadBytes: payload, pageCount: 30000, pageSize: 4096 });
+  const expectedPages = Math.ceil((payload * VACUUM_FILL_RATIO) / 4096);
+  assert.equal(est.afterBytes, expectedPages * 4096, '重建后按整页取整');
+  assert.ok(est.afterBytes % 4096 === 0, '一定是整数页');
+});
+
+await test('预估：回收量 = 当前页数 × 页大小 − 重建后体积', () => {
+  const payload = 100 * 1024 * 1024;
+  const pageCount = 30000;
+  const est = estimateVacuumSize({ payloadBytes: payload, pageCount, pageSize: 4096 });
+  assert.equal(est.reclaimBytes, pageCount * 4096 - est.afterBytes, '两者之差');
+  assert.ok(est.reclaimBytes > 0, '空了一半的库应该算得出可回收');
+});
+
+await test('预估：库已经很紧时回收量夹到 0，不报负数', () => {
+  // 内容占满、页数正好等于内容所需 —— 估出来的重建体积可能比现在还大
+  const payload = 100 * 1024 * 1024;
+  const tightPages = Math.ceil((payload * VACUUM_FILL_RATIO) / 4096);
+  const est = estimateVacuumSize({ payloadBytes: payload, pageCount: tightPages, pageSize: 4096 });
+  assert.equal(est.reclaimBytes, 0, '不报负数');
+});
+
+await test('预估：空库 / 量不到内容时返回 null，交给调用方退回空闲页口径', () => {
+  assert.equal(estimateVacuumSize({ payloadBytes: 0, pageCount: 100, pageSize: 4096 }), null, '内容为 0');
+  assert.equal(estimateVacuumSize({ payloadBytes: -1, pageCount: 100, pageSize: 4096 }), null, '内容为负');
+  assert.equal(estimateVacuumSize({ payloadBytes: 1024, pageCount: 0, pageSize: 4096 }), null, '页数为 0');
+  assert.equal(estimateVacuumSize({ payloadBytes: NaN, pageCount: 100, pageSize: 4096 }), null, '内容不是数字');
+  assert.equal(estimateVacuumSize(), null, '什么都不传');
+});
+
+await test('预估：系数确实大于 1（B 树不可能 100% 填满）', () => {
+  assert.ok(VACUUM_FILL_RATIO > 1, '重建后一定比纯内容大');
+  assert.ok(VACUUM_FILL_RATIO < 1.5, '也不该离谱到大一半');
+});
+
+await test('预估：实测过的三个删除档位都对得上（用真实 payload 反推）', () => {
+  // 这几个数是 190.7 MB 的库删掉 2% / 10% / 30% 行之后 VACUUM 的真实结果，
+  // 单位 MB。误差超过 1 MB 说明系数被改坏了。
+  const cases = [
+    { payloadMB: 165.2, actualAfterMB: 187.1 },
+    { payloadMB: 152.0, actualAfterMB: 172.0 },
+    { payloadMB: 118.9, actualAfterMB: 134.6 },
+  ];
+  for (const item of cases) {
+    const est = estimateVacuumSize({
+      payloadBytes: Math.round(item.payloadMB * 1024 * 1024),
+      pageCount: 48831,
+      pageSize: 4096,
+    });
+    const diffMB = Math.abs(est.afterBytes / 1024 / 1024 - item.actualAfterMB);
+    assert.ok(diffMB < 1, `payload ${item.payloadMB}MB：预估 ${(est.afterBytes/1048576).toFixed(1)}MB vs 实测 ${item.actualAfterMB}MB，差 ${diffMB.toFixed(2)}MB`);
+  }
 });
 
 await fs.rm(tempRoot, { recursive: true, force: true });

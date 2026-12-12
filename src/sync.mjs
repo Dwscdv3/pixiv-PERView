@@ -38,6 +38,7 @@
  */
 import { normalizeIllust, normalizeNovel } from './pixiv.mjs';
 import { diffRecords } from './store.mjs';
+import { isPlaceholderPublished } from './time.mjs';
 import { isPlaceholderText } from './placeholder.mjs';
 
 /**
@@ -98,7 +99,7 @@ export function keepPreviousMeta(incoming, previous) {
     out.author_id = previous.author_id;
   }
 
-  if (String(out.published ?? '').startsWith('1970-01-01') && !String(previous.published ?? '').startsWith('1970-01-01')) {
+  if (isPlaceholderPublished(out.published) && !isPlaceholderPublished(previous.published)) {
     out.published = previous.published;
   }
 
@@ -117,11 +118,6 @@ export function keepPreviousMeta(incoming, previous) {
   }
 
   return out;
-}
-
-export function localDateString(date = new Date()) {
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 /** 全量模式下判定「结果可疑」的阈值：未在服务端出现的记录占比超过它就中止。 */
@@ -203,7 +199,6 @@ export async function syncKind(client, options) {
     );
   }
 
-  const today = localDateString();
   const fetched = [];
   const fetchedIds = new Set();
 
@@ -240,8 +235,8 @@ export async function syncKind(client, options) {
     for (const { item, bookmark } of items) {
       const record =
         kind === 'novel'
-          ? normalizeNovel(item, bookmark, today)
-          : normalizeIllust(item, bookmark, today);
+          ? normalizeNovel(item, bookmark)
+          : normalizeIllust(item, bookmark);
       if (!record) continue;
 
       const bid = Number(record.bid);
@@ -253,10 +248,6 @@ export async function syncKind(client, options) {
       const pid = record.pid;
       if (fetchedIds.has(pid)) continue;
       fetchedIds.add(pid);
-
-      // first_seen 一旦写过就不该变。
-      const previous = existingById.get(pid);
-      if (previous?.first_seen) record.first_seen = previous.first_seen;
 
       if (!knownIds.has(pid)) newInPage += 1;
       fetched.push(record);

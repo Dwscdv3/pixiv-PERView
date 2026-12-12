@@ -57,10 +57,11 @@
     "cacheDir": ".cache"
   },
 
-  "_launch说明": "browser 决定前端怎么打开：edge-app / chrome-app 是无地址栏的应用窗口，default 是系统默认浏览器，none 只起服务不自动打开（自己访问 127.0.0.1:端口）。port 被占用时会自动往后找可用端口，实际地址看启动日志里的 [launch] url=。",
+  "_launch说明": "browser 决定前端怎么打开：edge-app / chrome-app 是无地址栏的应用窗口，default 是系统默认浏览器，none 只起服务不自动打开（自己访问 127.0.0.1:端口）。port 被占用时会自动往后找可用端口，实际地址看启动日志里的 [launch] url=。maximized 只对 edge-app / chrome-app 生效，由托盘启动器用 Win32 把窗口最大化（Chromium 的 --start-maximized 对应用窗口无效）；只在启动和点「打开前端」时动一次，直接跑 PERView.cmd 不经启动器时不生效。",
   "launch": {
     "browser": "edge-app",
-    "port": 7788
+    "port": 7788,
+    "maximized": true
   },
 
   "_video说明": "动图（ugoira）转 AV1/MP4。ffmpegPath 留空会自动探测，但必须带 libsvtav1（ffmpeg 6+ 的 full build）；系统 PATH 里的 ffmpeg 可能是 ImageMagick 附带的旧版，没有 SVT。crf 越大文件越小，默认 45。keepZip=false 时编码完就删原 zip。",

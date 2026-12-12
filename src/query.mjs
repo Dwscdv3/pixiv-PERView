@@ -91,7 +91,13 @@ function wordLeaf(value) {
     const field = value.slice(0, colon);
     if (FIELD_KEYS.has(field)) {
       // arg 已经是 tokenize 时统一过的小写、去空格形式，求值时直接用
-      return { op: 'word', value, field, arg: value.slice(colon + 1) };
+      const arg = value.slice(colon + 1);
+      // date: 在这里一次性翻译成毫秒区间（见 parseDateRange）——
+      // 求值阶段每条记录只做两次数值比较，不再重复解析
+      if (field === 'date') {
+        return { op: 'word', value, field, arg, dateRange: parseDateRange(arg) };
+      }
+      return { op: 'word', value, field, arg };
     }
   }
   return { op: 'word', value, field: '', arg: '' };
@@ -314,50 +320,98 @@ function matchNumber(actual, expr) {
 }
 
 /**
- * 日期比较。record.published 形如 "2013-02-16T18:20:25+09:00"，取前 10 位比较，
- * 这样 "2023"、"2023-05"、"2023-05-11" 都能按前缀匹配。
- *   date:2023            → 落在 2023 年内
- *   date:2023-05         → 落在 2023 年 5 月
- *   date:>2023-01-01     → 晚于该日
- *   date:2020..2022      → 闭区间
+ * `date:` 的后端翻译。
+ *
+ * 用户写的语法一个字都不变（`date:2023`、`date:>2023-01-01`、`date:2020..2022`），
+ * 但**在编译阶段**就把表达式翻译成一段毫秒区间 `[low, high)`；求值时每条记录只剩
+ * 两次数值比较。放在求值阶段做的话，62 万条 × 每次搜索都要重新正则一遍，纯浪费。
+ *
+ * 四种写法最终都归约成同一个区间：
+ *   date:2023          → [2023-01-01 00:00, 2024-01-01 00:00)   JST
+ *   date:>=2023-01-01  → [下界, +∞)        date:>2023-01-01  → [次日零点, +∞)
+ *   date:<2023-01-01   → (-∞, 下界)        date:<=2023-01-01 → (-∞, 次日零点)
+ *   date:2020..2022    → [2020 年初, 2023 年初)（闭区间，两端都可省略）
+ *
+ * 时区固定 **+09:00**：pixiv 的发布时间就是日本时间，`date:2023` 指日本时间的 2023 年，
+ * 和界面上显示的日期一致。用 UTC 会让年初/月末那几小时算错地方。
  */
-function matchDate(published, expr) {
-  const text = String(published ?? '').slice(0, 10);
-  if (!text) return false;
+const JST_OFFSET_MS = 9 * 3600_000;
 
-  const raw = String(expr).trim();
+/** +09:00 下「某个日历日的零点」对应的 UTC 毫秒。 */
+function jstStart(year, month = 1, day = 1) {
+  return Date.UTC(year, month - 1, day) - JST_OFFSET_MS;
+}
+
+/**
+ * `2023` / `2023-05` / `2023-05-11` → `{ start, end }`（end 是**开区间**边界）。
+ * 格式不对返回 null —— 调用方据此判定「这个表达式匹配不到任何东西」。
+ */
+function dateBoundOf(text) {
+  const match = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(text);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = match[2] === undefined ? null : Number(match[2]);
+  const day = match[3] === undefined ? null : Number(match[3]);
+
+  if (month === null) return { start: jstStart(year), end: jstStart(year + 1) };
+  if (month < 1 || month > 12) return null;
+  if (day === null) {
+    return {
+      start: jstStart(year, month),
+      end: month === 12 ? jstStart(year + 1) : jstStart(year, month + 1),
+    };
+  }
+  if (day < 1 || day > 31) return null;
+  const start = jstStart(year, month, day);
+  return { start, end: start + 86400_000 };
+}
+
+/** `date:` 的表达式 → `{ low, high }`（毫秒，开区间）。看不懂返回 null。 */
+function parseDateRange(expr) {
+  const raw = String(expr ?? '').trim();
+  if (!raw) return null;
 
   // 区间：a..b（任意一端可省略）
   if (raw.includes('..')) {
-    const [from, to] = raw.split('..').map((s) => s.trim());
-    if (from && text < from) return false;
-    if (to && text > to) return false;
-    return Boolean(from || to);
+    const [from, to] = raw.split('..').map((part) => part.trim());
+    if (!from && !to) return null;
+    const low = from ? dateBoundOf(from) : null;
+    const high = to ? dateBoundOf(to) : null;
+    if (from && !low) return null;
+    if (to && !high) return null;
+    return { low: low ? low.start : -Infinity, high: high ? high.end : Infinity };
   }
 
   // 比较：>=2023-01-01 / <2020
-  const cmp = /^(>=|<=|>|<)(\d{4}(?:-\d{2}(?:-\d{2})?)?)$/.exec(raw);
+  const cmp = /^(>=|<=|>|<)(.+)$/.exec(raw);
   if (cmp) {
-    const [, op, value] = cmp;
-    const left = text.slice(0, value.length);
-    switch (op) {
+    const bound = dateBoundOf(cmp[2].trim());
+    if (!bound) return null;
+    switch (cmp[1]) {
       case '>':
-        return left > value;
+        return { low: bound.end, high: Infinity };
       case '>=':
-        return left >= value;
+        return { low: bound.start, high: Infinity };
       case '<':
-        return left < value;
+        return { low: -Infinity, high: bound.start };
       case '<=':
-        return left <= value;
+        return { low: -Infinity, high: bound.end };
       default:
-        return false;
+        return null;
     }
   }
 
   // 前缀：2023 / 2023-05 / 2023-05-11
-  if (/^\d{4}(-\d{2}(-\d{2})?)?$/.test(raw)) return text.startsWith(raw);
+  const bound = dateBoundOf(raw);
+  return bound ? { low: bound.start, high: bound.end } : null;
+}
 
-  return false;
+/** 求值阶段只剩这一句：毫秒落没落在区间里。 */
+function matchDate(published, range) {
+  if (!range) return false;
+  const ms = Number(published);
+  if (!Number.isFinite(ms)) return false;
+  return ms >= range.low && ms < range.high;
 }
 
 /**
@@ -457,9 +511,6 @@ function matchField(key, value, record, ctx) {
 
     case 'ratio':
       return matchRatio(record, value);
-
-    case 'date':
-      return matchDate(record.published, value);
 
     case 'tag': {
       // 只查标签：作品标签 + 收藏标签，子串包含、不区分大小写。
@@ -569,6 +620,8 @@ function matchWord(node, record, ctx) {
 
   // 字段语法：key / value 在解析阶段就拆好了，这里不再 slice
   if (node.field) {
+    // date: 的毫秒区间在编译阶段就算好了（见 parseDateRange），这里直接比数值
+    if (node.field === 'date') return matchDate(record.published, node.dateRange);
     const handled = matchField(node.field, node.arg, record, ctx);
     if (handled !== null) return handled;
   }

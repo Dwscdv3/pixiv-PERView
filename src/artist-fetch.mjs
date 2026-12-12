@@ -68,7 +68,7 @@ function countIds(ids) {
  * @param artistId    作者 uid
  * @param mode        'full' | 'incremental'
  * @param knownPids   增量时已知的作品号（Set）
- * @param normalize   由调用方注入 (raw, kind, firstSeen) → 记录，避免这里依赖具体字段映射
+ * @param normalize   由调用方注入 (raw, kind) → 记录，避免这里依赖具体字段映射
  * @param onProgress  每批完成时回调 { done, total, got }
  * @param shouldStop  返回 true 时抛 ArtistFetchStop，调用方据此丢弃
  * @returns {Promise<{ records: object[], mode, total, skippedKnown }>}
@@ -79,7 +79,6 @@ export async function fetchArtistWorks(client, options) {
     mode = 'full',
     knownPids = new Set(),
     normalize,
-    firstSeen = '',
     onProgress,
     shouldStop,
   } = options;
@@ -106,7 +105,7 @@ export async function fetchArtistWorks(client, options) {
       const slice = ids.slice(start, start + BATCH_SIZE);
       const details = await client.fetchUserWorkDetails(artistId, kind, slice);
       for (const raw of details) {
-        const record = normalize(raw, kind, firstSeen);
+        const record = normalize(raw, kind);
         if (!record || seen.has(record.pid)) continue;
         seen.add(record.pid);
         records.push(record);

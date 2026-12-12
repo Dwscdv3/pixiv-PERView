@@ -37,6 +37,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -80,9 +81,40 @@ namespace PERView
     {
         private const string HandshakePrefix = "[launch] url=";
         private const string BrowserPrefix = "[launch] browser=";
+        private const string MaximizePrefix = "[launch] maximize=";
+        private const string OpeningPrefix = "[launch] opening=app";
         private const string ByeLine = "[launch] bye";
         private const int MaxLogLines = 2000;
         private const int ShutdownTimeoutSeconds = 30;
+
+        // ── Win32：把应用窗口最大化 ────────────────────────────
+        // Chromium 的 --start-maximized 对 --app 窗口无效（2026-12-09 实测，传了也白传），
+        // 只能在窗口出来之后自己调 ShowWindow。识别方式按标题：
+        //   类名 Chrome_WidgetWin_1（Chromium 的顶层窗口都是这个类）+ 标题以「色廊」开头。
+        // 已经最大化的跳过，免得把用户自己缩小的窗口又强行弹大。
+        private const int SW_MAXIMIZE = 3;
+        private const string AppWindowClass = "Chrome_WidgetWin_1";
+        private const string AppWindowTitle = "色廊";
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         private readonly string baseDir;
         private readonly string logPath;
@@ -111,6 +143,13 @@ namespace PERView
         private string url;
         // 打开方式跟 node 保持一致：启动时和配置改动时都会收到 [launch] browser= 这行
         private string browserMode = "edge-app";
+        // 应用窗口要不要最大化：同样靠 [launch] maximize= 这行同步，默认跟 config 的默认值一致
+        private bool maximizeWindow = true;
+        // 等窗口出现的轮询（窗口不是 spawn 完就有，浏览器建顶层窗口要几百毫秒）。
+        // 必须是 WinForms 的 Timer：要在 UI 线程的消息循环里跑，System.Threading.Timer 会在
+        // 自己的线程上回调，那个线程没有消息泵，Tick 根本不会来。
+        private System.Windows.Forms.Timer maximizeTimer;
+        private int maximizeTries;
         private bool stopping;
         // 点了「重启」：等 node 退干净再拉起一个新的，别和「退出」混在一起
         private bool restartPending;
@@ -263,6 +302,23 @@ namespace PERView
                 return;
             }
 
+            if (line.StartsWith(MaximizePrefix, StringComparison.Ordinal))
+            {
+                // 只认 0 / 1 两种写法，别的（空串、乱码）当没收到，保持原值
+                var flag = line.Substring(MaximizePrefix.Length).Trim();
+                if (flag == "0") maximizeWindow = false;
+                else if (flag == "1") maximizeWindow = true;
+                return;
+            }
+
+            if (line.StartsWith(OpeningPrefix, StringComparison.Ordinal))
+            {
+                // node 正要 spawn 浏览器。状态行（browser / maximize）都在这行之前发完了，
+                // 所以这时候 maximizeWindow 已经是配置里的真值，不用怕用错默认值。
+                Post(ScheduleMaximizeAppWindow);
+                return;
+            }
+
             if (!ready && line.StartsWith(HandshakePrefix, StringComparison.Ordinal))
             {
                 url = line.Substring(HandshakePrefix.Length).Trim();
@@ -328,6 +384,67 @@ namespace PERView
         }
 
         /// <summary>
+        /// 找一次「色廊」的应用窗口并最大化。返回 true 表示这轮可以收工了 ——
+        /// 要么刚最大化完，要么它本来就是最大化的（用户自己缩小后不该被强行放大）。
+        /// </summary>
+        private bool MaximizeAppWindowOnce()
+        {
+            var done = false;
+            EnumWindows(
+                (hWnd, lParam) =>
+                {
+                    if (!IsWindowVisible(hWnd)) return true;
+
+                    var cls = new StringBuilder(64);
+                    if (GetClassName(hWnd, cls, cls.Capacity) == 0) return true;
+                    if (cls.ToString() != AppWindowClass) return true;
+
+                    var title = new StringBuilder(256);
+                    if (GetWindowText(hWnd, title, title.Capacity) == 0) return true;
+                    if (!title.ToString().StartsWith(AppWindowTitle, StringComparison.Ordinal)) return true;
+
+                    if (!IsZoomed(hWnd))
+                    {
+                        ShowWindow(hWnd, SW_MAXIMIZE);
+                        AppendLog("[launcher] 应用窗口已最大化（" + title + "）");
+                    }
+                    done = true;
+                    return false; // 目标找到了，不用继续枚举
+                },
+                IntPtr.Zero);
+            return done;
+        }
+
+        /// <summary>
+        /// 安排一次「把应用窗口最大化」：窗口不是 Process.Start 完就有的，浏览器建顶层窗口要几百
+        /// 毫秒，所以每 250ms 试一次，最多 10 秒。重复调用只是重新计时，不会叠出多个轮询。
+        /// 必须在 UI 线程上调（Timer 依赖消息循环）。
+        /// </summary>
+        private void ScheduleMaximizeAppWindow()
+        {
+            if (!maximizeWindow) return;
+            if (browserMode != "edge-app" && browserMode != "chrome-app") return;
+
+            if (maximizeTimer == null)
+            {
+                maximizeTimer = new System.Windows.Forms.Timer { Interval = 250 };
+                maximizeTimer.Tick += (s, e) =>
+                {
+                    maximizeTries++;
+                    if (MaximizeAppWindowOnce()) maximizeTimer.Stop();
+                    else if (maximizeTries >= 40)
+                    {
+                        maximizeTimer.Stop();
+                        // 认不出来就记一笔：标题或类名跟预期不一样时，这行是唯一线索
+                        AppendLog("[launcher] 10 秒内没等到应用窗口，窗口未最大化");
+                    }
+                };
+            }
+            maximizeTries = 0;
+            maximizeTimer.Start();
+        }
+
+        /// <summary>
         /// 「打开前端」和双击托盘走同一套逻辑：按 launch.browser 决定用应用窗口还是默认浏览器，
         /// 与启动时 node 的打开方式保持一致。找不到对应浏览器时退回默认浏览器。
         /// </summary>
@@ -342,9 +459,14 @@ namespace PERView
                     var exe = browserMode == "chrome-app" ? FindChrome() : FindEdge();
                     if (exe != null)
                     {
+                        // 参数与 server/server.mjs 的 buildAppArgs 一一对应（顺序也一样），
+                        // 一边改了另一边要跟着改：启动时由 node 打开、托盘这里有一份自己的拼法。
+                        // 别加 --start-maximized：Chromium 对 --app 窗口直接忽略，最大化靠下面的
+                        // ScheduleMaximizeAppWindow。
                         var psi = new ProcessStartInfo(exe, "--app=" + url + " --window-size=1500,950");
                         psi.UseShellExecute = false;
                         Process.Start(psi);
+                        ScheduleMaximizeAppWindow();
                         return;
                     }
                     AppendLog("[launcher] 没找到 " + (browserMode == "chrome-app" ? "Chrome" : "Edge") + "，改用默认浏览器");

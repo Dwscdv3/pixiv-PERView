@@ -10,19 +10,19 @@
 const SETTINGS_KEY = 'pixiv-viewer-settings.v2';
 
 const DEFAULT_SETTINGS = {
-  sort: 'asc',
-  ratio: 'auto', // auto | 32:45 (= 640×900) | 3:4 | 1:1 | 4:3 | 16:9
-  cardWidth: 210,
-  showOwnTags: false,
+  sort: 'desc',
+  ratio: '3:4', // auto | 32:45 (= 640×900) | 3:4 | 1:1 | 4:3 | 16:9
+  cardWidth: 260,
+  showOwnTags: true,
   showTags: false,
   // 封面上的 5 颗星。开启时评分标签不再占用卡片的标签位，改用星星表达
   showRating: true,
   autoDownload: true,
-  overlayInfo: false, // 标题 / 作者 / 标签叠在图片上，而不是图片外
+  overlayInfo: true, // 标题 / 作者 / 标签叠在图片上，而不是图片外
   tagIncludeWork: false, // 标签面板是否把作品本身的标签也算进来
   onlyGroups: false, // 标签面板是否只列标签组
   tagSettingsOpen: false, // 标签面板的设置项（含作品标签 / 只看标签组 / 隐藏流行度）是否展开
-  hidePopularTags: false, // 隐藏 100users入り、1000users入り 这类流行度标签
+  hidePopularTags: true, // 隐藏 100users入り、1000users入り 这类流行度标签
   // 作品标签的显示门槛：出现次数少于它的作品标签不再列出。
   // 只作用于「来自作品的标签」——自己打的收藏标签和标签组里的成员一律保留。
   // 0 = 不过滤。作品标签的分布极度长尾，35 万条作品时 12.3 万个标签里有 78% 只出现过 1–4 次，
@@ -35,9 +35,9 @@ const DEFAULT_SETTINGS = {
   defaultFilter: '-is:lost', // 默认只藏「失效且没有图」的；失效但图还在的照常显示
   filterEnabled: true, // 默认过滤器的总开关：关掉后条件保留但不参与查询
   filterOpen: false, // 默认过滤器输入框是否展开（纯 UI 状态，不影响过滤是否生效）
-  leftOpen: false,
-  rightOpen: false,
-  transMode: 'orig', // 详情面板简介显示哪一版：orig | trans | both（标题固定对照，不受影响）
+  leftOpen: true,
+  rightOpen: true,
+  transMode: 'both', // 详情面板简介显示哪一版：orig | trans | both（标题固定对照，不受影响）
   // 侧栏筛选的默认值：空数组 = 没存过（等于全选）。只存这两个维度，
   // 作者 / 标签 / 搜索是一次性的，跟着存只会在下次打开时把人锁在某个作者里。
   filterSources: [],
@@ -46,7 +46,7 @@ const DEFAULT_SETTINGS = {
   // 只有钉住（settings.filterFollowed）才跨会话记住，临时切换和来源 / 类型一样不保留。
   filterFollowed: false,
   followedOnly: false, // 顶栏那颗「只看关注」的当前状态：网格与左栏一起收窄到关注作者
-  authorSort: 'count', // 作者面板排序：count（收藏数）| score（按评分分组）
+  authorSort: 'score', // 作者面板排序：count（收藏数）| score（按评分分组）
 };
 
 /** 老版本把默认过滤器存成 -is:unavailable；现在只藏「失效且没有图」的，跟着升级一次。 */
@@ -221,6 +221,9 @@ const FILTER_TYPES = [
 const state = {
   sources: [],
   followsTotal: 0, // 当前账号关注了多少位作者（/api/state 的 artists.followed）
+  // 全部作品池的后台载入进度（/api/state 的 pool）。
+  // loading 为 true 时，界面上的条数只是「已载入的那一部分」，顶栏要如实说明。
+  pool: null,
   // 来源是二选一（可都不选 = 不限），类型可多选；都不选时这一维不限制。
   // 类型默认全选，读起来就是「什么都没筛」。
   filters: {
@@ -345,6 +348,7 @@ for (const id of [
   'dlSummary', 'dlBarDone', 'dlBarMiss', 'dlScope', 'dlQueueRows', 'dlQueueStats', 'dlMedia', 'dlMediaTotal',
   'dlAll', 'dlFirst', 'dlDesc', 'dlDescMeta', 'dlDescBar', 'dlDescFill', 'dlClear', 'dlVerify', 'dlSources', 'dlFails',
   'dlBackfill', 'dlCompressAll', 'dlCovers', 'dlThumbs', 'dlAvatars', 'dlOrigSizes', 'dlOrigSizesWrap', 'dlMaintStatus', 'dlMaintActions', 'dlMaintStop',
+  'dlRebuildIndex',
   'dlVerifyStatus',
   'dlEncodeRows', 'dlEncodeStats', 'dlEncodeActions', 'dlEncodeStop',
   'dlUgoiraAll',
@@ -359,6 +363,7 @@ for (const id of [
   'bmSave', 'bmCancel', 'bmStatus', 'bmRemove',
   'bmPick', 'bmPickClose', 'bmPickLead', 'bmPickList', 'bmPickStatus',
   'toast',
+  'vacuumMask', 'vacuumSub',
   'accountMenu', 'btnAccount', 'accountName', 'accountAvatar', 'accountPop',
 ]) {
   els[id] = document.getElementById(id);
@@ -1393,12 +1398,16 @@ function saveFilterDefault() {
  * 顶栏「存为默认」的大头针。
  *
  * 2026-12-08 从星号换成针：星在这套界面里是评分，含义打架；「把筛选钉住」用针更直白。
+ * 2026-12-09 换成斜插姿态并左右镜像：原来直立的版本太板正。路径是 Material 的 push_pin，
+ * 先缩到 16 格里（scale .62，绕 12,12 这个原图中心），再旋转 -35°；
+ * **镜像写在旋转左边**（transform 从右往左作用），所以是「斜起来的针再整体左右翻」，不是「翻完再斜」。
  * 已钉住用实心、未钉住用描边 —— **形状本身能区分**，别只靠颜色。
  */
 const PIN_PATH =
-  'M5.6 2h4.8l.9 3.3h.7v1.6H4V5.3h.7zM7.2 6.9h1.6v6.3h.9L8 14.8l-1.7-1.6h.9z';
-const ICON_PIN = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="${PIN_PATH}"/></svg>`;
-const ICON_PIN_OFF = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" d="${PIN_PATH}"/></svg>`;
+  'M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z';
+const PIN_SHAPE = `<g transform="translate(8 8) scale(-1 1) rotate(-35) scale(.62) translate(-12 -12)"><path d="${PIN_PATH}"/></g>`;
+const ICON_PIN = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="currentColor">${PIN_SHAPE}</svg>`;
+const ICON_PIN_OFF = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round">${PIN_SHAPE}</svg>`;
 
 /**
  * 顶栏的「只看关注」（2026-12-08 从作者面板挪上来）。
@@ -3170,6 +3179,15 @@ async function loadGridPage(page) {
     const data = await api(buildQuery(page * PAGE_SIZE));
     if (seq !== gridLoadSeq) return; // 期间换了筛选，这一页作废
     state.total = data.total;
+    // 网格响应里也带着池子进度：轮询万一没跑起来，顶栏那句「正在载入」也不会丢
+    if (data.poolLoading !== undefined) {
+      state.pool = {
+        loading: Boolean(data.poolLoading),
+        loaded: data.poolLoaded ?? state.pool?.loaded ?? 0,
+        total: data.poolTotal ?? state.pool?.total ?? 0,
+        error: state.pool?.error ?? '',
+      };
+    }
     for (const [k, item] of data.items.entries()) item._idx = page * PAGE_SIZE + k;
     state.pages.set(page, data.items);
     updateCounter();
@@ -3208,9 +3226,62 @@ async function loadPage(reset) {
   await loadGridPage(0);
 }
 
+/** 把条数写成「12.3 万」这种一眼能读的样子。 */
+function fmtCount10k(value) {
+  const n = Number(value) || 0;
+  return n >= 10000 ? `${(n / 10000).toFixed(1)} 万` : String(n);
+}
+
 function updateCounter() {
+  // 池子在后台灌的时候，当前这个数只是「已载入的那部分」——
+  // 必须说清楚，否则会让人以为作品丢了。
+  const pool = state.pool;
+  if (pool?.loading) {
+    els.counter.textContent =
+      pool.total > 0
+        ? `正在载入 ${fmtCount10k(pool.loaded)} / ${fmtCount10k(pool.total)}`
+        : `正在载入 ${fmtCount10k(pool.loaded)} 条`;
+    return;
+  }
   // 只留当前筛选下的总数。「已加载 / 总数」在滚动时一路往上跳，看着比信息本身更吵。
   els.counter.textContent = state.total > 0 ? `共 ${state.total} 项` : '—';
+}
+
+/**
+ * 盯着「全部作品池」的后台载入。
+ *
+ * 窗口是先开出来的，池子那六十万条还在后面灌 —— 这段时间里界面只有收藏可看。
+ * 每秒问一次 /api/state，载完就重拉一次网格并把筛选计数刷掉。
+ */
+let poolWatchTimer = null;
+
+function watchPoolLoad(pool) {
+  state.pool = pool ?? null;
+  updateCounter();
+  if (!pool?.loading) return;
+  if (poolWatchTimer) return;
+
+  poolWatchTimer = setInterval(async () => {
+    try {
+      const data = await api('/api/state');
+      state.pool = data.pool ?? null;
+      updateCounter();
+      if (data.pool?.loading) return;
+
+      clearInterval(poolWatchTimer);
+      poolWatchTimer = null;
+      if (data.pool?.error) {
+        toast(`全部作品载入失败：${data.pool.error}`, 'err');
+      } else {
+        toast(`全部作品已载入（${fmtCount10k(data.pool?.loaded)} 条）`, 'ok');
+        // 池子进来之后，网格和右栏那几个数都变了口径，重拉一次
+        reloadAll();
+        void refreshScopeStats(true);
+      }
+    } catch {
+      // 本地服务重启中之类：下一轮再问
+    }
+  }, 1000);
 }
 
 function reloadAll() {
@@ -4492,6 +4563,16 @@ let lastMediaStats = null;
 const TRASH_ICON =
   '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M6.2 1.5h3.6l.6 1.3H13v1.4H3V2.8h2.6l.6-1.3zM4.2 4.8h7.6l-.5 8.3a1.2 1.2 0 0 1-1.2 1.1H5.9a1.2 1.2 0 0 1-1.2-1.1l-.5-8.3zM6.4 6.3v6.2h1V6.3h-1zm2.2 0v6.2h1V6.3h-1z"/></svg>';
 
+/**
+ * 数据库行尾那枚「整理」图标：两条向内收的箭头（`><`），表示把散在空闲页里的东西挤到一起。
+ * 不用垃圾桶 —— 它不删任何数据。
+ *
+ * 2026-12-09 从「上下↕」换成「左右↔」：横向箭头在 13px 下更像「压紧」，也不容易和排序箭头混。
+ * 两个箭头顶端留 0.6 的缝（7.7 / 8.3）：真让顶尖相接，缩到 13px 会糊成一个实心菱形。
+ */
+const VACUUM_ICON =
+  '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M1.4 7.2h2.6V5.4L7.7 8l-3.7 2.6V8.8H1.4zM14.6 7.2h-2.6V5.4L8.3 8l3.7 2.6V8.8h2.6z"/></svg>';
+
 async function refreshMediaStats(force = false) {
   if (!force && Date.now() - mediaStatsAt < 30000) return;
   mediaStatsAt = Date.now();
@@ -4584,12 +4665,34 @@ async function refreshMediaStats(force = false) {
     const cleanedAnimated = animated.cleanedOriginals ?? { files: 0, bytes: 0 };
     const cleanedStillEst = Number(cleanedStill.estimatedPages) > 0;
     const cleanedAnimatedEst = Number(cleanedAnimated.estimatedFiles) > 0;
+    /* 数据库行的 tooltip。预估回收量来自服务端扫 dbstat 算的真实内容体积 ——
+     * 比「空闲页数」准得多：删掉的行常常只让页半空，整页进 freelist 的只是少数。
+     * 估算不可用（老后端 / 没编 DBSTAT）时退回原来的空闲页说法。 */
+    const dbEstKnown = typeof db.estimatedReclaim === 'number';
+    const dbReclaimHint = dbEstKnown
+      ? Number(db.estimatedReclaim) > 0
+        ? `；VACUUM 预计回收约 ${formatBytes(db.estimatedReclaim)}（重建后约 ${formatBytes(db.estimatedAfter)}）`
+        : '；VACUUM 现在回收不到东西'
+      : db.freePages
+        ? '，VACUUM 能把这些空页还回来'
+        : '，VACUUM 现在回收不到东西';
     const dbTitle =
       `data/PERView.db（含 WAL / SHM 三个文件）` +
-      (db.pages
-        ? `；共 ${db.pages} 页，空闲页 ${db.freePages ?? 0}` +
-          (db.freePages ? '，VACUUM 能把这些空页还回来' : '，VACUUM 现在回收不到东西')
-        : '');
+      (db.pages ? `；共 ${db.pages} 页，空闲页 ${db.freePages ?? 0}` : '') +
+      (db.pages ? dbReclaimHint : '');
+
+    /* 数据库行尾那枚「整理」按钮。判据是**预计回收量**而不是空闲页数：
+     * 删掉的行往往只让页半空，整页进 freelist 的只是一小部分，光看 freelist
+     * 会把「能省 60 MB」误判成「没东西可收」。
+     * 预计省不出 1 MB 就压暗 —— 重写一遍整个库要占满主线程好几秒，不值。 */
+    const dbReclaim = Number(db.estimatedReclaim) || 0;
+    const dbVacuumEnabled = dbReclaim >= 1024 * 1024;
+    const dbVacuumBtn =
+      `<button class="dl-media-vacuum" data-vacuum="1" title="${
+        dbVacuumEnabled
+          ? `重写整个库以回收空闲页，预计能省出约 ${formatBytes(dbReclaim)}；期间界面会停住几秒`
+          : '没有值得回收的空间（不足 1 MB），VACUUM 只会白重写一遍'
+      }"${dbVacuumEnabled ? '' : ' disabled'}>${VACUUM_ICON}</button>`;
 
     const lines = [
       bar,
@@ -4627,18 +4730,6 @@ async function refreshMediaStats(force = false) {
           still.ratio === null || still.ratio === undefined
             ? ''
             : `压缩后占原图的 ${(still.ratio * 100).toFixed(1)}%，基于 ${still.ratioPages ?? 0} 页记录下来的原图大小`,
-      }),
-      row({
-        name: '低质量旧版本',
-        files: num(redundantFiles),
-        size: formatBytes(redundantBytes),
-        dim: redundantFiles === 0,
-        act: clean(
-          'cleanup-low-quality',
-          '每个页面/封面只保留最高质量的主图与缩略图，删除更低版本；不会删唯一一份',
-          redundantFiles > 0,
-        ),
-        title: '同一页同时有多档质量时只有最高档会被显示；这里是可清理的旧档（主图 + 封面 + 缩略图）',
       }),
       sub('动图', true),
       row({
@@ -4699,16 +4790,35 @@ async function refreshMediaStats(force = false) {
         files: db.files ? num(db.files) : '',
         size: formatBytes(db.bytes ?? 0),
         color: 'var(--seg-db)',
+        act: dbVacuumBtn,
         title: dbTitle,
       }),
     ];
 
+    /* 可清理项：这些都不是「现存在用的占用」，所以不进堆叠条、也不带色点，单独一节。
+     * 2026-12-09 「低质量旧版本」从「插画·漫画」那组搬过来 —— 同一页有多档质量时只有最高档
+     * 会被显示，旧档留着纯属占地方，性质跟「未收藏的作品」一样，放在占用统计里会把那组撑虚。
+     * 顺序：先「旧档」（同一件作品内部的冗余），再「未收藏」（整件作品）。 */
+    const cleanupRows = [
+      row({
+        name: '低质量旧版本',
+        files: num(redundantFiles),
+        size: formatBytes(redundantBytes),
+        dim: redundantFiles === 0,
+        act: clean(
+          'cleanup-low-quality',
+          '每个页面/封面只保留最高质量的主图与缩略图，删除更低版本；不会删唯一一份',
+          redundantFiles > 0,
+        ),
+        title: '同一页同时有多档质量时只有最高档会被显示；这里是可清理的旧档（主图 + 封面 + 缩略图）',
+      }),
+    ];
+
     /* 未收藏作品：抓作者带回来、后来没收藏的那些，整件作品的本地文件都可以清掉。
-     * 它是上面几行的子集，所以不进堆叠条、也不带色点，单独成「可清理项」一节。 */
+     * 它是上面几行的子集，所以不进堆叠条、也不带色点，跟旧档同一节。 */
     const orphan = stats.unbookmarked;
     if (orphan) {
-      lines.push(
-        sub('可清理项', true),
+      cleanupRows.push(
         row({
           name: '未收藏的作品',
           // files 是后加的字段：老后端没这个值就先留空，别在格子里写个 0
@@ -4723,6 +4833,8 @@ async function refreshMediaStats(force = false) {
         }),
       );
     }
+
+    if (cleanupRows.length) lines.push(sub('可清理项', true), ...cleanupRows);
 
     els.dlMedia.innerHTML = lines.join('');
 
@@ -4812,6 +4924,7 @@ const MAINT_LABELS = {
   'cleanup-ugoira': '清理动图包',
   'cleanup-unbookmarked': '清理未收藏',
   'backfill-orig-sizes': '补原图大小',
+  'rebuild-index': '重建媒体索引',
 };
 
 /**
@@ -4856,6 +4969,7 @@ function renderMaintPanel(job) {
   els.dlThumbs.disabled = busy;
   if (els.dlAvatars) els.dlAvatars.disabled = busy;
   els.dlOrigSizes.disabled = busy;
+  if (els.dlRebuildIndex) els.dlRebuildIndex.disabled = busy;
   // 别的维护任务在跑时也保留这一颗的上次进度，不要被它们的进度覆盖掉
   if (job.kind === 'backfill-orig-sizes') lastOrigSizesJob = job;
   updateOrigSizesTitle();
@@ -5690,6 +5804,7 @@ const MAINT_ENDPOINTS = {
   'cleanup-ugoira': '/api/media/cleanup-ugoira',
   'cleanup-unbookmarked': '/api/media/cleanup-unbookmarked',
   'backfill-orig-sizes': '/api/media/backfill-orig-sizes',
+  'rebuild-index': '/api/media/rebuild-index',
 };
 
 const MAINT_CONFIRMS = {
@@ -5706,6 +5821,12 @@ const MAINT_CONFIRMS = {
   'cleanup-ugoira': '将删除所有「已经有视频」的动图 zip（视频保留，作品照样能看），无法撤销。确定继续？',
   'backfill-orig-sizes':
     '去 pixiv 逐页问「这张原图多大」？只发 HEAD 请求、不下载正文，按图片限速的节奏走，两万多页要跑很久。\n随时可以停，量到的会写进库，下次再点接着量剩下的。',
+  'rebuild-index':
+    '扫一遍 images/ 和 images/orig/，以磁盘为准校正媒体索引：\n' +
+    '· 文件被手动删掉的条目会被清掉；\n' +
+    '· 手动放进来的图片会被登记（压缩版按文件名认质量）；\n' +
+    '· 动图的编码参数（crf / 帧数 / 时长）和其他磁盘上看不出来的信息会原样保留。\n' +
+    '不会删除任何图片文件。启动时已经不再自动扫，所以只在需要时点。确定继续？',
 };
 
 /** 清理未收藏是唯一一个「按作品整个删」的动作，确认框里得把件数和体积说清楚。 */
@@ -5760,14 +5881,69 @@ els.dlCovers.addEventListener('click', () => void startMaintenance('covers'));
 els.dlThumbs.addEventListener('click', () => void startMaintenance('thumbs'));
 els.dlAvatars?.addEventListener('click', () => void startMaintenance('avatars'));
 els.dlOrigSizes.addEventListener('click', () => void startMaintenance('backfill-orig-sizes'));
+els.dlRebuildIndex?.addEventListener('click', () => void startMaintenance('rebuild-index'));
 
 // 存储空间每行那枚清除按钮：动作写在按钮自己的 data-clean 上，
 // 行会随统计重画，所以用委托而不是逐颗绑
 els.dlMedia.addEventListener('click', (event) => {
+  if (event.target.closest('.dl-media-vacuum')) {
+    const btn = event.target.closest('.dl-media-vacuum');
+    if (btn.disabled) return;
+    void runVacuum();
+    return;
+  }
   const btn = event.target.closest('.dl-media-clean');
   if (!btn || btn.disabled) return;
   void startMaintenance(btn.dataset.clean);
 });
+
+/**
+ * 整理数据库：VACUUM 把整个库重写一遍，回收删东西留下的空闲页。
+ *
+ * 服务端这一步是**同步**的（node:sqlite 只有同步 API），190 MB 的库实测 2.5 秒，
+ * 这期间连轮询请求都排不上队。所以：
+ *   - 先把全屏遮挡铺上再发请求，别让人对着一个假死的界面乱点；
+ *   - 轮询停掉（startPolling 之前的状态要记住，结束后原样恢复），
+ *     否则每秒一发的 pollQueue 会堆一堆注定超时的请求；
+ *   - 请求回来无论成败都撤遮挡，不把用户困在里面。
+ */
+async function runVacuum() {
+  const mask = els.vacuumMask;
+  if (!mask || !mask.hidden) return; // 已经在跑
+
+  const wasPolling = Boolean(pollTimer);
+  stopPolling();
+
+  // 遮罩上的副标题：把「预计省多少」提前说出来，等待才不显得莫名其妙
+  const est = Number(lastMediaStats?.database?.estimatedReclaim) || 0;
+  els.vacuumSub.textContent = est > 0
+    ? `重写整个库以回收空闲页，预计省出约 ${formatBytes(est)}；期间界面会停住几秒`
+    : '重写整个库以回收空闲页，期间界面会停住几秒';
+  mask.hidden = false;
+
+  try {
+    const res = await postJson('/api/media/vacuum', {});
+    const saved = Number(res?.reclaimed) || 0;
+    const secs = ((Number(res?.ms) || 0) / 1000).toFixed(1);
+    toast(
+      saved > 0
+        ? `数据库已整理：${formatBytes(res.beforeBytes)} → ${formatBytes(res.afterBytes)}，` +
+            `省出 ${formatBytes(saved)}（${secs} 秒）`
+        : `数据库已整理，没有可回收的空间（${secs} 秒）`,
+    );
+    // WAL 没截断说明有别的东西压着读事务，磁盘要等下次重启才真的变小
+    if (res?.walTruncated === false) {
+      toast('WAL 被占用，磁盘空间下次启动时才会真正释放', 'warn');
+    }
+    mediaStatsAt = 0;
+    await refreshMediaStats(true);
+  } catch (err) {
+    toast(err.message, 'warn');
+  } finally {
+    mask.hidden = true;
+    if (wasPolling) startPolling();
+  }
+}
 
 els.dlMaintStop.addEventListener('click', async () => {
   // 补齐原图跑在下载队列里，其余三种在媒体任务里；两个都发，谁在跑谁停
@@ -9027,6 +9203,9 @@ document.addEventListener('click', (event) => {
 async function loadState() {
   const data = await api('/api/state');
   state.sources = data.sources;
+
+  // 全部作品池可能还在后台灌：先把进度记下来，载完会自动重拉
+  watchPoolLoad(data.pool);
 
   const params = new URLSearchParams(location.search);
 

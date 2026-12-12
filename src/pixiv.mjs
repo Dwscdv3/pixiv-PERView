@@ -28,6 +28,8 @@
  */
 import { httpsGetWithRetry, httpsRequestWithRetry } from './http.mjs';
 import { htmlToText } from './html-text.mjs';
+import { internString } from './intern.mjs';
+import { publishedMsOf } from './time.mjs';
 
 const ORIGIN = 'https://www.pixiv.net';
 
@@ -579,6 +581,8 @@ function extractTags(raw) {
       if (tag && typeof tag === 'object') return tag.tag ?? tag.name ?? '';
       return String(tag ?? '');
     })
+    // 进字符串池：同一个标签在堆上只留一份（见 intern.mjs）。值不变，只是复用了实例
+    .map(internString)
     .filter((tag) => tag !== '');
 }
 
@@ -615,7 +619,7 @@ function bookmarkId(bookmark) {
  *   · 标题在 title 而非 illustTitle，日期在 createDate 而非 uploadDate
  * 所以这里统一按收藏接口的真实形状取值，只保留稳定字段。
  */
-export function normalizeIllust(raw, bookmark, firstSeen) {
+export function normalizeIllust(raw, bookmark) {
   const pid = String(raw.id ?? raw.illustId ?? bookmark?.id ?? '');
   if (!pid) return null;
 
@@ -629,7 +633,8 @@ export function normalizeIllust(raw, bookmark, firstSeen) {
     description: htmlToText(raw.description),
     author: raw.userName ?? '',
     author_id: String(raw.userId ?? ''),
-    published: raw.createDate ?? raw.uploadDate ?? '',
+    // 统一成 UTC 毫秒；接口没给日期时留 undefined，读出来就是「没有日期」
+    published: publishedMsOf(raw.createDate ?? raw.uploadDate),
     pages: raw.pageCount ?? '',
     width: raw.width ?? '',
     height: raw.height ?? '',
@@ -638,8 +643,6 @@ export function normalizeIllust(raw, bookmark, firstSeen) {
     ai_type: raw.aiType ?? '',
     private_bookmark: bookmark?.private === true ? 'yes' : 'no',
     status: isUnavailable(raw) ? 'unavailable' : '',
-    first_seen: firstSeen,
-    url: `${ORIGIN}/artworks/${pid}`,
   };
 }
 
@@ -662,7 +665,7 @@ export function novelCoverUrl(rawUrl) {
  * 小说侧的形状又不一样：有 textCount（字数）和 bookmarkCount，但没有 pageCount，
  * 也没有 width/height。语言字段 language 对区分中/日/英文小说很有用。
  */
-export function normalizeNovel(raw, bookmark, firstSeen) {
+export function normalizeNovel(raw, bookmark) {
   const pid = String(raw.id ?? bookmark?.id ?? '');
   if (!pid) return null;
 
@@ -675,7 +678,8 @@ export function normalizeNovel(raw, bookmark, firstSeen) {
     description: htmlToText(raw.description),
     author: raw.userName ?? '',
     author_id: String(raw.userId ?? ''),
-    published: raw.createDate ?? raw.uploadDate ?? '',
+    // 统一成 UTC 毫秒；接口没给日期时留 undefined，读出来就是「没有日期」
+    published: publishedMsOf(raw.createDate ?? raw.uploadDate),
     text_length: raw.textCount ?? raw.wordCount ?? '',
     language: raw.language ?? '',
     tags: extractTags(raw.tags),
@@ -683,8 +687,6 @@ export function normalizeNovel(raw, bookmark, firstSeen) {
     ai_type: raw.aiType ?? '',
     private_bookmark: bookmark?.private === true ? 'yes' : 'no',
     status: isUnavailable(raw) ? 'unavailable' : '',
-    first_seen: firstSeen,
-    url: `${ORIGIN}/novel/show.php?id=${pid}`,
     // 封面图地址（master 档）；没有自定义封面的作品这里是空的
     cover_url: novelCoverUrl(raw.url),
   };

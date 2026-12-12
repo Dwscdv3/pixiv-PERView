@@ -71,6 +71,11 @@ export const DEFAULT_CONFIG = {
   launch: {
     browser: 'edge-app', // edge-app | default | chrome-app | none
     port: 7788,
+    // 应用窗口（edge-app / chrome-app）开出来就最大化。真正的动作在托盘启动器里：
+    // node 只把开关通过 `[launch] maximize=` 握手行告诉它，由 C# 用 Win32 ShowWindow 做
+    // —— Chromium 的 --start-maximized 对 --app 窗口无效（2026-12-09 实测）。
+    // default / none 两种方式下这个键没有意义；直接跑 PERView.cmd 不经启动器时也不生效。
+    maximized: true,
   },
 
   // 动图编码：pixiv 的 ugoira zip 转 AV1/MP4。

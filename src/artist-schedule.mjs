@@ -27,7 +27,11 @@
  *   · 评分 ≤ 7 的作者再乘 1.5^(8−score) —— 分越低查得越少，8 分正好是 1 倍；
  *     **未评分按 5 分算**（2026-12-07 改）：没打分当兴趣不大，系数 1.5³ = 3.375；
  *   · 比一天还频繁的作者不按小时排：周期夹到 1 天，并在 1～1.5 天之间随机；
- *   · 其余作者到点再做一次小抖动（±5%），否则几百个作者会在同一分钟一起出门。
+ *   · 其余作者到点再做一次小抖动（±5%），否则几百个作者会在同一分钟一起出门；
+ *   · 95% 分位已经过去（作者比预期还慢）时不从旧起点补算，而是**从当前时间起
+ *     重排一个完整周期**（2026-12-09 用户定）。查完发现没新作品就跳到下一个
+ *     计划点，不要按「逾期一小段」原地重排 —— 那样 5 分钟后的下一轮扫描会
+ *     立刻又把它挑中，一直空转。
  *
  * 作品太少（少于 4 件可解析的）时不估计分布，退回旧的分档表（periodDays），
  * 起算点仍然用最新作品时间。那张表本身已经按评分拉开差距，不再叠加惩罚；
@@ -63,8 +67,6 @@ const JITTER = 0.05;
 const CLAMP_SPREAD = 0.5;
 /** 同一位作者两次自动检查至少隔一天；也 clamp 掉比一天更短的周期。 */
 const MIN_INTERVAL_MS = DAY;
-/** 逾期退避的上限：间隔再长，也最多两天后再看一眼。 */
-const MAX_FLOOR_MS = 2 * DAY;
 /** 更早的 published 是失效作品的 1970 占位，不能当真实发布时间。 */
 const EARLIEST_MS = Date.parse('2000-01-01T00:00:00.000Z');
 
@@ -167,12 +169,14 @@ export function nextCheckSchedule({
 
   const anchor = latest || now;
   const jitter = 1 - JITTER + random() * JITTER * 2;
-  const target = anchor + Math.max(intervalMs * jitter, MIN_INTERVAL_MS);
+  // 一个周期至少一天：高频作者的周期已经被上面夹过，这里再兜一次底
+  const period = Math.max(intervalMs * jitter, MIN_INTERVAL_MS);
+  const target = anchor + period;
 
-  // 95% 分位已经过去 → 这位作者逾期了。但刚抓完一轮还是没新作品时，
-  // 不能让它在下一轮 5 分钟扫描里又第一个到期：按间隔的一小段退避。
-  const floor = Math.min(Math.max(intervalMs / 4, MIN_INTERVAL_MS), MAX_FLOOR_MS);
-  const at = Math.max(target, now + floor);
+  // 目标点已经过去 = 这位作者比 95% 分位还慢，这一轮查完多半没有新作品。
+  // 这时**从当前时间起重排一个完整周期**，不往旧起点上补算：
+  // 补算出来的时间仍在过去，下一轮 5 分钟扫描会立刻又挑中它，一直空转。
+  const at = target > now ? target : now + period;
 
   return {
     next: new Date(at).toISOString(),

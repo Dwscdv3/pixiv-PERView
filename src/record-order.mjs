@@ -32,10 +32,10 @@ export function seededShuffle(list, seed) {
   return out;
 }
 
-/** 缺发布日期的排末尾（两个方向都如此），其余按字符串比较。 */
+/** 缺发布日期的排末尾（两个方向都如此），其余按 UTC 毫秒比较。 */
 function comparePublished(a, b, direction) {
-  const av = a.published ? String(a.published) : '';
-  const bv = b.published ? String(b.published) : '';
+  const av = Number(a.published) || 0;
+  const bv = Number(b.published) || 0;
   if (!av && !bv) return 0;
   if (!av) return 1;
   if (!bv) return -1;

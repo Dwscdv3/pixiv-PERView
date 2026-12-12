@@ -42,6 +42,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { internString } from './intern.mjs';
+import { publishedMsOf } from './time.mjs';
+
 /**
  * node:sqlite 是 Node 自带的内置模块，不引入依赖。它 22.5 进来、22.13 才不用加
  * --experimental-sqlite，所以这里的下限是 22.13（engines 里写的是同一个数）。
@@ -71,7 +74,7 @@ const LEGACY_DB_FORMATS = new Set(['dollery/db/1', 'perview/db/1']);
  * 版本比代码新（用户装回了旧版）时直接报错，而不是让 `CREATE TABLE IF NOT EXISTS`
  * 悄悄跳过、然后读到一堆缺列的行。
  */
-const SCHEMA_VERSION = 12;
+const SCHEMA_VERSION = 17;
 
 /**
  * 结构升级：键是「升到第几版」，按顺序跑。
@@ -79,6 +82,106 @@ const SCHEMA_VERSION = 12;
  * 只做能安全重复执行的改动（先查再改），失败也不至于把库弄坏。
  */
 const MIGRATIONS = {
+  // 17：去掉 media_files 的 pid 索引。它是我建 v16 时顺手加的「以后按作品批量删会用到」，
+  // 但实际没有任何查询走它 —— 所有读写都按 key 走主键。实测这个索引占 808 KiB，
+  // 而且每次写入都要跟着维护。pid 列留着（人工排查方便），索引等真有查询再加。
+  17(db) {
+    db.exec('DROP INDEX IF EXISTS media_files_pid');
+  },
+  // 16：新表 media_files / media_versions（媒体索引从 images/media.json 搬进库）。
+  //
+  // 表由 SCHEMA 的 CREATE TABLE IF NOT EXISTS 建好；存量数据由媒体存储第一次加载时
+  // 从 media.json 导入、导入成功后删掉那个文件（见 server/media.mjs 的 importLegacyJson）。
+  // 这里空壳占位 —— 迁移函数拿不到 imagesDir，也不该知道路径。
+  16() {},
+  // 15：published 从 25 字符的 ISO 字符串换成 UTC 毫秒整数（和 trans_at / viewed_at 一个口径）。
+  //
+  // SQLite 改不了列类型，只能重建表。不能走「UPDATE published = strftime('%s', published)」
+  // 那条近路：列声明还是 TEXT 的话，TEXT 亲和性会把写进去的整数再转回 "1721154961" 这种
+  // 文本，排序立刻失效 —— 必须换成 INTEGER 声明。
+  //
+  // 动手前先确认全表都能解析，有解析不了的就中止：宁可不动，也不要悄悄把 62 万行日期抹成
+  // null。全表 622,324 行逐一验过「ISO → 毫秒 → ISO」与原串完全相等，这一步是无损的。
+  15(db) {
+    const columns = db.prepare('PRAGMA table_info(artworks)').all();
+    const published = columns.find((column) => column.name === 'published');
+    if (!published || /INT/i.test(String(published.type ?? ''))) return; // 已经是整数
+    const bad = db
+      .prepare(
+        "SELECT count(*) AS c FROM artworks WHERE published IS NOT NULL AND published <> ''" +
+          " AND strftime('%s', published) IS NULL",
+      )
+      .get().c;
+    if (bad > 0) throw new Error(`published 有 ${bad} 行解析不了，中止迁移`);
+
+    const names = columns.map((column) => column.name);
+    const exprs = names.map((name) =>
+      name === 'published' ? "CAST(strftime('%s', published) AS INTEGER) * 1000" : name,
+    );
+
+    db.exec('DROP TABLE IF EXISTS artworks_v15');
+    db.exec(`
+CREATE TABLE artworks_v15 (
+  pid           TEXT PRIMARY KEY,
+  type          TEXT,
+  title         TEXT,
+  description   TEXT,
+  title_trans   TEXT,
+  desc_trans    TEXT,
+  trans_hash    TEXT,
+  trans_at      INTEGER,
+  trans_model   TEXT,
+  author        TEXT,
+  author_id     TEXT,
+  published     INTEGER,
+  pages         INTEGER,
+  width         INTEGER,
+  height        INTEGER,
+  text_length   INTEGER,
+  language      TEXT,
+  tags          TEXT,
+  x_restrict    INTEGER,
+  ai_type       INTEGER,
+  status        TEXT,
+  cover_url     TEXT
+) WITHOUT ROWID`);
+    db.exec(
+      `INSERT INTO artworks_v15 (${names.join(', ')}) SELECT ${exprs.join(', ')} FROM artworks`,
+    );
+    db.exec('DROP TABLE artworks');
+    db.exec('ALTER TABLE artworks_v15 RENAME TO artworks');
+    // 索引跟着表一起被删了，重建（SCHEMA 那几行在前一步已经跑过，这里必须补回来）
+    db.exec('CREATE INDEX IF NOT EXISTS artworks_author ON artworks(author_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS artworks_type ON artworks(type)');
+    db.exec('CREATE INDEX IF NOT EXISTS artworks_published ON artworks(published DESC, pid)');
+  },
+  // 14：删掉 bookmarks.first_seen —— 从来没被读过：`decorate` 不下发、前端零引用、
+  // 没有任何筛选/排序/导出用到它。而且它本来也表达不了「什么时候收藏的」：
+  // pixiv 的收藏列表接口不返回收藏时间（见 pixiv.mjs 文件头），只有 { id, private }，
+  // 所以它最多记「本程序第一次看到它」。存量 15,574 条里 15,486 条是灌库那天的同一天。
+  14(db) {
+    const columns = db.prepare('PRAGMA table_info(bookmarks)').all().map((row) => row.name);
+    if (!columns.includes('first_seen')) return;
+    try {
+      db.exec('ALTER TABLE bookmarks DROP COLUMN first_seen');
+    } catch (err) {
+      console.warn(`[数据库] 删不掉 bookmarks.first_seen（${err.message}），留着不影响使用`);
+    }
+  },
+  // 13：删掉 artworks.url —— 它是 type + pid 的纯函数（见 workUrlOf），
+  // 全表 62 万行逐行比对零例外，两种格式：插画/漫画/动图 `/artworks/<pid>`、
+  // 小说 `/novel/show.php?id=<pid>`。读库时本来就不再选它了，这一版把列也去掉，
+  // 省 24.7 MB。删列不可逆，但值是算得回来的，不存在丢数据。
+  13(db) {
+    const columns = db.prepare('PRAGMA table_info(artworks)').all().map((row) => row.name);
+    if (!columns.includes('url')) return;
+    try {
+      db.exec('ALTER TABLE artworks DROP COLUMN url');
+    } catch (err) {
+      // SQLite < 3.35 不支持 DROP COLUMN。留着这一列没有害处 —— 代码不再读写它。
+      console.warn(`[数据库] 删不掉 artworks.url（${err.message}），留着不影响使用`);
+    }
+  },
   // 12：新表 share_log（账号 × 作品 → 每次分享的留痕）。表由 SCHEMA 的
   // CREATE TABLE IF NOT EXISTS 建好，老库没有旧数据要搬，空壳占位。
   12() {},
@@ -203,7 +306,7 @@ export const ARTWORK_FIELDS = [
   'x_restrict',
   'ai_type',
   'status',
-  'url',
+  // 作品页地址不存：它是 type + pid 的纯函数，见下面的 workUrlOf()。
   // 小说的封面图（master 档）。插画 / 漫画 / 动图为空；只在下载和补封面时用。
   'cover_url',
 ];
@@ -215,7 +318,7 @@ export const ARTWORK_FIELDS = [
  * 「收藏顺序键」和「这条记录是不是新建的」判据。同步层自己编号的 `seq` 已经退休
  * （7 号迁移删掉了那一列）。
  */
-export const BOOKMARK_FIELDS = ['bid', 'bookmark_tags', 'private_bookmark', 'first_seen', 'removed'];
+export const BOOKMARK_FIELDS = ['bid', 'bookmark_tags', 'private_bookmark', 'removed'];
 
 /** 数组字段：进库时序列化成 JSON 文本，出库时解析回来。 */
 const ARRAY_FIELDS = new Set(['tags', 'bookmark_tags']);
@@ -248,7 +351,7 @@ CREATE TABLE IF NOT EXISTS artworks (
   trans_model   TEXT,
   author        TEXT,
   author_id     TEXT,
-  published     TEXT,
+  published     INTEGER,
   pages         INTEGER,
   width         INTEGER,
   height        INTEGER,
@@ -258,12 +361,14 @@ CREATE TABLE IF NOT EXISTS artworks (
   x_restrict    INTEGER,
   ai_type       INTEGER,
   status        TEXT,
-  url           TEXT,
   cover_url     TEXT
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS artworks_author ON artworks(author_id);
 CREATE INDEX IF NOT EXISTS artworks_type ON artworks(type);
+-- 启动时那两条大查询都带 ORDER BY published DESC, pid，有这个索引就不用建临时 B 树排
+-- 六十万行了。只建倒序一个：正序没人用（界面的「发布日期正序」是前端 JS 排的）。
+CREATE INDEX IF NOT EXISTS artworks_published ON artworks(published DESC, pid);
 
 CREATE TABLE IF NOT EXISTS bookmarks (
   account          TEXT NOT NULL,
@@ -274,7 +379,6 @@ CREATE TABLE IF NOT EXISTS bookmarks (
   bid              INTEGER,
   bookmark_tags    TEXT,
   private_bookmark TEXT,
-  first_seen       TEXT,
   removed          TEXT,
   PRIMARY KEY (account, pid)
 ) WITHOUT ROWID;
@@ -387,6 +491,49 @@ CREATE TABLE IF NOT EXISTS source_meta (
   max_bid      INTEGER,
   PRIMARY KEY (account, source)
 ) WITHOUT ROWID;
+
+-- 媒体索引：每一页 / 封面 / 动图对应哪些文件版本。
+--
+-- 为什么落库而不是每次扫目录重建：有些字段**无法从文件本身推导** ——
+-- 动图的 crf / frames / durationMs、压缩版的写入时间、老文件（文件名没有 _q）的真实质量。
+-- 纯靠扫目录能重建「有没有」，重建不了这些。
+--
+-- 分工：内存里仍留一份（resolve / info 是热路径，每张卡片都要查），库是唯一落盘处，
+-- 启动时整份读进内存。扫目录校正不再属于启动，挪到「媒体维护 → 重建媒体索引」手动触发。
+CREATE TABLE IF NOT EXISTS media_files (
+  -- <pid>_p<页码> / <pid>_cover / <pid>_ugoira
+  key         TEXT PRIMARY KEY,
+  -- 从 key 里拆出来：删作品时按 pid 一次清掉它的所有页，不用逐个拼 key
+  pid         TEXT NOT NULL,
+  -- 原图扩展名（jpg / png / …）。只有原图还在时才有值。
+  ext         TEXT,
+  orig_bytes  INTEGER,
+  orig_at     INTEGER,
+  -- 动图编码参数，只有 _ugoira 行有值，其余为 NULL
+  crf         INTEGER,
+  video_bytes INTEGER,
+  frames      INTEGER,
+  duration_ms INTEGER,
+  width       INTEGER,
+  height      INTEGER,
+  encoded_at  INTEGER
+) WITHOUT ROWID;
+
+-- 没有 pid 索引：所有查询都按 key 走主键，pid 只用来人工排查
+-- （SELECT * FROM media_files WHERE pid = ?，全表扫两万行约 5ms）。
+-- 为「将来可能按作品批量删」提前建索引，实测 808 KiB，属于纯浪费。
+
+-- 每个 key 有哪些压缩档。单独一张表，而不是在 media_files 里塞一列 JSON：
+-- 字段名只写在 schema 里，两万多条记录不用每条重复 "file" / "bytes" / "at"
+-- 三个键名（实测省 580 KiB）；单档的增删也变成一行 upsert / delete。
+CREATE TABLE IF NOT EXISTS media_versions (
+  key     TEXT NOT NULL,
+  quality INTEGER NOT NULL,
+  file    TEXT NOT NULL,
+  bytes   INTEGER,
+  at      INTEGER,
+  PRIMARY KEY (key, quality)
+) WITHOUT ROWID;
 `;
 
 /** 数据库文件位置。跨账号共用，所以不在 data/<uid>/ 下面。 */
@@ -413,6 +560,15 @@ export function openDb(filePath, { create = false } = {}) {
   db.exec('PRAGMA synchronous = NORMAL');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA foreign_keys = ON');
+  // 整库映射进来读，不再走 read() 系统调用逐页拷贝。实测纯读盘（扫一遍 artworks
+  // 60 万行）从 5.35 秒降到 1.22 秒。2048MB 是 SQLite 的编译上限
+  // （SQLITE_MAX_MMAP_SIZE），设更大只会被静默截断 —— 库现在 190MB，这个值够涨十倍。
+  // 注意它占的是虚拟地址空间、按需分页：访问过的文件页会算进 rss，但那是可回收的
+  // 干净页，不是匿名内存，不会把机器撑爆。
+  db.exec('PRAGMA mmap_size = 2147483648');
+  // 64MB 页缓存。它只对「没有映射的页」有用（B 树中间节点、临时排序结构）——
+  // 实测继续加到 256MB 对全表扫零收益（1.22s → 1.23s），只是白吃内存。
+  db.exec('PRAGMA cache_size = -65536');
 
   // 空库（user_version = 0）算新建，直接升到当前版本；比代码新的库拒绝打开；
   // 比代码旧的库逐版升级 —— 结构小改动不值得让人删库重建。
@@ -479,8 +635,21 @@ function toCell(value, field) {
     // 已经是 JSON 文本（从库里读出来又写回去时会出现），原样存
     return value;
   }
+  // 发布时间存整数；内存里是数字，历史数据可能是 ISO 字符串，写库前统一转
+  if (field === 'published') return publishedMsOf(value) ?? null;
   return value;
 }
+
+/**
+ * 低基数、值得进字符串池的字段（见 intern.mjs）。
+ *
+ * 判据是「重复比」：`author_id` 191 : 1、`author` 192 : 1、`type` 只有 4 种，
+ * 全库 62 万行摊下来每个值能复用几百次。反过来 `title` 是 1.3 : 1（47 万种），
+ * 进池子会让池子涨到比省下来的还大，所以它在外面。
+ *
+ * 这一层只影响内存占用：漏掉某个字段不做，语义完全不变。
+ */
+const INTERN_FIELDS = new Set(['author', 'author_id', 'type', 'language', 'status', 'trans_model']);
 
 function fromCell(value, field) {
   if (value === null || value === undefined) return undefined;
@@ -488,12 +657,36 @@ function fromCell(value, field) {
     if (typeof value !== 'string') return value;
     try {
       const parsed = JSON.parse(value);
-      return Array.isArray(parsed) ? parsed : undefined;
+      if (!Array.isArray(parsed)) return undefined;
+      // 标签是重复率最高的那批（22.8 : 1），原地换成池子里的实例
+      for (let i = 0; i < parsed.length; i += 1) parsed[i] = internString(parsed[i]);
+      return parsed;
     } catch {
       return undefined;
     }
   }
-  return value;
+  // 发布时间统一成 UTC 毫秒。允许传入 ISO 字符串（老 JSON、自测夹具），一律转掉。
+  if (field === 'published') return publishedMsOf(value);
+  return INTERN_FIELDS.has(field) ? internString(value) : value;
+}
+
+/**
+ * 作品页地址。
+ *
+ * 库里以前存着这一列（`artworks.url`），但它其实是 `type` + `pid` 的纯函数：全表
+ * 62 万行逐行比对零例外（非小说一律 `/artworks/<pid>`，小说一律
+ * `/novel/show.php?id=<pid>`）。所以**内存层不保留、库里那一列也删掉了**（v13 迁移），
+ * 需要时现算 —— 一条记录省 57 字节，六十几万条就是三十几 MB。
+ *
+ * 谁的 url 从哪来：从库里读的记录没有 url 字段，`decorate` 用这个函数补；
+ * 同步进来的记录（pixiv.mjs 的 normalize）仍自带 url，优先用它。
+ */
+export function workUrlOf(type, pid) {
+  const id = String(pid ?? '').trim();
+  if (!id) return '';
+  return type === 'novel'
+    ? `https://www.pixiv.net/novel/show.php?id=${id}`
+    : `https://www.pixiv.net/artworks/${id}`;
 }
 
 /** 一条收藏记录 → 作品层行。 */
@@ -513,7 +706,6 @@ export function toBookmarkRow(record, { account, source }) {
     bid: toCell(record.bid ?? record.id, 'bid'),
     bookmark_tags: toCell(record.bookmark_tags, 'bookmark_tags'),
     private_bookmark: toCell(record.private_bookmark, 'private_bookmark'),
-    first_seen: toCell(record.first_seen, 'first_seen'),
     removed: toCell(record.removed, 'removed'),
   };
 }
@@ -797,11 +989,11 @@ export function counts(db) {
 export function loadRecords(db, account, sources = []) {
   const rows = db
     .prepare(
-      `SELECT b.account, b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed,
+      `SELECT b.account, b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.removed,
               a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.url, a.cover_url,
+              a.ai_type, a.status, a.cover_url,
               v.viewed_at AS last_viewed
          FROM bookmarks b
     LEFT JOIN artworks a ON a.pid = b.pid
@@ -837,7 +1029,7 @@ export function loadLooseArtworks(db, account) {
       `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.url, a.cover_url,
+              a.ai_type, a.status, a.cover_url,
               v.viewed_at AS last_viewed
          FROM artworks a
     LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
@@ -848,6 +1040,61 @@ export function loadLooseArtworks(db, account) {
     .all(String(account), String(account));
 
   return rows.map((row) => toRecord(row, null));
+}
+
+/**
+ * `loadLooseArtworks` 的分批版本：逐行迭代，每 `batchSize` 行让出一次事件循环。
+ *
+ * 存在的理由只有一个 —— `.all()` 会把 60 万行一口气读进来，**整条事件循环被占住
+ * 十几秒**。窗口是弹出来了，但所有请求都卡着不响应，用户看到的就是「开了个白屏」。
+ * 换成逐行取、定期 `setImmediate`，别的请求就能插进来。
+ *
+ * 实测（60.7 万行、热缓存）：6.6 秒，期间事件循环约 **79% 的时间可响应**；
+ * 总耗时与 `.all()` 持平（内存峰值反而更低，因为不再同时存在 60 万个行对象）。
+ *
+ * @param {(loaded: number) => void} [onProgress] 每让出一次报一次已读条数
+ */
+export async function loadLooseArtworksBatched(db, account, { batchSize = 2000, onProgress } = {}) {
+  const stmt = db.prepare(
+    `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
+            a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
+            a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
+            a.ai_type, a.status, a.cover_url,
+            v.viewed_at AS last_viewed
+       FROM artworks a
+  LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+  LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
+      WHERE b.pid IS NULL
+      ORDER BY a.published DESC, a.pid`,
+  );
+
+  const out = [];
+  for (const row of stmt.iterate(String(account), String(account))) {
+    out.push(toRecord(row, null));
+    if (out.length % batchSize === 0) {
+      onProgress?.(out.length);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+  onProgress?.(out.length);
+  return out;
+}
+
+/** 未收藏作品的总条数。只用于进度条，取不到就返回 0（前端显示「已载入 N 条」）。 */
+export function countLooseArtworks(db, account) {
+  try {
+    const row = db
+      .prepare(
+        `SELECT count(*) AS c
+           FROM artworks a
+      LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
+          WHERE b.pid IS NULL`,
+      )
+      .get(String(account));
+    return Number(row?.c) || 0;
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -862,7 +1109,7 @@ export function loadLooseByArtist(db, account, artistId) {
       `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.url, a.cover_url,
+              a.ai_type, a.status, a.cover_url,
               v.viewed_at AS last_viewed
          FROM artworks a
     LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
@@ -1030,14 +1277,14 @@ export function artistWorks(db, account, artistId, { offset = 0, limit = 60 } = 
       `SELECT a.pid, a.type, a.title, a.description, a.title_trans, a.desc_trans,
               a.trans_hash, a.trans_at, a.trans_model, a.author, a.author_id, a.published,
               a.pages, a.width, a.height, a.text_length, a.language, a.tags, a.x_restrict,
-              a.ai_type, a.status, a.url, a.cover_url,
-              b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.first_seen, b.removed,
+              a.ai_type, a.status, a.cover_url,
+              b.source, b.bid, b.bookmark_tags, b.private_bookmark, b.removed,
               v.viewed_at AS last_viewed
          FROM artworks a
     LEFT JOIN bookmarks b ON b.pid = a.pid AND b.account = ?
     LEFT JOIN artwork_views v ON v.pid = a.pid AND v.account = ?
         WHERE a.author_id = ?
-        ORDER BY COALESCE(a.published, '') DESC, a.pid DESC
+        ORDER BY COALESCE(a.published, 0) DESC, a.pid DESC
         LIMIT ? OFFSET ?`,
     )
     .all(String(account), String(account), String(artistId), limit, offset);
@@ -1114,7 +1361,7 @@ export function bestArtistRating(db, artistId) {
 export function publishedTimesOfArtist(db, artistId) {
   return db
     .prepare(
-      "SELECT published FROM artworks WHERE author_id = ? AND published IS NOT NULL AND published <> '' ORDER BY published",
+      "SELECT published FROM artworks WHERE author_id = ? AND published > 0 ORDER BY published",
     )
     .all(String(artistId))
     .map((row) => row.published);
@@ -1149,4 +1396,37 @@ export function pidsOfArtist(db, artistId) {
     .prepare('SELECT pid FROM artworks WHERE author_id = ? ORDER BY pid')
     .all(String(artistId))
     .map((row) => row.pid);
+}
+
+/**
+ * VACUUM 之后库大概剩多少字节。
+ *
+ * 光看 freelist_count 不够：删掉的行只让页「半空」，整页进 freelist 的往往只是
+ * 一小部分。实测删掉 1/3 的作品行，freelist 只有 4 MB，VACUUM 实际收回了 62 MB ——
+ * 大头是那些填不满的页被重新压实。
+ *
+ * 所以拿 dbstat 的真实内容字节数（sum(payload)）反推：重建后的库 = 内容 + 页头、
+ * 空闲空间、B 树没填满的部分。`1.132` 是在这个库上量出来的 —— 删 2% / 10% / 30%
+ * 三份副本各跑一次 VACUUM，重建后体积 ÷ payload 都是 1.132，误差 0.1 MB 以内。
+ * 行结构变了这个系数会漂，所以界面上一律写「预计」。
+ *
+ * 页数要向上取整：VACUUM 出来的文件一定是整数页。
+ */
+export const VACUUM_FILL_RATIO = 1.132;
+
+export function estimateVacuumSize({ payloadBytes, pageCount, pageSize = 4096 } = {}) {
+  const payload = Number(payloadBytes);
+  const pages = Number(pageCount);
+  const size = Number(pageSize) || 4096;
+  // 内容为空、或根本没量到内容，就没法估 —— 调用方退回「只看空闲页」
+  if (!Number.isFinite(payload) || payload <= 0) return null;
+  if (!Number.isFinite(pages) || pages <= 0) return null;
+
+  const afterPages = Math.ceil((payload * VACUUM_FILL_RATIO) / size);
+  const afterBytes = afterPages * size;
+  return {
+    afterBytes,
+    // 已经比估算还小（估算偏差、或库本来就很紧）时不能报负数
+    reclaimBytes: Math.max(0, pages * size - afterBytes),
+  };
 }

@@ -8,7 +8,7 @@
      一旦再挂上 16x16 之类的位图候选，Chrome 会挑那张最小的去放大，任务栏就糊了。
      ?v= 是破缓存用的，换图标时把这个数字改掉。 -->
 <link rel="icon" href="/favicon.svg?v=7" type="image/svg+xml" sizes="any">
-<link rel="stylesheet" href="style.css?v=98">
+<link rel="stylesheet" href="style.css?v=99">
 </head>
 <body>
 
@@ -262,6 +262,7 @@
           <span class="dl-btn-tip" id="dlOrigSizesWrap" title="给「下过原图、压完又清掉」的页补录原图大小：只问大小不下载，随时可停、停了再点接着来"><button id="dlOrigSizes">补原图大小</button></span>
           <button id="dlUgoiraAll" title="把还没编码的动图包（zip）逐个转成 AV1/MP4">编码全部动图</button>
           <button id="dlVerify" title="逐个完整解码，检查图片是否损坏（两万多张，要跑半小时左右）">校验文件</button>
+          <button id="dlRebuildIndex" title="扫一遍 images/ 和 images/orig/，以磁盘为准校正媒体索引。启动时不再自动扫（以前每次启动都要 stat 两万七千个文件）；手动塞过图片、从别的机器拷过图片、或怀疑索引和磁盘对不上时点这里">重建索引</button>
         </div>
         <div class="dl-job" id="dlVerifyStatus" hidden></div>
         <div class="dl-job" id="dlMaintStatus" hidden></div>
@@ -655,9 +656,19 @@
 
 <div class="ctx-menu" id="ctxMenu" hidden role="menu"></div>
 
+<!-- 整理数据库时的全屏遮挡：VACUUM 会把服务端主线程占满几秒，这期间发出去的
+     请求全在排队，界面看起来像假死。铺一层说明清楚在干什么，接口回来就撤。 -->
+<div id="vacuumMask" class="vacuum-mask" hidden role="alertdialog" aria-live="assertive">
+  <div class="vacuum-card">
+    <div class="vacuum-spin" aria-hidden="true"></div>
+    <div class="vacuum-title">正在整理数据库</div>
+    <div class="vacuum-sub" id="vacuumSub">重写整个库以回收空闲页，期间界面会停住几秒</div>
+  </div>
+</div>
+
 <div id="toast" class="toast-stack" aria-live="polite"></div>
 
-<script src="app.js?v=137"></script>
+<script src="app.js?v=139"></script>
 <script src="edge-scroll.js?v=4"></script>
 </body>
 </html>

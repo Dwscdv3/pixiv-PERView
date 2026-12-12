@@ -1394,7 +1394,67 @@ body {
 .dl-media-clean:disabled { opacity: .28; cursor: not-allowed; }
 
 /* 媒体任务跑着的时候整块压暗：按钮是重画出来的，用类名统一锁，别逐个记状态 */
-.dl-media.busy .dl-media-clean { opacity: .28; pointer-events: none; }
+.dl-media.busy .dl-media-clean,
+.dl-media.busy .dl-media-vacuum { opacity: .28; pointer-events: none; }
+
+/* 数据库行尾的「整理」按钮：和清除按钮同一尺寸，但它不删东西，hover 走强调色而不是危险色 */
+.dl-media-vacuum {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .15s, background .15s;
+}
+
+.dl-media-vacuum:hover:not(:disabled) { color: var(--accent); background: var(--panel-2); }
+.dl-media-vacuum:disabled { opacity: .28; cursor: not-allowed; }
+
+/* 整理数据库的全屏遮挡：VACUUM 期间服务端主线程整块占住，界面点什么都只是排队，
+   所以干脆挡住，把「在干什么、要等多久」说清楚。
+   z-index 压在所有弹层之上（右键菜单 90、阅读器 60），别让人在假死时乱点。 */
+.vacuum-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 12, 16, .62);
+  backdrop-filter: blur(3px);
+  cursor: progress;
+}
+
+.vacuum-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  padding: 26px 34px;
+  border-radius: 14px;
+  background: rgba(28, 33, 41, .96);
+  border: 1px solid var(--line);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, .55);
+}
+
+.vacuum-spin {
+  width: 20px;
+  height: 20px;
+  border: 2px solid rgba(106, 169, 255, .25);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin .8s linear infinite;
+}
+
+.vacuum-title { font-size: 14px; font-weight: 600; color: var(--text); }
+.vacuum-sub { font-size: 11px; color: var(--muted); }
+
 
 /* 分段标题：缩进一格（色点 6 + 间距 5），让标题和下面的名称左边缘对齐 */
 .dl-media-sub {

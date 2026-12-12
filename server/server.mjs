@@ -65,7 +65,8 @@ import {
   loadFollows,
   lastShare,
   logShare,
-  loadLooseArtworks,
+  loadLooseArtworksBatched,
+  countLooseArtworks,
   loadLooseByArtist,
   loadPrivateFollows,
   bestArtistRating,
@@ -75,7 +76,9 @@ import {
   replaceFollows,
   updateArtist,
   writeMetaValue,
+  workUrlOf,
   loadSourceMeta,
+  estimateVacuumSize,
   openDb,
 } from '../src/db.mjs';
 import { downloadRecords, downloadSinglePage, detectGone, WorkUnavailableError } from '../src/download.mjs';
@@ -105,7 +108,8 @@ import { withDefaults } from '../src/config.mjs';
 import { buildChannels, syncTagsForChannel } from '../src/channels.mjs';
 import { dueArtists, nextCheckSchedule } from '../src/artist-schedule.mjs';
 import { fetchArtistWorks, resolveMode, shouldSkipArtist } from '../src/artist-fetch.mjs';
-import { localDateString, syncKind } from '../src/sync.mjs';
+import { syncKind } from '../src/sync.mjs';
+import { publishedIsoOf } from '../src/time.mjs';
 import { hasUsableMeta } from '../src/placeholder.mjs';
 import { createMediaStore, ORIG_EXTENSIONS, LEGACY_QUALITY } from './media.mjs';
 import { encodeUgoira, resolveFfmpeg } from './ugoira.mjs';
@@ -194,6 +198,9 @@ const state = {
   tagIndex: createTagIndex(),
   media: null, // 原图 / 压缩版的索引，见 server/media.mjs
   convert: null, // 正在跑的「组内标签批量转换」任务
+  // 全部作品池的后台载入进度。窗口先开、池子后灌，界面靠它显示「正在载入 N / M」。
+  // loading 为 false 且 error 为空 = 池子已经完整；records 也只在那之后才含未收藏作品。
+  poolLoad: { loading: false, loaded: 0, total: 0, error: '', ms: 0 },
   // 本次运行里新标成失效的 pid：前端靠它把卡片就地改成「已失效」，不用整页重载
   unavailable: new Set(),
 };
@@ -304,6 +311,7 @@ async function loadConfig() {
 const CONFIG_FIELDS = [
   // 启动
   { path: 'launch.browser', group: '启动', label: '打开方式', type: 'select', options: ['edge-app', 'default', 'chrome-app', 'none'], effect: 'live', def: 'edge-app', help: 'edge-app / chrome-app：无地址栏的应用窗口；default：系统默认浏览器；none：只起服务不打开。保存后托盘的「打开前端」也会立刻改用新模式' },
+  { path: 'launch.maximized', group: '启动', label: '应用窗口最大化', type: 'bool', effect: 'live', def: true, help: '只对 edge-app / chrome-app 生效：窗口开出来后由启动器用 Win32 把它最大化（Chromium 的 --start-maximized 对应用窗口无效，实测忽略）。只在启动和点「打开前端」时动一次，你自己已经把窗口缩小的话不会被强行放大；直接跑 PERView.cmd 不经启动器时不生效' },
   { path: 'launch.port', group: '启动', label: '端口（被占用时自动 +1）', type: 'int', min: 1024, max: 65535, effect: 'restart', def: 7788, help: '唯一需要重启的项；重启后旧页面会自动尝试跳到新端口' },
 
   // 常规
@@ -693,7 +701,7 @@ function poolFor(scope) {
  *
  * 每条记录上挂的 `source` 是内存专用的，库里对应 bookmarks.source 这一列。
  */
-async function loadRecords() {
+async function loadBookmarkRecords() {
   const account = state.uid;
   if (!account) {
     // 没有账号就不知道该读谁的数据。库里明明有数据的话按记录数最多的账号兜底，
@@ -708,8 +716,9 @@ async function loadRecords() {
   const bySource = loadRecordsFromDb(state.db, state.uid, SOURCES.map((source) => source.key));
   const meta = loadSourceMeta(state.db, state.uid);
 
-  // 作品层里有、这个账号没收藏的那些（抓作者带回来的）。只读，见 state.looseRecords
-  state.looseRecords = loadLooseArtworks(state.db, state.uid);
+  // 池子这一份先清空：切账号时上一位的未收藏作品不能留在里面，
+  // 否则 rebuildRecordIndex 会把两个账号的作品混在一起。
+  state.looseRecords = [];
 
   for (const source of SOURCES) {
     const records = bySource.get(source.key) ?? [];
@@ -721,13 +730,118 @@ async function loadRecords() {
     });
   }
 
+  // 此刻 pool 只有收藏。倒排和搜索串也按这一份先建 —— 界面立刻能用上
+  // （搜索自己的收藏、按标签筛），全部作品池载入完会整份重建一次。
   rebuildRecordIndex();
-  // 倒排跟着查询池整份重建：切账号后池子全换了，增量对不上。
-  // 22 万条约 0.5 秒，只在启动和切换账号时发生。
   state.tagIndex.rebuild(state.pool ?? state.records);
-  // 预热搜索串：第一次查询就不用再补算 22 万条（约 0.3 秒）。多花一次启动时间，
-  // 换「打开就能搜」。
   for (const record of state.pool ?? state.records) haystackOf(record);
+}
+
+/**
+ * 把「全部作品池」灌进内存并重建索引。
+ *
+ * 用分批迭代而不是 `.all()`：60 万行一次性读会占住事件循环十几秒，窗口虽然开了，
+ * 但所有请求都卡着不响应。详见 src/db.mjs 的 loadLooseArtworksBatched。
+ */
+async function buildPool() {
+  const loose = await loadLooseArtworksBatched(state.db, state.uid, {
+    batchSize: 2000,
+    onProgress: (n) => {
+      state.poolLoad.loaded = n;
+    },
+  });
+
+  // 载入这十几秒里用户可能又收藏了几件：SQL 快照是在收藏之前取的，
+  // 它们会同时出现在 records（新收藏）和 loose（旧快照）里 ——
+  // 直接 concat 就是这个 pid 两条，一条带 source 一条不带，界面上重复出现。
+  // 以 records 为准，从 loose 里剔掉。
+  const owned = new Set(state.records.map((record) => String(record.pid)));
+  if (owned.size > 0) {
+    let dropped = 0;
+    for (let i = loose.length - 1; i >= 0; i -= 1) {
+      if (owned.has(String(loose[i].pid))) {
+        loose.splice(i, 1);
+        dropped += 1;
+      }
+    }
+    if (dropped > 0) {
+      console.log(`  [池] 载入期间新增收藏 ${dropped} 件，已从池里剔除`);
+    }
+  }
+
+  state.looseRecords = loose;
+  rebuildRecordIndex();
+  // 池子变了，任何在载入期间算过、被缓存下来的筛选结果都不能再用 ——
+  // 否则会出现「池子明明载完了，网格还是只有收藏」这种看起来像数据丢了的情况。
+  invalidateSelectCache();
+  // 池子整份换了，倒排只能重建（增量对不上）
+  state.tagIndex.rebuild(state.pool);
+  // 预热搜索串。六十万条一次性跑要一秒多，同样分批让出 ——
+  // 池子刚载完界面正在重拉，这时候卡住比慢慢来更难受。
+  let warmed = 0;
+  for (const record of state.pool) {
+    haystackOf(record);
+    warmed += 1;
+    if (warmed % 5000 === 0) await new Promise((resolve) => setImmediate(resolve));
+  }
+  return loose;
+}
+
+/** 正在跑（或跑过）的池子载入任务。切账号时置空，让下一次重新来。 */
+let poolLoadTask = null;
+
+/**
+ * 启动时用：**不 await**，窗口先开，池子在后台灌。
+ *
+ * 返回的 Promise 在载入完成后 resolve。调用方可以 `await` 等它就绪
+ * （自动抓取调度器必须等，见 main）。
+ */
+function startPoolLoad() {
+  if (poolLoadTask) return poolLoadTask;
+
+  const startedAt = Date.now();
+  state.poolLoad = {
+    loading: true,
+    loaded: 0,
+    total: countLooseArtworks(state.db, state.uid),
+    error: '',
+    ms: 0,
+  };
+  console.log(
+    `  全部作品池：后台载入中（约 ${state.poolLoad.total.toLocaleString()} 条，界面可先使用）`,
+  );
+
+  poolLoadTask = buildPool()
+    .then((loose) => {
+      state.poolLoad.loading = false;
+      state.poolLoad.loaded = loose.length;
+      state.poolLoad.total = loose.length;
+      state.poolLoad.ms = Date.now() - startedAt;
+      console.log(
+        `  全部作品池：${loose.length.toLocaleString()} 条，用时 ${(state.poolLoad.ms / 1000).toFixed(1)}s`,
+      );
+      return loose;
+    })
+    .catch((err) => {
+      state.poolLoad.loading = false;
+      state.poolLoad.error = err.message;
+      console.error(`  [池] 载入失败：${err.message}`);
+      return [];
+    });
+
+  return poolLoadTask;
+}
+
+/**
+ * 完整加载（启动之外的另一条路：切换账号）。
+ *
+ * 切账号时用户已经盯着界面了，这里可以老实等完 —— 但还是要走分批，
+ * 否则这十几秒里界面会完全僵住，连「切换中」的转圈都动不了。
+ */
+async function loadRecords() {
+  await loadBookmarkRecords();
+  poolLoadTask = null;
+  await startPoolLoad();
 }
 
 /** 收藏成功：把它从「未收藏」那份里摘掉（它已经进了某个来源的数组）。 */
@@ -781,7 +895,6 @@ function restoreLoose(record) {
   delete copy.id;
   delete copy.bookmark_tags;
   delete copy.private_bookmark;
-  delete copy.first_seen;
   delete copy.removed;
   state.looseRecords.unshift(copy);
   rebuildRecordIndex();
@@ -862,6 +975,10 @@ async function loadArtistsIntoState() {
  * 存量的 `next_check_at` 是旧规则算的，不重算的话最久要等三个月才轮到它们。
  * 用 meta 记住版本，只在第一次启动新版本时重写一遍；之后排期照常跟着抓取走。
  * 没抓过的作者不动 —— 他们本来就没有自动排期。
+ *
+ * 2026-12-09 改了「逾期怎么排」（改成从现在起重排一个完整周期），这里**故意不升版本**：
+ * 存量里那些落在过去的时间本来就是「该查了」，让调度器按每轮 3 位自然抓一遍即可，
+ * 抓完就按新口径重排。升版本反而会一次性把它们全推到下一个周期、白等一个间隔。
  */
 const ARTIST_SCHEDULE_META = 'artist_schedule_version';
 const ARTIST_SCHEDULE_VERSION = '4';
@@ -3126,6 +3243,25 @@ async function runMediaJob(kind, preset = null) {
     return;
   }
 
+  // 重建媒体索引：扫目录校正。这件活只有一遍扫描 + 一次整份写回，
+  // 不是逐条处理，所以不先进下面的 target 循环。
+  if (kind === 'rebuild-index') {
+    try {
+      mediaJob.phase = 'scan';
+      const result = await state.media.rebuild();
+      mediaJob.total = result.entries;
+      mediaJob.done = result.entries;
+    } catch (err) {
+      mediaJob.failed = 1;
+      mediaJob.lastError = err.message;
+    } finally {
+      mediaStatsCache.at = 0;
+      mediaJob.running = false;
+      mediaJob.current = null;
+    }
+    return;
+  }
+
   /** 进度行上的名字：动图按作品算，静态图按页算。 */
   const nameOf = (target) =>
     target.cover ? `${target.pid} 封面` : target.page === undefined ? target.pid : `${target.pid} 第 ${target.page + 1} 页`;
@@ -3824,7 +3960,37 @@ async function databaseSize() {
     // 读不到就只报体积，界面不会因此缺行
   }
 
-  return { bytes, files, pages, freePages };
+  return { bytes, files, pages, freePages, ...vacuumEstimate(pages) };
+}
+
+/**
+ * 从库里读出 dbstat 的真实内容字节数，套 estimateVacuumSize 算预估。
+ *
+ * dbstat 要扫全库：mmap 下约 40 ms（冷缓存 500 ms），跟着 30 秒的统计缓存走，
+ * 不会拖慢轮询。取不到（某些构建没编 DBSTAT）就只报空闲页那部分下限。
+ *
+ * 别给它单独加长缓存：实测删完 20% 的行之后，dbstat 立刻就能报出新的 payload，
+ * 而缓存在手的旧值会让按钮继续显示「回收不到东西」。30 秒一次可以接受。
+ */
+function vacuumEstimate(pageCount = 0) {
+  let payloadBytes = 0;
+  try {
+    payloadBytes = Number(state.db?.prepare('SELECT sum(payload) AS bytes FROM dbstat').get()?.bytes) || 0;
+  } catch {
+    // dbstat 不可用：退回「只知道空闲页」的保守估计
+    return { estimatedAfter: null, estimatedReclaim: null, estimateKind: 'freelist' };
+  }
+
+  const pageSize = Number(state.db?.prepare('PRAGMA page_size').get()?.page_size) || 4096;
+  const estimate = estimateVacuumSize({ payloadBytes, pageCount, pageSize });
+  if (!estimate) {
+    return { estimatedAfter: null, estimatedReclaim: null, estimateKind: 'freelist' };
+  }
+  return {
+    estimatedAfter: estimate.afterBytes,
+    estimatedReclaim: estimate.reclaimBytes,
+    estimateKind: 'dbstat',
+  };
 }
 
 /** 记一页的进度：更新当前 worker 的页码，并累加「本次完成页数」。 */
@@ -4101,6 +4267,9 @@ function markRecordUnavailable(record) {
  * 原子性按作者算：一个作者的作品要么整份写进库，要么一条都不写。
  * 中断 / 出错时这一位已抓到的内容全部丢弃，last_sync 不更新，下次照样从头来。
  * 这就是用户定的「断点续抓，粒度到作者」—— 库里永远不会出现只抓到一半的作者。
+ *
+ * 每位抓完还会顺带刷新一次资料与头像（2026-12-09 用户定）：一次 full=1 接口，
+ * 头像每次都重下覆盖。这一步在作品写库之后，失败只记日志，不参与上面的原子性。
  */
 const artistJob = {
   running: false,
@@ -4136,8 +4305,8 @@ function artistLog(text) {
 }
 
 /** 作者作品详情的归一化。kind 由 ID 列表那边带过来，比从字段反推可靠。 */
-function normalizeArtistWork(raw, kind, firstSeen) {
-  return kind === 'novel' ? normalizeNovel(raw, null, firstSeen) : normalizeIllust(raw, null, firstSeen);
+function normalizeArtistWork(raw, kind) {
+  return kind === 'novel' ? normalizeNovel(raw, null) : normalizeIllust(raw, null);
 }
 
 /**
@@ -4278,7 +4447,6 @@ async function runProfileJob(ids) {
 
 async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
   const writer = state.dbWriter;
-  const today = localDateString();
 
   try {
     // 开跑前再看一眼禁令：排队期间它可能已经被改写（手动编辑 / 另一个实例）
@@ -4314,7 +4482,6 @@ async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
           artistId,
           mode: effective,
           knownPids,
-          firstSeen: today,
           normalize: normalizeArtistWork,
           onProgress: async (event) => {
             artistJob.artistWorksDone = event.done;
@@ -4327,14 +4494,17 @@ async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
 
         // 到这一步才算「抓完了」：作品层和 last_sync 同一个事务写进去。
         // 万一崩在中间，回滚后不会留下「作品进了库、last_sync 却没更新」的半条状态。
+        // 排期必须在写完之后算 —— 它读的是刚入库的发布时间。
         const at = new Date().toISOString();
         const fresh = result.records.filter((record) => !knownPids.has(String(record.pid))).length;
-        inTransaction(state.db, () => {
+        const next = inTransaction(state.db, () => {
           writer.artworksOnly(result.records);
+          const scheduled = scheduleNextCheck(artistId).next;
           updateArtist(state.db, artistId, {
             last_sync: at,
-            next_check_at: scheduleNextCheck(artistId).next,
+            next_check_at: scheduled,
           });
+          return scheduled;
         });
 
         artistJob.artistsDone += 1;
@@ -4343,8 +4513,14 @@ async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
         artistJob.artistWorksDone = result.total;
         artistJob.artistWorksTotal = result.total;
 
-        // 内存里的作者索引与作品计数跟着改，不必为一位作者重读全表
-        if (state.artists.has(artistId)) state.artists.get(artistId).last_sync = at;
+        // 内存里的作者索引与作品计数跟着改，不必为一位作者重读全表。
+        // **next_check_at 也要回填**：到期判断只读内存，只写库不写内存的话，
+        // 这位作者在内存里仍然是「已过期」，5 分钟后的下一轮扫描又会挑中它。
+        const cached = state.artists.get(artistId);
+        if (cached) {
+          cached.last_sync = at;
+          cached.next_check_at = next;
+        }
         state.artistWorks.set(artistId, artistWorkCount(state.db, artistId));
 
         // 每抓完一位就把新作品灌进内存查询池 —— 不等整批结束，也不用重启后端。
@@ -4357,6 +4533,19 @@ async function runArtistFetchJob(artistIds, { mode, skipHours, auto = false }) {
             (result.skippedKnown > 0 ? `，跳过已知 ${result.skippedKnown} 件` : '') +
             (addedToPool > 0 ? `，列表新增 ${addedToPool} 件` : ''),
         );
+
+        // 作品已经落库，这里才顺带刷新资料与头像。它们是附加信息：失败只记日志，
+        // 不回滚作品、不改 last_sync —— 作品抓取的原子性口径保持不变。
+        try {
+          await refreshArtistProfileAndAvatar(artistId);
+          artistLog(`${label}：资料与头像已刷新`);
+        } catch (err) {
+          if (err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') throw err;
+          if (isGoneUser(err)) markAvatarMissing(artistId, err.message);
+          artistLog(`${label}：资料 / 头像刷新失败（不影响作品）—— ${err?.message ?? err}`);
+        }
+        // 一位作者一次接口请求；小图不计（和补齐头像、抓作者信息同一口径）
+        await bumpQuota({ requests: 1 });
       } catch (err) {
         // 停止与守卫是「整轮结束」，别的错误只是「这一位失败」，继续下一位
         if (err?.name === 'ArtistFetchStop' || err?.name === 'GuardTripped' || err?.name === 'DailyLimitReached') {
@@ -6710,6 +6899,51 @@ async function fetchAvatarFile(uid, { fast = false } = {}) {
   return target;
 }
 
+/**
+ * 抓作者作品时顺带刷新资料与头像（2026-12-09 用户定）。
+ *
+ * 一位作者只问一次 `/ajax/user/{uid}?full=1`：简介、网页、社交链接和名字
+ * 走 saveArtistProfile() 那套落库；头像从同一份响应里取地址，**每次都重新
+ * 下载覆盖**缓存（作者换头像也能跟上）。
+ *
+ * 这是附加信息，不是作品抓取的一部分：失败只记日志，作品的原子写入照常。
+ * 接口请求由调用方 bumpQuota({ requests: 1 }) 记账；图片下载按既有口径不计。
+ */
+async function refreshArtistProfileAndAvatar(uid) {
+  const key = String(uid);
+  if (!/^\d+$/.test(key)) return;
+
+  const body = await state.client.ajax(
+    `/ajax/user/${key}`,
+    { full: 1, lang: 'zh' },
+    { fast: false },
+  );
+  // saveArtistProfile 只 UPDATE 已有行；索引里还没有这位作者时先补一行。
+  ensureArtist(state.db, key, String(body?.name ?? '').trim() || null);
+  saveArtistProfile(key, body);
+
+  const url = body?.imageBig ?? body?.image;
+  if (!url) {
+    markAvatarMissing(key, '没有头像地址');
+    return;
+  }
+  const res = await state.imageLimiter.run(
+    () =>
+      httpsGetWithRetry(url, {
+        proxy: state.config?.proxy,
+        binary: true,
+        timeoutMs: 30000,
+        headers: { Referer: 'https://www.pixiv.net/', 'User-Agent': 'Mozilla/5.0' },
+      }),
+    { fast: false },
+  );
+  if (res.status !== 200) return;
+  await fsp.mkdir(THUMB_DIR, { recursive: true });
+  await fsp.writeFile(path.join(THUMB_DIR, `avatar-${key}.jpg`), res.buffer);
+  // 抓到了就说明之前记的「没头像」不作数了
+  clearAvatarMissing(key);
+}
+
 /** 作者头像：按需拉一次，存到 .thumbs/avatar-{uid}.jpg 永久复用。 */
 /** 已落盘的头像路径；没有就返回 null（用户 id 不合法也返回 null）。 */
 function avatarPathOf(uid) {
@@ -7097,7 +7331,8 @@ function decorate(record) {
     description: description === '-----' ? '' : description,
     author: record.author ?? '',
     author_id: record.author_id ?? '',
-    published: record.published ?? '',
+    // 内存里是 UTC 毫秒；对外仍下发 pixiv 口径的 +09:00 字符串，前端零改动
+    published: publishedIsoOf(record.published),
     pages: record.pages ?? '',
     width: record.width ?? '',
     height: record.height ?? '',
@@ -7108,7 +7343,8 @@ function decorate(record) {
     bookmark_tags: record.bookmark_tags ?? [],
     status: record.status ?? '',
     removed: record.removed ?? '',
-    url: record.url ?? '',
+    // 读库时不再取这一列（见 db.mjs 的 workUrlOf）；同步进来的记录自带 url，优先用它
+    url: record.url ?? workUrlOf(record.type, record.pid),
     source: record.source,
     // 有没有收藏：来源筛选一个都不选时网格里会混进作品层里那些还没收藏的，
     // 界面据此画空心红心、并把这些卡片的评分按钮藏起来
@@ -7320,7 +7556,17 @@ async function handleApi(req, res, url) {
     const total = ordered.length;
     const page = ordered.slice(offset, offset + limit).map(decorate);
     timing?.mark('page', `${page.length}/${total} offset=${offset}`);
-    return sendJson(res, 200, { total, offset, limit, items: page });
+    // 池子还在后台灌的时候，这里的 total 只是「已载入的那部分」。
+    // 前端必须知道自己看到的不是全集，否则会以为作品丢了。
+    return sendJson(res, 200, {
+      total,
+      offset,
+      limit,
+      items: page,
+      poolLoading: state.poolLoad.loading,
+      poolLoaded: state.poolLoad.loaded,
+      poolTotal: state.poolLoad.total,
+    });
   }
 
   /* 右栏那 4 张卡片的账：**当前筛选下**的所有作品页。
@@ -7857,6 +8103,11 @@ async function handleApi(req, res, url) {
       applied.push('打开方式');
     }
 
+    if (touchedPaths.has('launch.maximized')) {
+      console.log(`[launch] maximize=${next.launch?.maximized === false ? '0' : '1'}`);
+      applied.push('窗口最大化');
+    }
+
     if (
       touchedPaths.has('download.avifQuality') ||
       touchedPaths.has('download.thumbQuality') ||
@@ -8006,6 +8257,15 @@ async function handleApi(req, res, url) {
       },
       downloaded: state.imageIndex.size,
       records: state.records.length,
+      // 全部作品池的载入进度：窗口先开、池子后灌，前端靠它显示
+      // 「正在载入 N / M」，并在 loading 变 false 时自动重拉一次。
+      pool: {
+        loading: state.poolLoad.loading,
+        loaded: state.poolLoad.loaded,
+        total: state.poolLoad.total,
+        error: state.poolLoad.error,
+        ms: state.poolLoad.ms,
+      },
       account: {
         uid: state.uid,
         name: state.accounts.accounts.find((item) => item.uid === state.uid)?.name ?? '',
@@ -8551,6 +8811,66 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true, job });
     } catch (err) {
       return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  /* 重建媒体索引：扫 images/ 与 images/orig/，以磁盘为准校正库里的索引。
+   *
+   * 这件事以前在**每次启动**时做（两万七千个文件 stat 两遍，冷启动近 4 秒）。
+   * 索引搬进数据库之后，启动只读库，于是它变成「需要时才点」的维护动作：
+   *   · 手动往 images/ 塞了文件、或从别的机器拷了图片过来；
+   *   · 怀疑索引和磁盘对不上（界面显示有版本、点开却是碎图 —— 虽然 resolve()
+   *     本身以文件系统为准，这类情况一般是文件真丢了）。
+   * 重建只校正「有没有 / 原图扩展名」，不会碰磁盘上的文件。
+   */
+  if (url === '/api/media/rebuild-index' && req.method === 'POST') {
+    try {
+      const job = startMediaJob('rebuild-index');
+      return sendJson(res, 200, { ok: true, job });
+    } catch (err) {
+      return sendJson(res, 409, { error: err.message });
+    }
+  }
+
+  /* 整理数据库：VACUUM 把库重写一遍，回收删东西留下的空闲页。
+   *
+   * 这条请求会**同步占满主线程** 2~4 秒（190 MB 的库实测 2.5 秒）——
+   * node:sqlite 只有同步 API，VACUUM 期间事件循环一次都不转，别的请求全排队。
+   * 前端为此铺了全屏遮挡，用户不会以为是假死。
+   *
+   * 两个必须拦的情况：
+   *   - 池子在载入：loadLooseArtworksBatched 的 stmt.iterate() 跨 await 让出事件循环，
+   *     语句没结束就 VACUUM 会直接报 "cannot VACUUM - SQL statements in progress"。
+   *   - 媒体任务在跑：它一样会写库，跟一次整库重写抢着来没有意义，等它停下再说。
+   */
+  if (url === '/api/media/vacuum' && req.method === 'POST') {
+    if (state.poolLoad?.loading) {
+      return sendJson(res, 409, { error: '全部作品池正在载入，等它载完再整理' });
+    }
+    if (mediaJob.running) {
+      return sendJson(res, 409, { error: '有媒体任务在跑，等它停下再整理' });
+    }
+
+    const before = await databaseSize();
+    const startedAt = Date.now();
+    try {
+      state.db.exec('VACUUM');
+      // WAL 模式下 VACUUM 把重建后的整库先写进 -wal，主库文件要 checkpoint 才真正缩小。
+      // 少这一步等于把膨胀从 .db 搬到 -wal，磁盘一个字节都没省。
+      const checkpoint = state.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+      const after = await databaseSize();
+      mediaStatsCache = { at: 0, data: null };
+      return sendJson(res, 200, {
+        ok: true,
+        ms: Date.now() - startedAt,
+        beforeBytes: before.bytes,
+        afterBytes: after.bytes,
+        reclaimed: Math.max(0, before.bytes - after.bytes),
+        // busy=1 说明有别的连接压着读事务，WAL 没能截断；界面据此提示「下次重启再收一次」
+        walTruncated: !Number(checkpoint?.busy),
+      });
+    } catch (err) {
+      return sendJson(res, 500, { error: `整理失败：${err.message}` });
     }
   }
 
@@ -9637,6 +9957,8 @@ function listen(port, attempt = 0) {
     console.log(`[launch] url=${url}`);
     // 托盘按这一行决定「打开前端」用哪种方式；配置里改了会再补发一次
     console.log(`[launch] browser=${state.config?.launch?.browser ?? 'edge-app'}`);
+    // 同一行的道理：托盘的「打开前端」要在 C# 里自己拼参数，也得知道要不要最大化
+    console.log(`[launch] maximize=${state.config?.launch?.maximized === false ? '0' : '1'}`);
     if (!process.argv.includes('--no-open')) openBrowser(url);
   });
 }
@@ -9695,6 +10017,23 @@ function findChrome() {
 }
 
 /**
+ * 应用窗口（edge-app / chrome-app）的启动参数。
+ *
+ * 抽出来是因为托盘 launcher 里有一份同样的拼法（launcher/PERView.cs: OpenFrontEnd），
+ * 两边参数顺序改了要一起改。
+ *
+ * 别再往这里加 `--start-maximized`：实测（2026-12-09）Chromium 对 `--app` 窗口直接忽略它，
+ * 传了也白传。最大化现在由启动器在窗口出来后用 Win32 ShowWindow 做，node 侧只负责发
+ * `[launch] maximize=` 告诉它开没开。
+ *
+ * `--window-size` 只影响第一次出现在盘上的尺寸：应用窗口会记住上次的尺寸/位置，
+ * 那玩意优先级比它高。
+ */
+function buildAppArgs(url) {
+  return [`--app=${url}`, '--window-size=1500,950'];
+}
+
+/**
  * 按 launch.browser 打开前端：
  *   edge-app / chrome-app  无地址栏的应用窗口（看着像独立程序）
  *   default                系统默认浏览器的普通标签页
@@ -9721,7 +10060,15 @@ function openBrowser(url) {
     console.log(`没找到 ${isChrome ? 'Chrome' : 'Edge'}，请手动打开 ${url}`);
     return;
   }
-  spawn(exe, [`--app=${url}`, '--window-size=1500,950'], { detached: true, stdio: 'ignore' }).unref();
+  // 动作行：启动器收到这行就开始等应用窗口出来，好让它在 C# 侧用 Win32 最大化
+  // （Chromium 的 --start-maximized 对 --app 窗口无效）。必须打在 spawn 之前 ——
+  // 窗口可能几百毫秒后就出现，反了就等不到。
+  // 只在实际开窗时打：`--no-open`（托盘重启那一路）不会走到这里。
+  console.log('[launch] opening=app');
+  spawn(exe, buildAppArgs(url), {
+    detached: true,
+    stdio: 'ignore',
+  }).unref();
   console.log('已在应用窗口中打开。');
 }
 
@@ -10142,10 +10489,32 @@ async function main() {
   await fsp.mkdir(TMP_DIR, { recursive: true });
   await fsp.mkdir(ORIG_DIR, { recursive: true });
 
-  // 媒体索引要在读记录之前建好：下面的 scanImages 会用它的原图扩展名信息
-  state.media = createMediaStore(IMAGES_DIR, { log: (text) => console.log(`  [媒体] ${text}`) });
-  const mediaScan = await state.media.scan();
-  console.log(`  媒体索引：${mediaScan.entries} 页（含原图与压缩版）`);
+  // 数据库：收藏 / 作品 / 作者 / 媒体索引的唯一落盘处。
+  // 必须赶在建媒体索引之前打开 —— 索引现在存在库里（以前是 images/media.json）。
+  // 库不存在时**不在启动里偷偷从 JSON 建库** —— 迁移是显式动作，跑
+  // `npm run migrate:sqlite`。这里只把话说清楚，别让人对着一屏空列表发懵。
+  try {
+    state.db = openDb(dbPath(ROOT), { create: false });
+  } catch (err) {
+    console.error(`\n找不到数据库：${path.relative(ROOT, dbPath(ROOT))}`);
+    console.error('  先把 data/ 里的收藏 JSON 导进来：npm run migrate:sqlite');
+    console.error(`  （${err.message}）\n`);
+    process.exit(1);
+  }
+  state.dbWriter = createWriter(state.db);
+
+  // 媒体索引：整份从库里读进内存。**不再扫目录** —— 扫两万七千个文件校正的事儿
+  // 挪到了「媒体维护 → 重建媒体索引」，启动路径上不再有这笔开销。
+  // 建好要赶在读记录之前：下面的 scanImages 会用它的原图扩展名信息。
+  state.media = createMediaStore(IMAGES_DIR, {
+    db: state.db,
+    log: (text) => console.log(`  [媒体] ${text}`),
+  });
+  const mediaLoad = state.media.load();
+  console.log(
+    `  媒体索引：${mediaLoad.entries} 个条目` +
+      (mediaLoad.imported ? '（刚从 media.json 迁入，原文件已删除）' : ''),
+  );
 
   state.config = await loadConfig();
   setupExitHandlers();
@@ -10187,18 +10556,7 @@ async function main() {
   const sweptTemps = await sweepTempFiles(state.dataDir).catch(() => []);
   if (sweptTemps.length > 0) console.log(`  清掉遗留临时文件：${sweptTemps.length} 个`);
 
-  // 数据库：收藏 / 作品 / 作者三层的唯一落盘处。
-  // 库不存在时**不在启动里偷偷从 JSON 建库** —— 迁移是显式动作，跑
-  // `npm run migrate:sqlite`。这里只把话说清楚，别让人对着一屏空列表发懵。
-  try {
-    state.db = openDb(dbPath(ROOT), { create: false });
-  } catch (err) {
-    console.error(`\n找不到数据库：${path.relative(ROOT, dbPath(ROOT))}`);
-    console.error('  先把 data/ 里的收藏 JSON 导进来：npm run migrate:sqlite');
-    console.error(`  （${err.message}）\n`);
-    process.exit(1);
-  }
-  state.dbWriter = createWriter(state.db);
+  // 数据库在上面就开好了（媒体索引用它），这里只补上内存副本。
 
   // 内存副本。改完就写，不做防抖 —— 单条改动是一条 UPDATE，没有等的理由。
   // 写失败时脏标记留着，靠重试定时器再试，数据始终在内存里。
@@ -10210,7 +10568,9 @@ async function main() {
     },
   });
 
-  await loadRecords();
+  // 只读收藏（约 0.6 秒）。全部作品池那 60 万条不在这里等 ——
+  // 窗口先开出来，池子在 listen 之后由 startPoolLoad() 后台灌。
+  await loadBookmarkRecords();
   await loadArtistsIntoState();
   await loadFollowsIntoState();
   await loadAvatarMissing();
@@ -10228,7 +10588,9 @@ async function main() {
     log: (text) => console.log(`  [标签组] ${text}`),
   });
 
-  console.log(`已加载 ${state.records.length} 条记录，${state.imageIndex.size} 个作品已下载。`);
+  console.log(
+    `收藏已加载 ${state.records.length} 条，${state.imageIndex.size} 个作品已下载；全部作品随后载入。`,
+  );
 
   const guardStatus = state.guard.status();
   if (guardStatus.blocked) {
@@ -10250,13 +10612,27 @@ async function main() {
   // 关注列表每天自动补一次（距上次超过 24 小时才真去拉，且会避开同步/抓取）
   startFollowsScheduler();
 
-  // 到期的作者每 5 分钟扫一次（每轮最多 3 位，别的活在做就让路）
-  startAutoFetchScheduler();
-
   // 端口来自 config.launch.port（默认 7788）；占用时 listen() 自动 +1，
   // 所以 launcher 必须认 [launch] url= 那行握手，不能自己拼。
   const preferredPort = Number(state.config.launch?.port) || BASE_PORT;
   listen(preferredPort);
+
+  // listen() 内部是异步的（回调里打 [launch] url= 那行握手，启动器靠它开窗口）。
+  // 往后推一个 tick 再开始灌池子，保证握手先出去、窗口先弹出来。
+  const poolTask = new Promise((resolve) => {
+    setImmediate(() => resolve(startPoolLoad()));
+  }).then((task) => task);
+
+  // 「到期的作者」那套扫描会调 absorbLooseForArtist，它要往 state.looseRecords 里补东西 ——
+  // 池子还没就绪时跑会补进一份不完整的列表，所以等它载完再启动。
+  // 这是 5 分钟一轮的活，晚十几秒开始没有任何影响。
+  void poolTask.then(() => {
+    if (state.poolLoad.error) {
+      console.warn('  全部作品池没载进来，自动抓取调度暂不启动（重启程序可重试）');
+      return;
+    }
+    startAutoFetchScheduler();
+  });
 }
 
 main().catch((err) => {
