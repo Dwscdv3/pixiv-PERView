@@ -30,6 +30,7 @@ import { httpsGetWithRetry, httpsRequestWithRetry } from './http.mjs';
 import { htmlToText } from './html-text.mjs';
 import { internString } from './intern.mjs';
 import { publishedMsOf } from './time.mjs';
+import { seriesFields } from './series.mjs';
 
 const ORIGIN = 'https://www.pixiv.net';
 
@@ -632,6 +633,7 @@ export function normalizeIllust(raw, bookmark) {
     pid,
     bid: bookmarkId(bookmark),
     type: ILLUST_TYPE_LABEL[raw.illustType] ?? 'illust',
+    ...seriesFields(raw),
     title: raw.title ?? raw.illustTitle ?? '',
     // 接口给的是 HTML 片段（<br />、<a>、`&#44;` 这类实体），入库前统一转纯文本
     description: htmlToText(raw.description),
@@ -677,6 +679,7 @@ export function normalizeNovel(raw, bookmark) {
     pid,
     bid: bookmarkId(bookmark),
     type: 'novel',
+    ...seriesFields(raw),
     title: raw.title ?? '',
     // 接口给的是 HTML 片段（<br />、<a>、`&#44;` 这类实体），入库前统一转纯文本
     description: htmlToText(raw.description),

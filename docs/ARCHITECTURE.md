@@ -60,6 +60,8 @@ flowchart LR
 | 收藏 | `bookmarks(account,pid)` | `source` 是属性。`bid`、`bookmark_tags`、`private_bookmark`、`removed` 在此层。一个账号同一作品至多一条 |
 | 同步进度 | `source_meta(account,source)` | `max_bid` 对应内存 `maxBid`，按账号和来源独立推进。`source_total` 为远端报告数量 |
 | 浏览与分享 | `artwork_views(account,pid)`、`share_log` | 前者最后查看时间，后者追加分享事件，可有多条。浏览不产生收藏，分享目标和成功页数按发送时记录 |
+| 小说阅读 | `novel_progress(account,pid)`、`novel_marks(account,pid,position)`、`novel_images(pid,image_id)` | 进度和书签属于本地账号，插图地址和媒体跨账号共享。只读小说不会创建收藏 |
+| 漫画与小说系列 | `series_works(kind,pid)`、`series_pages(account,kind,series_id,page)` | 作品层保存系列编号、标题和序号。可见目录按账号、类型和页码隔离，库内状态每次读取时重新判断 |
 | 作者 | `artists(artist_id)` 跨账号 | 资料、`last_sync`、`next_check_at` 共享。`artist_ratings(account,artist_id)` 独立，调度读跨账号最高分 |
 | 关注和标签组 | `follows(account,artist_id)`、`tag_groups(account,group_id,tag)` | 私密关注是关系属性。`meta` 的 `follows:<uid>` 记录刷新时间。标签组替换按账号事务执行 |
 | 媒体 | `media_files(key)`、`media_versions(key,quality)`、`page_sizes(pid,page)` | 共享。媒体表记原图、版本和视频参数。`page_sizes` 保存历史原始大小，原件清理后还用于统计，动图包页号 `-1` |
@@ -137,6 +139,19 @@ flowchart LR
 2. `scanMediaFiles` 分别列举主图、原图、缩略图目录。仅对识别出的媒体文件取大小，每个目录每批最多 64 个。缩略图的实际占用包含旧文件与动图海报，质量升级另按 `parseThumbName` 排名。头像只看文件名。缺目录、部分文件不可读时统计可能偏小。
 3. [计算规则](../src/media-usage.mjs)的 `mediaUsage` 只读扫描结果和入口提供的尺寸、账号收藏及配置。主图计入所有版本的磁盘大小，压缩率只取最高档与已登记的原始大小。动图缺登记时可用磁盘 zip 取样。`missingPageSizes` 同时服务于面板计数和补录任务，只有任务需要构造并排序明细。
 4. [面板](../web/media-panel.js)根据统计生成行。未收藏清理排除任一账号仍有收藏记录或标为失效的作品。执行携带 `preview`，由[清理模块](../server/cleanup.mjs)校验账号、时效和预览文件，在删除前重查引用、活动任务及文件身份。
+
+<a id="novel-reader"></a>
+### 小说阅读器
+
+- `GET /api/novel/{pid}?reader=1` 返回 `pid, content, cover, reading`，读取本地正文不等封面。无此参数的旧调用仍会尝试补封面。阅读器可带 `uid` 核对发起账号。去除下载器的四行抬头、统一 LF 后，按正文 UTF-16 偏移保存位置。手工修改正文可能导致原位置偏移。
+- `POST /api/novel-reading/{pid}` 接收 `uid, position, op`。进度用 `progress` 和整数 `percent`，书签用 `mark` 和至多 240 个字符的 `note`，删除用 `delete`。编辑和删除带原 `updated`，账号或版本冲突返回 409。列表的小说行带 `readingPercent`。排版保存在全局界面偏好 `reader`。
+- [解析](../web/novel-markup.js)保留作者分页和原文坐标。[阅读器](../web/novel-reader.js)可连续滚动、按作者分页或整屏翻页。整屏模式由[浏览器多栏布局](../web/novel-pages.js)分行，作者分页强制另起一栏。目录和书签显示当前排版的页码，正文内的页码链接始终指向作者页。
+- 上传插图 `GET /api/novel-image/{pid}/{id}` 只读 `images/novel-{pid}-{id}.img`。点击补取才对同一路径带 `uid` 发 POST。老正文缺映射时，只补详情里与本地正文对应的可信图址，保留原文。文件单独计入小说占用，不进入批量清理。引用作品先取 `/api/full/{pid}/{page}?localOnly=1`，点击后才尝试原有下载路径，未入库、已失效或无法下载的作品可能只显示占位。
+- 选中文字后悬浮工具条提供书签和复制。书签可传不含末端的 `end`，和起点一样按规范化正文的 UTF-16 偏移计。右栏可以单独收起。整屏模式每张纸按 1∶√2 缩放。
+- [翻页](../web/novel-curl.js)用抓取高度和横纵位移确定折痕，把两面靠近折痕的内容沿圆弧分段投影。单页纸背透出淡墨，双页纸背显示相邻页。动画只临时复制可见片段，翻完或取消后移除。拖动预览期间不提交新进度，单纯上下拖动不会翻页。
+- 小说阅读器和漫画大图共用[系列目录](../web/series.js)。[系列归属](../src/series.mjs)随列表和详情补充，缺字段时保留已知值。切到系列时请求 `GET /api/series/{pid}?uid=…&p=1`。[服务](../server/series.mjs)优先读当前账号缓存，归属未知时按需补详情。小说一次读取标题，漫画按站点页码读取。刷新传 `refresh=1`，有效新目录与旧分页失效在同一事务提交。失败时提示来源，回退到该账号的缓存或库内已知条目。
+- `GET /api/series-work/{pid}?uid=…` 只返回当前库中已有的记录，打开后沿用对应查看器的下载逻辑。库外条目可跳转 Pixiv，浏览目录不会新增作品或收藏。
+- v18 在原升级事务内创建三张阅读表。v19 新增两张系列表，并为旧书签添加可空的 `end_position`，无需扫描旧正文。备份时保留一致的 SQLite 快照和 `images/` 下的正文及插图。升级失败由事务回滚。早期版本拒绝打开新版库，如需退回，请恢复升级前的备份，不要手改版本号。
 
 ## 5. 浏览器契约
 

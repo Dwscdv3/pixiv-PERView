@@ -266,8 +266,8 @@ test('迁移期间导入失败会回滚版本、索引和数据', async (t) => {
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name='media_files_pid'").get());
   assert.equal(db.prepare('SELECT count(*) AS n FROM bookmarks').get().n, 0);
   openDb(file).close();
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 17);
-  db.exec('PRAGMA user_version=18');
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 19);
+  db.exec('PRAGMA user_version=20');
   assert.throws(() => openDb(file), /匹配的新版/);
 });
 

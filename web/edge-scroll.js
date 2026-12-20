@@ -41,6 +41,7 @@
 
     // —— 小说阅读器 ——
     { sel: '#reader .rd-side', side: 'left', z: 62 },
+    { sel: '#reader .rd-shelf', side: 'right', z: 62 },
     { sel: '#reader .rd-body', side: 'right', z: 62 },
 
     // —— 弹窗 ——

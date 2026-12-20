@@ -1,5 +1,6 @@
 /* 深色底更省眼，也让图片本身成为唯一亮点 */
 :root {
+  --ui-font: "Noto Sans SC Medium", "Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", DengXian, SimSun, sans-serif;
   --bg: #14161a;
   --panel: #1b1e24;
   --panel-2: #23272f;
@@ -50,8 +51,10 @@ html, body {
   height: 100%;
   background: var(--bg);
   color: var(--text);
-  font: 13px/1.5 "Noto Sans SC Medium", system-ui, sans-serif;
+  font: 13px/1.5 var(--ui-font);
 }
+
+button, input, select, textarea, option { font-family: var(--ui-font); }
 
 body {
   display: flex;
@@ -454,7 +457,7 @@ body {
 /* 条件词用等宽字体，比浏览器的默认 monospace（Courier 系）利落得多 */
 .sg-item code {
   color: var(--accent);
-  font-family: "Cascadia Code", "Cascadia Mono", Consolas, "Noto Sans SC Medium", monospace;
+  font-family: "Cascadia Code", "Cascadia Mono", Consolas, var(--ui-font);
   font-size: 11.5px;
   letter-spacing: -.1px;
 }
@@ -803,6 +806,25 @@ body {
 }
 
 .author-filter[hidden] { display: none; }
+
+/* 留在列表滚动区外，虚拟列表的最后一行也能完整露出。 */
+#addAuthor {
+  flex: none;
+  margin: 8px;
+  color: var(--accent);
+}
+#addAuthor:hover { border-color: var(--accent); }
+
+#addAuthorDialog {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  width: min(400px, calc(100vw - 32px));
+}
+#addAuthorDialog::backdrop { background: rgba(0, 0, 0, .58); }
+#addAuthorDialog .bm-sub { color: var(--muted); font-size: 11px; }
+#addAuthorError { color: var(--danger); overflow-wrap: anywhere; }
 
 /* 作者面板的排序下拉：和顶栏 .filters select 同一身衣服，只是压小一号 */
 .af-select {
@@ -1329,7 +1351,7 @@ body {
   display: grid;
   grid-template-columns: 6px minmax(0, 1fr) 38px 44px 54px 22px;
   align-items: center;
-  gap: 5px;
+  gap: 3px;
   /* 有按钮的行会被 22px 的按钮撑高一点：给个统一最小高度，行距才不会被按钮带得忽高忽低 */
   min-height: 22px;
 }
@@ -1347,10 +1369,11 @@ body {
 .dl-name {
   min-width: 0;
   color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-wrap: balance;
 }
+
+/* 没有压缩率时让名称占用空列，窄侧栏可换行，文件数和大小仍然对齐。 */
+.dl-name.wide { grid-column: span 2; }
 
 /* 数值列：右对齐 + 等宽数字，位数不同也能上下对齐 */
 .dl-num {
@@ -2410,6 +2433,31 @@ body.right-open .edge-right { right: var(--side-right); }
 }
 
 .lb-pages:empty { display: none; }
+.lb-pages:has(.lb-tabs) { overflow: hidden; color: #f1f4fa; font-size: 13px; }
+.lb-sheet-list, .lb-pages .series-list { overflow: auto; scrollbar-width: thin; }
+.lb-sheet-list { display: flex; flex-direction: column; gap: 10px; }
+.lb-tabs { display: flex; border-bottom: 1px solid #fff2; }
+.lb-tabs button, .lb-pages .series-list button {
+  font: inherit; color: inherit; background: none; padding: 7px 8px; border: none; cursor: pointer;
+}
+.lb-tabs button { flex: 1; }
+.lb-tabs button[aria-pressed=true] { border-bottom: 2px solid var(--accent); font-weight: bold; }
+.lb-pages .series-list button:enabled:hover, .lb-pages .series-list [aria-current] { background: #ffffff18; }
+.series-list { overflow-wrap: anywhere; }
+.series-head, .series-pages { display: flex; justify-content: space-between; gap: 6px; align-items: center; }
+.series-head button { flex: none; }
+.lb-pages .series-head, .lb-pages .series-pages { position: sticky; background: #1c212a; z-index: 1; min-height: 34px; }
+.lb-pages .series-head { top: 0; }
+.lb-pages .series-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-pages .series-pages { top: 34px; }
+.series-list .series-entry {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 10px 8px;
+  width: 100%; border-radius: 7px; text-align: left; white-space: normal; line-height: 1.6;
+}
+.series-list .series-entry[aria-current] { opacity: 1; cursor: default; }
+.series-list small, .series-list p { opacity: .72; font-size: 12px; }
+.series-list .series-pages button { font-size: 12px; padding: 6px; }
+.series-list button:disabled:not([aria-current]) { opacity: .45; cursor: default; }
 
 .lb-page-thumb {
   position: relative;
@@ -2676,106 +2724,6 @@ body.right-open .edge-right { right: var(--side-right); }
 /* 面板是否「有内容」看详情区：面板本身常驻着空的 body 与可能的媒体条 */
 .lightbox:not(:has(.lb-panel-body > *)) .lb-next { right: 12px; }
 
-/* ---------- 小说阅读器 ---------- */
-
-.reader {
-  position: fixed;
-  inset: 0;
-  background: var(--bg);
-  z-index: 60;
-  /* 左栏吃剩余空间，正文固定上限、两边等宽 —— 正文正好落在窗口中间 */
-  display: grid;
-  grid-template-columns: minmax(300px, 1fr) minmax(0, 900px) minmax(0, 1fr);
-}
-
-.reader[hidden] { display: none; }
-
-.rd-side {
-  padding: 32px 22px;
-  border-right: 1px solid var(--line);
-  overflow-y: auto;
-  background: var(--panel);
-}
-
-/* 左栏变宽只加在背景上，内容仍按原来的 256px 排（300 - 左右 padding） */
-.rd-side-inner { width: 256px; }
-
-.rd-cover {
-  /* 占满左栏整宽（连侧栏 padding 一起），但高度封顶：
-     封面比例再长也不会把侧栏的垂直空间吃光 */
-  width: calc(100% + 44px);
-  height: clamp(160px, 36vh, 360px);
-  margin: 0 -22px 16px;
-  border-radius: 10px;
-  overflow: hidden;
-  background: var(--panel-2);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.rd-cover img { width: 100%; height: 100%; object-fit: contain; display: block; }
-
-.rd-side h3 {
-  margin: 0 0 6px;
-  font-size: 14px;
-  line-height: 1.5;
-  font-weight: 600;
-  word-break: break-word;
-}
-
-.rd-author { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
-
-.rd-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 16px; }
-
-.rd-tags span {
-  font-size: 10px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: rgba(255, 255, 255, .08);
-  color: #9aa4b3;
-}
-
-.rd-edit {
-  display: inline-block;
-  margin-bottom: 14px;
-  padding: 4px 10px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--panel-2);
-  color: #b9c2d0;
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-  transition: color .15s, border-color .15s;
-}
-
-.rd-edit:hover { color: var(--accent); border-color: var(--accent); }
-
-.rd-side a {
-  color: var(--accent);
-  font-size: 12px;
-  text-decoration: none;
-}
-
-.rd-side a:hover { text-decoration: underline; }
-
-.rd-body {
-  grid-column: 2;
-  width: 100%;
-  overflow-y: auto;
-  padding: 40px 56px 80px;
-  font-size: 15px;
-  line-height: 2.05;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: #dde2ea;
-  max-width: 900px;
-}
-
-.rd-body .rd-loading { color: var(--muted); font-size: 13px; }
 
 @media (max-width: 1100px) {
   :root { --side-left: 210px; --side-right: 250px; }
@@ -3902,6 +3850,7 @@ body.bm-open { overflow: hidden; }
 .side-list,
 .lb-pages,
 .rd-side,
+.rd-shelf,
 .grid-wrap,
 .side-right,
 .lb-panel-body,
@@ -3921,6 +3870,7 @@ body.bm-open { overflow: hidden; }
 .side-list::-webkit-scrollbar,
 .lb-pages::-webkit-scrollbar,
 .rd-side::-webkit-scrollbar,
+.rd-shelf::-webkit-scrollbar,
 .grid-wrap::-webkit-scrollbar,
 .side-right::-webkit-scrollbar,
 .lb-panel-body::-webkit-scrollbar,

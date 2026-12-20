@@ -123,6 +123,9 @@ import { htmlToText } from '../src/html-text.mjs';
 import { inScope, pageStats, missingFirst, poolFor, scopeIsOpen, scopeOf, countSources } from '../src/catalog-scope.mjs';
 import { createPoolStage, createRecordSelector, listAuthors, createTagPanel } from './catalog.mjs';
 import { createAvatarRequests } from './avatar-requests.mjs';
+import { createNovelImages, novelContent, readReading, rememberImages, saveReading, writeAtomic } from './novel-reader.mjs';
+import { createSeriesService, rememberSeries } from './series.mjs';
+import { addArtist, artistProfileFields } from './artist-profile.mjs';
 import {
   applyUserDataDir,
   ensureUserDirs,
@@ -179,6 +182,7 @@ const state = {
   docs: null, // 内存副本，落盘由它安排，见 src/live-docs.mjs
   db: null, // data/PERView.db，见 src/db.mjs
   dbWriter: null, // 预编译好的写入语句
+  readingPercent: null,
   byPid: new Map(), // pid -> 记录，入队和队列快照里高频查
   bySource: new Map(), // sourceKey -> 记录数
   byType: new Map(), // type -> 记录数（illust / manga / ugoira / novel）
@@ -1785,7 +1789,9 @@ async function writeNovelText(pid, body) {
   ].join('\n');
 
   const text = `${header}${content}\n`;
-  await fsp.writeFile(path.join(IMAGES_DIR, `${key}.txt`), text, 'utf8');
+  await writeAtomic(path.join(IMAGES_DIR, `${key}.txt`), text);
+  rememberImages(state.db, key, content, body?.images);
+  mediaStats.invalidate();
 
   const entry = state.imageIndex.get(key) ?? { pages: new Set(), ugoira: false };
   entry.novel = true;
@@ -4805,6 +4811,7 @@ async function runNovelTask(task) {
     });
     await bumpQuota({ requests: 1 });
 
+    rememberSeries(state.dbWriter, 'novel', pid, body);
     const url = novelCoverUrl(body?.coverUrl ?? '');
     if (url && url !== record.cover_url) {
       record.cover_url = url;
@@ -5647,19 +5654,58 @@ function searchParams(url) {
   return new URL(url, 'http://127.0.0.1').searchParams;
 }
 
-/** 确保小说正文和封面在本地，缺就现抓。封面走和图片下载同一条管道。 */
-async function ensureNovel(pid) {
+async function assertInteractiveDownload() {
+  await state.guard.assertAllowed();
+  if (guardBlocked()) throw new Error('下载已暂停或今日额度已用完');
+}
+
+async function requestDetail(path, params) {
+  await assertInteractiveDownload();
+  const body = await state.client.ajax(path, { lang: 'zh', ...params }, { fast: true });
+  await bumpQuota({ requests: 1 });
+  return body;
+}
+
+const seriesService = createSeriesService({ state, request: requestDetail });
+
+async function novelDetail(pid) {
+  const body = await requestDetail('/ajax/novel/' + pid);
+  rememberSeries(state.dbWriter, 'novel', pid, body);
+  return body;
+}
+
+const novelImages = createNovelImages({
+  dir: IMAGES_DIR,
+  database: () => state.db,
+  detail: novelDetail,
+  download: url => state.imageLimiter.run(async () => {
+    await assertInteractiveDownload();
+    const response = await httpsGetWithRetry(url, {
+      proxy: state.config?.proxy, binary: true, timeoutMs: 30000,
+      headers: { Referer: 'https://www.pixiv.net/', 'User-Agent': state.client.userAgent || 'Mozilla/5.0', Accept: 'image/*' },
+    });
+    if (response.status !== 200) throw new Error('插图请求失败 HTTP ' + response.status);
+    return response.buffer;
+  }, { fast: true }),
+  saved(bytes) {
+    mediaStats.invalidate();
+    return bumpQuota({ files: 1, bytes });
+  },
+});
+
+/** 阅读器可只取正文，离线打开不等封面请求。 */
+async function ensureNovel(pid, textOnly = false) {
   const key = String(pid);
   const txtPath = path.join(IMAGES_DIR, `${key}.txt`);
   const needText = !fs.existsSync(txtPath);
-  const needCover = !hasLocalCover(key);
+  const needCover = !textOnly && !hasLocalCover(key);
   const record = state.byPid.get(key) ?? null;
 
   // 正文和封面都可能单独缺失（老数据只有 txt），所以按需取详情
   let body = null;
   if (needText || (needCover && !novelCoverUrl(record?.cover_url ?? ''))) {
     // 打开小说阅读器是用户动作：走快速车道，pacer 休息时也立刻给
-    body = await state.client.ajax(`/ajax/novel/${key}`, { lang: 'zh' }, { fast: true });
+    body = await novelDetail(key);
 
     const url = novelCoverUrl(body?.coverUrl ?? '');
     if (url && record && url !== record.cover_url) {
@@ -5668,10 +5714,14 @@ async function ensureNovel(pid) {
     }
   }
 
-  if (needText && body) await writeNovelText(key, body);
+  if (needText && body) {
+    const bytes = await writeNovelText(key, body);
+    await bumpQuota({ files: 1, bytes });
+  }
 
   if (needCover) {
     try {
+      await assertInteractiveDownload();
       await ensureCoverDownload(key, {
         fast: true,
         record,
@@ -5809,6 +5859,7 @@ async function ensureDescription(pid, { fast = true } = {}) {
     }
     descFailed.delete(key);
 
+    rememberSeries(state.dbWriter, 'manga', key, body);
     const text = descriptionTextOf(body);
     if (text) {
       record.description = text;
@@ -5984,6 +6035,7 @@ async function refreshDescription(pid) {
     return { state: 'error', description: '', message };
   }
 
+  rememberSeries(state.dbWriter, 'manga', key, body);
   const text = descriptionTextOf(body);
   if (text) {
     record.description = text;
@@ -6187,33 +6239,14 @@ function avatarPathOf(uid) {
   return fs.existsSync(target) ? target : null;
 }
 
-/**
- * 作者资料字段。full=1 才有简介和联系方式；关注列表只给 userComment（简介）。
- *
- * social 是个对象：`{ twitter: { url }, pawoo: { url } }`，缺的键整个不出现。
- */
-function artistProfileFields(body) {
-  const social = body?.social ?? {};
-  const link = (key) => String(social?.[key]?.url ?? '');
-  return {
-    bio: String(body?.comment ?? ''),
-    webpage: String(body?.webpage ?? '').trim(),
-    twitter: link('twitter'),
-    instagram: link('instagram'),
-    pawoo: link('pawoo'),
-  };
-}
-
 /** 把一份 /ajax/user?full=1 的响应落库，并同步内存里的作者索引。 */
 function saveArtistProfile(uid, body) {
   const key = String(uid);
   const fields = artistProfileFields(body);
-  const name = String(body?.name ?? '').trim();
-  const at = new Date().toISOString();
-  updateArtist(state.db, key, { ...fields, ...(name ? { name } : {}), profile_at: at });
+  updateArtist(state.db, key, fields);
 
   const row = state.artists.get(key);
-  if (row) Object.assign(row, fields, name ? { name } : {}, { profile_at: at });
+  if (row) Object.assign(row, fields);
 }
 
 async function ensureAvatar(uid, current) {
@@ -6311,6 +6344,10 @@ function decorate(record, downloading) {
     x_restrict: record.x_restrict ?? 0,
     ai_type: record.ai_type ?? 0,
     text_length: record.text_length ?? '',
+    ...(record.type === 'novel' ? {
+      language: record.language ?? '',
+      readingPercent: state.readingPercent.get(state.uid, String(record.pid))?.percent ?? 0,
+    } : {}),
     tags: record.tags ?? [],
     bookmark_tags: record.bookmark_tags ?? [],
     status: record.status ?? '',
@@ -6468,16 +6505,70 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
-  // 小说正文（缺就现抓，含封面）
+  if (url.startsWith('/api/series/') || url.startsWith('/api/series-work/')) {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: '仅接受 GET' });
+    const uid = params.get('uid');
+    if (!uid || uid !== state.uid) return sendJson(res, 409, { error: '当前账号已变更' });
+    const pid = /^\/api\/series(?:-work)?\/(\d{1,20})$/.exec(url.split('?')[0])?.[1];
+    const record = state.byPid.get(pid);
+    if (!record) return sendJson(res, 404, { error: '作品不在当前库中' });
+    if (url.startsWith('/api/series-work/')) return sendJson(res, 200, decorate(record));
+    try {
+      const page = Number(params.get('p') ?? 1);
+      const data = await seriesService.read(uid, pid, page, params.get('refresh') === '1');
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { error: err.message });
+    }
+  }
+
+  if (url.startsWith('/api/novel-reading/')) {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: '仅接受 POST' });
+    const pid = /^\/api\/novel-reading\/(\d{1,20})$/.exec(url)?.[1];
+    if (!pid || state.byPid.get(pid)?.type !== 'novel') return sendJson(res, 404, { error: '小说不存在' });
+    try {
+      req.setEncoding('utf8');
+      const body = await readBody(req);
+      return sendJson(res, 200, saveReading(state.db, state.uid, pid, body));
+    } catch (err) {
+      return sendJson(res, err.statusCode ?? 400, { error: err.message });
+    }
+  }
+
+  if (url.startsWith('/api/novel-image/')) {
+    const match = /^\/api\/novel-image\/(\d{1,20})\/(\d{1,20})$/.exec(url.split('?')[0]);
+    if (!match) return sendJson(res, 400, { error: '插图参数无效' });
+    const [, pid, id] = match;
+    try {
+      if (req.method === 'POST') {
+        if (!state.uid || params.get('uid') !== state.uid) return sendJson(res, 409, { error: '当前账号已变更' });
+        if (state.byPid.get(pid)?.type !== 'novel') return sendJson(res, 404, { error: '小说不存在' });
+        await novelImages.fetchImage(pid, id);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (!['GET', 'HEAD'].includes(req.method)) return sendJson(res, 405, { error: '请求方法无效' });
+      const local = await novelImages.local(pid, id);
+      if (!local) return sendJson(res, 404, { error: '尚无插图' });
+      return sendFile(res, local.file, ORIG_CONTENT_TYPES[local.type], 'private, max-age=86400',
+        { 'X-Content-Type-Options': 'nosniff' });
+    } catch (err) {
+      return sendJson(res, err.statusCode ?? 502, { error: err.message });
+    }
+  }
+
+  // 小说正文（缺就现抓，旧调用默认包含封面）
   if (url.startsWith('/api/novel/')) {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: '仅接受 GET' });
     const pid = url.replace(/^\/api\/novel\//, '').split('?')[0];
     if (!/^\d+$/.test(pid)) return sendJson(res, 400, { error: 'pid 不合法' });
     try {
-      const { txtPath, cover } = await ensureNovel(pid);
+      if (params.has('uid') && params.get('uid') !== state.uid) return sendJson(res, 409, { error: '当前账号已变更' });
+      const reader = params.get('reader') === '1';
+      const { txtPath, cover } = await ensureNovel(pid, reader);
+      if (params.get('cover') === '1') return sendJson(res, 200, { pid, cover });
       const raw = await fsp.readFile(txtPath, 'utf8');
-      // 去掉开头那几行 # 抬头，正文单独返回
-      const content = raw.replace(/^#[^\n]*\n/gm, '').trim();
-      return sendJson(res, 200, { pid, content, cover });
+      const reading = reader ? readReading(state.db, state.uid, pid) : undefined;
+      return sendJson(res, 200, { pid, content: novelContent(raw), cover, reading });
     } catch (err) {
       return sendJson(res, 502, { error: err.message });
     }
@@ -6511,6 +6602,25 @@ async function handleApi(req, res, url) {
 
   if (url.startsWith('/api/pagescope')) {
     return sendJson(res, 200, await selector.counts(params, catalogHasCover, timing));
+  }
+
+  if (url === '/api/artist/add' && req.method === 'POST') {
+    // 整个请求由 session.run 覆盖，返回之前不能切号或换凭据。
+    const uid = state.uid;
+    const body = await readBody(req);
+    try {
+      const result = await addArtist(body?.input, {
+        db: state.db, client: state.client, guard: state.guard,
+        getArtists: () => state.artists,
+        current: () => uid === state.uid,
+      });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      const blocked = err.name === 'GuardTripped' || err.name === 'DailyLimitReached';
+      // pixiv 的业务错误也可能走 HTTP 200。
+      const status = err.status >= 400 && err.status < 600 ? err.status : 502;
+      return sendJson(res, blocked ? 429 : status, { error: err.message });
+    }
   }
 
   if (url.startsWith('/api/authors')) {
@@ -8408,7 +8518,16 @@ async function serveImage(req, res, url, kind) {
 
   // 大图：默认原图优先；显式要某一版而本地没有时，按需补那一版（第 16 条）
   try {
-    const want = searchParams(url).get('v'); // 'orig' | 'compressed' | null
+    const params = searchParams(url);
+    const want = params.get('v'); // 'orig' | 'compressed' | null
+    if (params.has('uid') && params.get('uid') !== state.uid) return sendJson(res, 409, { error: '当前账号已变更' });
+    if (params.get('localOnly') === '1') {
+      const local = state.media?.resolve(pid, page);
+      const file = want === 'orig' ? local?.origPath : want === 'compressed' ? local?.avifPath
+        : local?.origPath ?? local?.avifPath;
+      if (!file) return sendJson(res, 404, { error: '本地没有这一页' });
+      return sendFile(res, file, contentTypeOfPath(file), 'public, max-age=604800');
+    }
 
     if (want === 'orig') {
       const resolved = state.media?.resolve(pid, page);
@@ -9086,6 +9205,7 @@ async function main() {
     process.exit(1);
   }
   state.dbWriter = createWriter(state.db);
+  state.readingPercent = state.db.prepare('SELECT percent FROM novel_progress WHERE account=? AND pid=?');
 
   // 媒体索引：整份从库里读进内存。**不再扫目录** —— 扫两万七千个文件校正的事儿
   // 挪到了「媒体维护 → 重建媒体索引」，启动路径上不再有这笔开销。

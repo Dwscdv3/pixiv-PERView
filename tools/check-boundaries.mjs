@@ -17,8 +17,9 @@ if (!vm.SourceTextModule) {
 const root = path.resolve(import.meta.dirname, '..');
 const rules = new Set([
   'artist-schedule', 'catalog-scope', 'html-text', 'intern', 'magick', 'media-usage', 'placeholder', 'query',
-  'queue-order', 'rating', 'record-order', 'tag-convert', 'tag-index', 'tag-summary', 'time',
+  'queue-order', 'rating', 'record-order', 'series', 'tag-convert', 'tag-index', 'tag-summary', 'time',
 ].map((name) => 'src/' + name + '.mjs'));
+rules.add('web/novel-markup.js');
 const entry = 'server/server.mjs';
 const tests = 'src/selftest.mjs';
 const errors = new Set();

@@ -9,11 +9,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRecordSelector, listAuthors, listTags, recordPage } from '../server/catalog.mjs';
+import { addArtist, artistIdFromInput } from '../server/artist-profile.mjs';
 import { countSelection, countSources, pageStats } from '../src/catalog-scope.mjs';
 import { createTagIndex } from '../src/tag-index.mjs';
 import {
   artistWorks, createWriter, loadLooseArtworks, loadLooseArtworksBatched,
-  loadLooseByArtist, loadRecords, openDb, recordView,
+  loadArtists, loadLooseByArtist, loadRecords, openDb, recordView,
 } from '../src/db.mjs';
 
 const params = (query) => new URLSearchParams(query);
@@ -38,6 +39,77 @@ function fixture() {
     artists: new Map([['30', { name: 'Zero' }]]), artistWorks: new Map([['10', 12]]),
   };
 }
+
+test('手动添加只接受正整数 UID 或 pixiv 用户主页，排除作品号链接', () => {
+  for (const input of [' 42 ', 'https://www.pixiv.net/users/42?x=1', 'https://pixiv.net/en/users/42/artworks']) {
+    assert.equal(artistIdFromInput(input), '42');
+  }
+  for (const input of [null, '', '0', '-42', '42x', 'https://www.pixiv.net/artworks/42',
+    'https://other.example/users/42', 'https://pixiv.net/users/0', '9'.repeat(100)]) {
+    assert.equal(artistIdFromInput(input), null);
+  }
+});
+
+test('添加作者持久化资料，零作品可见，不改变关注，重复添加不再请求', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'perview-artist-'));
+  const file = path.join(dir, 'fixture.db');
+  let db = openDb(file, { create: true });
+  t.after(async () => { db.close(); await rm(dir, { recursive: true, force: true }); });
+  const view = fixture();
+  let requests = 0;
+  const context = {
+    db, getArtists: () => view.artists, current: () => true,
+    guard: { assertAllowed() {}, bump(delta) { requests += delta.requests; } },
+    client: { async ajax(url, params) {
+      assert.equal(url, '/ajax/user/42');
+      assert.equal(params.full, 1);
+      return { userId: '42', name: ' 新作者 ', comment: '简介' };
+    } },
+  };
+  const result = await addArtist('https://www.pixiv.net/users/42', context);
+  assert.deepEqual(result, { added: true, artist_id: '42', name: '新作者' });
+  const row = (query) => listAuthors(view, params(query), new Map()).authors.find((a) => a.author_id === '42');
+  assert.equal(row('').name, '新作者');
+  assert.equal(row('').works, 0);
+  assert.equal(row('').last_sync, '');
+  assert.equal(row('followed=1'), undefined);
+  assert.equal(row('types=novel'), undefined);
+  assert.equal((await addArtist('42', context)).added, false);
+  assert.equal(requests, 1);
+  db.close();
+  db = openDb(file);
+  const saved = loadArtists(db);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].artist_id, '42');
+  assert.equal(saved[0].bio, '简介');
+  assert.equal(saved[0].profile_at, view.artists.get('42').profile_at);
+});
+
+test('添加作者时遇到错误、身份不符或切换账号，不发布占位记录', async () => {
+  const artists = new Map();
+  let requests = 0;
+  let active = true;
+  const context = {
+    getArtists: () => artists, current: () => active,
+    guard: { assertAllowed() {}, bump(delta) { requests += delta.requests; } },
+    client: { async ajax() { throw new Error('网络错误'); } },
+  };
+  await assert.rejects(addArtist('0', context), { status: 400 });
+  await assert.rejects(addArtist('42', context), /网络错误/);
+  context.client.ajax = async () => ({ userId: 43, name: '另一位作者' });
+  await assert.rejects(addArtist('42', context), { status: 502 });
+  for (const failed of [true, false]) {
+    active = true;
+    context.client.ajax = async () => {
+      active = false;
+      if (failed) throw new Error('旧账号错误');
+      return { userId: 42, name: '迟到的结果' };
+    };
+    await assert.rejects(addArtist('42', context), { status: 409 });
+  }
+  assert.equal(requests, 4);
+  assert.equal(artists.size, 0);
+});
 
 test('旧版单来源与多来源交替请求，缓存命中和强制重算一致', () => {
   const view = fixture();

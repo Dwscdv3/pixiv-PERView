@@ -185,7 +185,10 @@ export function mediaUsage(files, options) {
       ratioPages: animated.sample,
       cleanedOriginals: { files: animated.cleaned, bytes: animated.cleanedBytes, estimatedFiles: animated.estimated },
     },
-    novels: { ...totals(files.texts), covers: { files: coverFiles, bytes: coverBytes } },
+    novels: {
+      ...totals(files.texts), covers: { files: coverFiles, bytes: coverBytes },
+      illustrations: totals(files.illustrations),
+    },
     database: options.database,
     unbookmarked: unbookmarkedUsage(files, options.bookmarked),
   };

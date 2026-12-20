@@ -8,7 +8,8 @@
      一旦再挂上 16x16 之类的位图候选，Chrome 会挑那张最小的去放大，任务栏就糊了。
      ?v= 是破缓存用的，换图标时把这个数字改掉。 -->
 <link rel="icon" href="/favicon.svg?v=7" type="image/svg+xml" sizes="any">
-<link rel="stylesheet" href="style.css?v=99">
+<link rel="stylesheet" href="style.css?v=103">
+<link rel="stylesheet" href="novel-reader.css?v=6">
 </head>
 <body>
 
@@ -20,18 +21,18 @@
 
   <div class="filters">
     <div class="filter-pill" id="filterPill">
-      <button id="btnFilter" class="filter-toggle" title="默认过滤器：与搜索用 AND 连接，点此展开/收起" aria-expanded="false" aria-controls="filterBox">
+      <button id="btnFilter" class="filter-toggle" title="默认过滤器" aria-expanded="false" aria-controls="filterBox">
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
           <path d="M2.5 3.5h11l-4.2 4.8v4.2l-2.6 1.3V8.3L2.5 3.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
         </svg>
       </button>
-      <label class="switch filter-switch" title="启用 / 停用默认过滤器">
+      <label class="switch filter-switch" title="切换默认过滤器">
         <input type="checkbox" id="filterEnabled" aria-label="启用默认过滤器">
         <span class="track"></span>
       </label>
     </div>
     <div class="search-box">
-      <input id="search" type="search" placeholder="搜索 / 布尔 / 属性（- 前缀排除）：foo AND is:ai -type:novel" autocomplete="off" spellcheck="false">
+      <input id="search" type="search" placeholder="搜索，例如 风景 AND is:ai -type:novel" autocomplete="off" spellcheck="false">
       <div class="search-suggest" id="searchSuggest" hidden></div>
     </div>
     <select id="sortMode" title="排序方式">
@@ -42,7 +43,7 @@
       <option value="recent">最近浏览</option>
       <option value="random">随机顺序</option>
     </select>
-    <button id="btnReshuffle" class="icon-btn" title="换一批（重新抽取随机种子）" hidden>⟳</button>
+    <button id="btnReshuffle" class="icon-btn" title="重新随机排序" hidden>⟳</button>
     <button id="btnView" class="icon-btn" title="视图设置">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
         <g stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none">
@@ -53,7 +54,7 @@
         </g>
       </svg>
     </button>
-    <button id="btnConfig" class="icon-btn cfg-open" title="后端配置（config.json）">配置</button>
+    <button id="btnConfig" class="icon-btn cfg-open" title="后端配置">配置</button>
   </div>
 
   <div class="meta">
@@ -73,7 +74,7 @@
 
 <div class="filter-row" id="filterBox" hidden>
   <div class="filter-row-inner">
-    <input id="defaultFilter" type="search" placeholder="默认过滤…（与搜索 AND，留空即不过滤，例如 -is:lost）" autocomplete="off" spellcheck="false">
+    <input id="defaultFilter" type="search" placeholder="默认过滤条件（与搜索同时生效），例如 -is:lost" autocomplete="off" spellcheck="false">
     <div class="search-suggest" id="filterSuggest" hidden></div>
   </div>
 </div>
@@ -112,7 +113,7 @@
         <option value="score">按评分</option>
       </select>
       <button type="button" class="af-refresh" id="followsRefresh"
-              title="从 pixiv 更新关注列表（平时每天自动更新一次）"><span class="af-icon" aria-hidden="true">↻</span></button>
+              title="更新关注列表（每天自动更新）"><span class="af-icon" aria-hidden="true">↻</span></button>
     </div>
     <!-- 更新关注列表的进度：只在跑的时候出现，公开 / 悄悄两个列表各占一半 -->
     <div class="follows-sync" id="followsSyncWrap" hidden>
@@ -127,28 +128,28 @@
     <div class="side-query-row">
       <input id="sideQuery" class="side-query" placeholder="筛选…" autocomplete="off" spellcheck="false">
       <button id="tagSettingsToggle" class="side-query-btn" type="button" hidden
-              title="显示 / 隐藏设置项" aria-expanded="false" aria-label="标签面板设置项">⚙</button>
+              title="标签设置" aria-expanded="false" aria-label="标签面板设置项">⚙</button>
     </div>
     <div class="rating-filter" id="ratingFilter" hidden role="group" aria-label="按评分筛选（可多选）"></div>
     <div class="special-filter" id="specialFilter" hidden role="group" aria-label="特殊筛选（未评分 / 未打标签）"></div>
     <div class="tag-settings" id="tagSettings">
-      <label class="side-toggle" id="tagIncludeWrap" hidden title="把作者给作品打的标签也算进来（同一作品上的同名标签只算一次）">
+      <label class="side-toggle" id="tagIncludeWrap" hidden title="同一作品的同名标签只计一次">
         <span class="switch"><input type="checkbox" id="tagIncludeWork"><span class="track"></span></span>
         <span class="switch-text">含作品标签</span>
       </label>
-      <label class="side-toggle" id="onlyGroupsWrap" hidden title="只列出已建立的标签组，方便集中管理">
+      <label class="side-toggle" id="onlyGroupsWrap" hidden>
         <span class="switch"><input type="checkbox" id="onlyGroups"><span class="track"></span></span>
         <span class="switch-text">只看标签组</span>
       </label>
-      <label class="side-toggle" id="hidePopularWrap" hidden title="隐藏 100users入り、原神5000users入り 这类记录流行度的标签。它们多数是作品标签，要同时打开「含作品标签」才看得到效果">
+      <label class="side-toggle" id="hidePopularWrap" hidden title="隐藏 100users入り 等标签">
         <span class="switch"><input type="checkbox" id="hidePopularTags"><span class="track"></span></span>
         <span class="switch-text">隐藏流行度标签</span>
       </label>
       <!-- 作品标签极度长尾：只出现一两次的标签占了大半，但几乎不会有人从列表里点。
            收藏标签和标签组里的成员不受这个门槛影响。 -->
       <div class="side-toggle" id="tagMinWorkWrap" hidden>
-        <span class="switch-text" title="作品标签出现次数少于这个数就不再列出。只影响作品标签，自己打的收藏标签和标签组里的成员一律保留">冷门作品标签</span>
-        <select id="tagMinWork" class="af-select" title="作品标签的出现次数门槛">
+        <span class="switch-text" title="保留收藏标签和标签组成员">冷门作品标签</span>
+        <select id="tagMinWork" class="af-select" title="作品标签最少出现次数">
           <option value="0">不过滤</option>
           <option value="2">≥ 2 次</option>
           <option value="3">≥ 3 次</option>
@@ -160,6 +161,7 @@
       </div>
     </div>
     <div class="side-list" id="sideList"></div>
+    <button id="addAuthor" class="bm-btn" type="button" aria-haspopup="dialog">+添加作者</button>
   </aside>
 
   <div class="grid-wrap">
@@ -172,7 +174,7 @@
 
     <!-- 概况：当前筛选下的页数账 + 一条两段的进度（已下载 / 待下载） -->
     <section class="dl-group">
-      <div class="dl-summary" id="dlSummary" title="统计范围：当前筛选下的所有作品页（含作者抓回来、还没收藏的；换分类、搜索、标签、评分都会跟着变）"></div>
+      <div class="dl-summary" id="dlSummary" title="统计当前筛选结果的所有页面"></div>
       <div class="dl-bar">
         <div class="dl-bar-fill dl-bar-done" id="dlBarDone"></div>
         <div class="dl-bar-fill dl-bar-miss" id="dlBarMiss"></div>
@@ -184,9 +186,9 @@
          放在队列上面 —— 先决定往队列里放什么，再往下看队列怎么跑。 -->
     <section class="dl-group">
       <div class="dl-actions">
-        <button id="dlAll" class="primary" title="把当前筛选下还没下载的页全部排进队列">全部下载</button>
-        <button id="dlFirst" title="每个作品只下载第一页，已有任意一页的作品跳过">只下第一页</button>
-        <button id="dlDesc" title="给当前筛选下还没有简介的插画 / 动图逐个抓取简介；小说简介随列表入库，不在此列">抓取简介</button>
+        <button id="dlAll" class="primary" title="下载当前筛选中缺失的页面">全部下载</button>
+        <button id="dlFirst" title="补齐当前筛选中缺失的第一页">只下第一页</button>
+        <button id="dlDesc" title="补齐当前筛选中插画、漫画和动图的简介">抓取简介</button>
       </div>
       <div class="sync-meta" id="dlDescMeta" hidden></div>
       <div class="sync-bar" id="dlDescBar" hidden><div class="sync-bar-fill" id="dlDescFill"></div></div>
@@ -197,7 +199,7 @@
       <div class="side-sub queue-head">
         <span class="queue-head-main">
           <span>下载队列</span>
-          <button id="dlClear" class="queue-clear" title="清掉还没开始的排队任务，正在下的那一条会走完">清空</button>
+          <button id="dlClear" class="queue-clear" title="清空等待队列，保留正在下载的任务">清空</button>
         </span>
         <span class="queue-stats" id="dlQueueStats"></span>
       </div>
@@ -212,16 +214,16 @@
       </div>
       <div class="dl-queue-rows" id="dlEncodeRows">空闲</div>
       <div class="dl-actions" id="dlEncodeActions" hidden>
-        <button id="dlEncodeStop" title="停下还没开始的任务，正在压/编的那一个会走完">停止编码</button>
+        <button id="dlEncodeStop" title="当前任务编码完成后停止">停止编码</button>
       </div>
     </section>
 
     <!-- 同步：两个按钮一行，跑起来时那颗按钮就地变成「停止」，不再另设停止键 -->
     <section class="dl-group">
       <div class="dl-actions dl-sync">
-        <button id="syncStart" class="primary" title="从 pixiv 同步收藏（增量或全量）">同步收藏</button>
-        <button id="artistFetchStart" title="抓取作者名下的全部作品（增量或全量）">抓取作者作品</button>
-        <button id="artistProfileStart" class="dl-sync-wide" title="给当前筛选下还没整份抓过资料的作者补齐简介和联系方式（网页 / Twitter 等）；关注列表只能白拿简介，联系方式必须逐位请求详情">抓取作者信息</button>
+        <button id="syncStart" class="primary" title="从 pixiv 增量或全量同步">同步收藏</button>
+        <button id="artistFetchStart" title="增量或全量抓取，含未收藏作品">抓取作者作品</button>
+        <button id="artistProfileStart" class="dl-sync-wide" title="补齐当前筛选中作者的简介和联系方式">抓取作者信息</button>
       </div>
       <div class="sync-meta" id="syncMeta" hidden></div>
       <div class="sync-bar" id="syncBar" hidden><div class="sync-bar-fill" id="syncFill"></div></div>
@@ -254,20 +256,20 @@
       <div class="dl-keep" id="dlMaintain">
         <div class="side-sub">媒体维护</div>
         <div class="dl-actions dl-maintain">
-          <button id="dlBackfill" title="给已有压缩版、但缺原图的页逐页补原图（按请求节奏走）">补齐原图</button>
-          <button id="dlCompressAll" title="把「有原图、但最高压缩档低于目标质量」的页和封面重新压到目标质量；没原图的页保持现状，需要时先补原图">补齐压缩</button>
-          <button id="dlCovers" title="先向 pixiv 核对缺封面文件的小说的封面地址，再按下载设置补齐封面（保留原图 / 压 AVIF 跟随「保留原图」选项）">补齐封面</button>
-          <button id="dlThumbs" title="把低于目标质量的插画页/小说封面缩略图升级到目标质量（短边 512 AVIF）；原图短边 ≤640 的跳过。缺失的缩略图浏览时会自动生成，低档只在批量任务里升级">补齐缩略图</button>
-          <button id="dlAvatars" title="给还没缓存头像的作者逐位抓一张小头像（走普通请求节奏，随时可以停）；抓不到的会记下来跳过，不再重复请求">补齐作者头像</button>
-          <span class="dl-btn-tip" id="dlOrigSizesWrap" title="给「下过原图、压完又清掉」的页补录原图大小：只问大小不下载，随时可停、停了再点接着来"><button id="dlOrigSizes">补原图大小</button></span>
-          <button id="dlUgoiraAll" title="把还没编码的动图包（zip）逐个转成 AV1/MP4">编码全部动图</button>
-          <button id="dlVerify" title="逐个完整解码，检查图片是否损坏（两万多张，要跑半小时左右）">校验文件</button>
-          <button id="dlRebuildIndex" title="扫一遍 images/ 和 images/orig/，以磁盘为准校正媒体索引。启动时不再自动扫（以前每次启动都要 stat 两万七千个文件）；手动塞过图片、从别的机器拷过图片、或怀疑索引和磁盘对不上时点这里">重建索引</button>
+          <button id="dlBackfill" title="为仅有压缩版的页面下载原图">补齐原图</button>
+          <button id="dlCompressAll" title="将有原图的页面和封面压缩至目标质量">补齐压缩</button>
+          <button id="dlCovers" title="按下载设置补齐小说封面">补齐封面</button>
+          <button id="dlThumbs" title="升级低质量缩略图，跳过短边 ≤ 640 像素的原图。缺图在浏览时生成">补齐缩略图</button>
+          <button id="dlAvatars" title="下载缺失的作者头像，跳过已失败的作者">补齐作者头像</button>
+          <span class="dl-btn-tip" id="dlOrigSizesWrap" title="只查询大小，不下载原图。可中断续查"><button id="dlOrigSizes">补原图大小</button></span>
+          <button id="dlUgoiraAll" title="将未编码的动图包转为 AV1/MP4">编码全部动图</button>
+          <button id="dlVerify" title="完整解码检查图片是否损坏，耗时较长">校验文件</button>
+          <button id="dlRebuildIndex" title="扫描本地文件，更新媒体索引">重建索引</button>
         </div>
         <div class="dl-job" id="dlVerifyStatus" hidden></div>
         <div class="dl-job" id="dlMaintStatus" hidden></div>
         <div class="dl-actions" id="dlMaintActions" hidden>
-          <button id="dlMaintStop" title="停下还没处理的条目，正在做的那一个会走完">停止维护</button>
+          <button id="dlMaintStop" title="当前项处理完成后停止">停止维护</button>
         </div>
       </div>
     </section>
@@ -312,7 +314,7 @@
     <span class="switch-text">显示作品标签</span>
   </label>
 
-  <label class="switch" title="封面上显示 5 颗星，可直接点星打分；开启时评分标签不再占用卡片的标签位">
+  <label class="switch" title="点击星星评分，卡片隐藏评分标签">
     <input type="checkbox" id="optShowRating">
     <span class="track"></span>
     <span class="switch-text">显示评分指示器</span>
@@ -358,21 +360,115 @@
   <button class="lb-btn lb-next" id="lbNext" title="下一个作品 (→)">›</button>
 </div>
 
-<div id="reader" class="reader" hidden>
-  <aside class="rd-side">
-    <div class="rd-cover" id="rdCoverBox">
-      <img id="rdCover" alt="">
+<div id="reader" class="reader" role="dialog" aria-modal="true" aria-labelledby="rdTitle" hidden>
+  <header class="rd-bar">
+    <button id="rdMenu" aria-label="切换目录" title="目录与系列 (M)" aria-controls="rdSide">
+      <svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM10 5v14"/></svg>
+    </button>
+    <button id="rdBack" aria-label="返回跳转前的位置" title="返回跳转前的位置 (Alt + ←)" hidden>
+      <svg viewBox="0 0 24 24"><path d="M10 5 3 12l7 7M3 12h12q6 0 6 7"/></svg>
+    </button>
+    <button id="rdSearch" title="查找全文 (Ctrl + F)" aria-label="查找全文" aria-expanded="false">
+      <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><span>查找</span>
+    </button>
+    <button id="rdBookmarks" title="书签列表 (B)" aria-label="书签列表" aria-controls="rdShelf" aria-expanded="false">
+      <svg viewBox="0 0 24 24"><path d="M5 21V4q0-2 2-2h10q2 0 2 2v17l-7-5z"/></svg><span>书签</span><small id="rdBadge" hidden></small>
+    </button>
+    <button id="rdView" aria-expanded="false" title="阅读设置" aria-label="阅读设置"><b>Aa</b><span>排版</span></button>
+    <button id="rdFocus" aria-label="专注阅读" title="专注阅读 (F)" aria-pressed="false">
+      <svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg>
+    </button>
+    <button id="rdClose" title="关闭阅读器 (Esc)" aria-label="关闭阅读器">
+      <svg viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></svg>
+    </button>
+  </header>
+  <button id="rdDim" aria-label="收起侧栏" tabindex="-1"></button>
+  <aside class="rd-side" id="rdSide" aria-label="作品与导航">
+    <div class="rd-info">
+      <div id="rdCoverBox" class="rd-cover"></div>
+      <div>
+        <h2 id="rdTitle"></h2>
+        <div id="rdAuthor"></div>
+        <div id="rdStats"></div>
+      </div>
     </div>
-    <div class="rd-side-inner">
-      <h3 id="rdTitle"></h3>
-      <div class="rd-author" id="rdAuthor"></div>
-      <div class="rd-tags" id="rdTags"></div>
-      <button id="rdEdit" class="rd-edit" type="button" title="编辑收藏标签与公开状态">编辑收藏</button>
-      <a id="rdLink" target="_blank" rel="noopener">在 pixiv 打开 →</a>
+    <div class="rd-tags" id="rdTags"></div>
+    <div class="rd-links">
+      <button id="rdEdit" title="编辑收藏标签与公开状态">编辑收藏</button>
+      <a id="rdLink" target="_blank" rel="noopener noreferrer">在 pixiv 打开 ↗</a>
     </div>
+    <div class="rd-tabs">
+      <button id="rdContents" aria-controls="rdToc">目录</button>
+      <button id="rdSeriesTab" aria-controls="rdSeries">系列</button>
+    </div>
+    <nav id="rdToc" aria-label="章节与分页"></nav>
+    <section id="rdSeries" class="series-list" aria-label="系列作品" hidden></section>
   </aside>
-  <div class="rd-body" id="rdBody"></div>
-  <button class="lb-btn lb-close" id="rdClose" title="关闭 (Esc)">✕</button>
+  <div id="rdBody" class="rd-body" tabindex="0" role="document" aria-label="小说正文"></div>
+  <aside class="rd-shelf" id="rdShelf" aria-label="正文书签">
+    <div class="rd-shelf-title"><strong>书签 <span id="rdCount"></span></strong>
+      <button id="rdFold" title="收起书签 (B)" aria-label="收起书签"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM14 5v14"/></svg></button>
+    </div>
+    <div id="rdMarks"></div>
+  </aside>
+  <div id="rdSelection" class="rd-selection" role="toolbar" aria-label="所选文字" hidden>
+    <button id="rdMark" title="添加书签 (Ctrl + D)"><svg viewBox="0 0 24 24"><path d="M5 21V4q0-2 2-2h10q2 0 2 2v17l-7-5zM9 9h6M12 6v6"/></svg>加书签</button>
+    <button id="rdCopy">复制</button>
+  </div>
+  <footer id="rdFoot" class="rd-foot">
+    <div class="rd-context" id="rdContext"></div>
+    <button id="rdPrev" title="上一页 (←)" aria-label="上一页"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
+    <label class="rd-pages"><input id="rdPage" type="number" min="1" aria-label="跳转页码"><span id="rdRight"></span> / <span id="rdTotal"></span> 页</label>
+    <button id="rdNext" title="下一页 (→)" aria-label="下一页"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
+    <input id="rdProgress" type="range" min="0" max="1000" aria-label="阅读进度">
+    <output id="rdPercent" for="rdProgress"></output>
+    <button id="rdMode" title="切换连续滚动、作者分页与整屏翻页"></button>
+  </footer>
+  <section class="rd-pop rd-find" id="rdFind" aria-label="查找全文" hidden>
+    <input id="rdQuery" type="search" placeholder="查找全文" aria-label="查找关键词" maxlength="200">
+    <output id="rdHits" aria-live="polite"></output>
+    <button id="rdEarlier" title="上一处 (Shift + Enter)" aria-label="上一处">↑</button>
+    <button id="rdLater" title="下一处 (Enter)" aria-label="下一处">↓</button>
+    <button id="rdFindClose" aria-label="关闭查找">✕</button>
+  </section>
+  <section class="rd-pop rd-options" id="rdOptions" aria-label="阅读设置" hidden>
+    <div><strong>阅读设置</strong><button id="rdReset">恢复默认</button></div>
+    <div class="rd-choice" aria-label="分页方式">
+      <button data-mode="scroll">连续滚动</button><button data-mode="pages">作者分页</button><button data-mode="book">整屏翻页</button>
+    </div>
+    <div class="rd-choice" id="rdSpread" aria-label="每屏页数" hidden>
+      <button data-spread="one">单页</button><button data-spread="two">左右双页</button>
+    </div>
+    <label id="rdAnimation" hidden>翻页效果<select id="rdEffect"><option value="curl">拟真翻页</option><option value="none">无动画</option></select></label>
+    <small id="rdModeHint"></small>
+    <div class="rd-choice rd-themes" aria-label="阅读配色">
+      <button data-theme="night">夜色</button><button data-theme="paper">纸张</button>
+      <button data-theme="mint">青瓷</button><button data-theme="light">明亮</button>
+    </div>
+    <label>字体<select id="rdFont"><option value="serif">宋体 / 明朝体</option><option value="sans">黑体 / 无衬线</option><option value="kai">楷体</option></select></label>
+    <label>字号<input type="range" data-opt="size" min="14" max="34"><output></output></label>
+    <label>行距<input type="range" data-opt="line" min="1.4" max="2.6" step="0.1"><output></output></label>
+    <label>段距<input type="range" data-opt="gap" min="0" max="1.5" step="0.1"><output></output></label>
+    <label>栏宽<input type="range" data-opt="width" min="480" max="1080" step="20"><output></output></label>
+    <small>← → 翻页　 M 目录　 B 书签　 F 专注　 Ctrl + D 加书签</small>
+  </section>
+  <button id="rdLeaveFocus" hidden>退出专注</button>
+  <dialog id="rdNoteDialog" aria-labelledby="rdNoteTitle">
+    <form id="rdNoteForm">
+      <strong id="rdNoteTitle"></strong>
+      <blockquote id="rdQuote"></blockquote>
+      <textarea id="rdNote" maxlength="240" rows="3" aria-label="书签备注" placeholder="写下备注（选填）"></textarea>
+      <div id="rdNoteError" role="alert"></div>
+      <div class="rd-actions">
+        <button type="button" id="rdDelete">删除书签</button>
+        <button type="button" id="rdCancel">取消</button>
+        <button class="rd-primary">保存书签</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="rdZoom" aria-label="查看插图">
+    <img alt="小说插图"><button id="rdZoomClose" aria-label="关闭插图">✕</button>
+  </dialog>
 </div>
 
 <div id="bmModal" class="bm-modal" hidden>
@@ -425,13 +521,13 @@
     </div>
 
     <footer class="bm-foot">
-      <button id="bmFetch" class="bm-btn" type="button" title="从 pixiv 读取这个作品当前的标签和公开状态（1 次请求）">从 pixiv 读取</button>
+      <button id="bmFetch" class="bm-btn" type="button" title="读取最新收藏标签和公开状态">从 pixiv 读取</button>
       <div class="bm-restrict" id="bmRestrict">
         <label><input type="radio" name="bm-restrict" value="0" checked><span>公开</span></label>
         <label><input type="radio" name="bm-restrict" value="1"><span>私密</span></label>
       </div>
       <button id="bmRemove" class="bm-btn bm-danger" type="button" hidden
-              title="取消收藏：作品本身留在库里，只是回到「未收藏」">取消收藏</button>
+              title="取消收藏后作品仍保留在本地">取消收藏</button>
       <div class="bm-actions">
         <button id="bmCancel" class="bm-btn" type="button">取消</button>
         <button id="bmSave" class="bm-btn bm-primary" type="button">保存</button>
@@ -505,7 +601,7 @@
     </header>
     <div class="bm-body">
       <p class="tc-lead" id="tcLead"></p>
-      <p class="tc-note">每条都会等上一次写入返回 200 再发下一条，中途可能进入随机长休息，可以随时停止。</p>
+      <p class="tc-note">逐条写入，期间可能自动休息，可随时停止。</p>
     </div>
     <footer class="bm-foot">
       <div class="bm-actions">
@@ -520,15 +616,14 @@
   <div class="bm-dialog" role="dialog" aria-modal="true" aria-labelledby="syncTitle">
     <header class="bm-head">
       <h2 id="syncTitle">同步收藏</h2>
-      <span class="bm-sub" id="syncSub">从 pixiv 拉取最新的收藏列表</span>
+      <span class="bm-sub" id="syncSub">从 pixiv 更新</span>
       <button id="syncClose" class="bm-x" type="button" title="关闭 (Esc)">✕</button>
     </header>
     <div class="bm-body">
       <section class="bm-field">
         <div class="bm-label"><span>模式</span></div>
-        <label class="cfg-flag"><input type="radio" name="syncMode" value="inc" checked> 增量（只翻到上次同步的位置）</label>
-        <label class="cfg-flag"><input type="radio" name="syncMode" value="full"> 全量（重扫所有页，会慢很多）</label>
-        <p class="bm-note">增量每页约 2 秒；全量四条通道加起来可能十几分钟。</p>
+        <label class="cfg-flag"><input type="radio" name="syncMode" value="inc" checked> 增量（到上次同步位置为止）</label>
+        <label class="cfg-flag"><input type="radio" name="syncMode" value="full"> 全量（扫描所有页）</label>
       </section>
       <section class="bm-field">
         <div class="bm-label"><span>范围</span></div>
@@ -537,8 +632,7 @@
       </section>
       <section class="bm-field">
         <div class="bm-label"><span>先演练</span></div>
-        <label class="cfg-flag"><input type="checkbox" id="syncDryRun" checked> 只算「会新增 / 移除 / 变更多少」，不写文件</label>
-        <p class="bm-note">第一次建议先演练一遍，看清楚变化量再真正写入。</p>
+        <label class="cfg-flag"><input type="checkbox" id="syncDryRun" checked> 仅预览变更，不写入</label>
       </section>
     </div>
     <footer class="bm-foot">
@@ -550,19 +644,40 @@
   </div>
 </div>
 
+<dialog id="addAuthorDialog" aria-labelledby="addAuthorTitle">
+  <form id="addAuthorForm" class="bm-dialog">
+    <header class="bm-head"><h2 id="addAuthorTitle">添加作者</h2></header>
+    <div class="bm-body">
+      <div class="bm-field">
+        <label class="bm-label" for="addAuthorInput">作者 UID 或 pixiv 主页链接</label>
+        <input id="addAuthorInput" class="bm-search" type="text" required autofocus maxlength="1024"
+               placeholder="例如 123456 或 https://www.pixiv.net/users/123456" autocomplete="off" spellcheck="false">
+        <span class="bm-sub">仅添加到本地作者列表。可在作者菜单中抓取作品。</span>
+      </div>
+      <span id="addAuthorError" role="alert" hidden></span>
+    </div>
+    <footer class="bm-foot">
+      <div class="bm-actions">
+        <button id="addAuthorCancel" class="bm-btn" type="button">取消</button>
+        <button id="addAuthorSubmit" class="bm-btn bm-primary" type="submit">添加</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
+
 <div id="artistFetchModal" class="bm-modal" hidden>
   <div class="bm-dialog" role="dialog" aria-modal="true" aria-labelledby="afTitle">
     <header class="bm-head">
       <h2 id="afTitle">抓取作者作品</h2>
-      <span class="bm-sub">把作者名下的作品抓进库，不只是收藏的那些</span>
+      <span class="bm-sub">含未收藏作品</span>
       <button id="afClose" class="bm-x" type="button" title="关闭 (Esc)">✕</button>
     </header>
     <div class="bm-body">
       <section class="bm-field">
         <div class="bm-label"><span>模式</span></div>
-        <label class="cfg-flag"><input type="radio" name="afMode" value="incremental" checked> 增量（只抓库里还没有的作品）</label>
-        <label class="cfg-flag"><input type="radio" name="afMode" value="full"> 全量（重抓全部作品，会更新标题与简介）</label>
-        <p class="bm-note">没抓过的作者会自动按全量走，所以增量模式下也点得放心。</p>
+        <label class="cfg-flag"><input type="radio" name="afMode" value="incremental" checked> 增量（仅新增作品）</label>
+        <label class="cfg-flag"><input type="radio" name="afMode" value="full"> 全量（更新所有作品的标题与简介）</label>
+        <p class="bm-note">首次抓取作者时自动全量更新。</p>
       </section>
       <section class="bm-field">
         <div class="bm-label"><span>范围</span></div>
@@ -576,12 +691,12 @@
         <label class="cfg-flag af-skip-row">
           <input type="number" id="afSkip" min="0" max="8760" step="1" value="24"> 小时内抓过的作者跳过
         </label>
-        <p class="bm-note">填 0 表示不跳过。这条主要用来断点续抓：中断后再点一次，把已经抓好的跳过。</p>
+        <p class="bm-note">填 0 表示不跳过。</p>
       </section>
       <section class="bm-field">
-        <div class="bm-label"><span>落盘方式</span></div>
-        <p class="bm-note af-warn">按作者原子提交：一个作者的作品要么整份写进库，要么一条都不写。
-          中途停止或出错时，那一位已抓到的内容会整份丢弃，下次重新抓。</p>
+        <div class="bm-label"><span>保存方式</span></div>
+        <p class="bm-note af-warn">每位作者的作品抓取完成后一起保存。
+          中断或出错时，当前作者需重新抓取。</p>
       </section>
     </div>
     <footer class="bm-foot">
@@ -668,11 +783,15 @@
 
 <div id="toast" class="toast-stack" aria-live="polite"></div>
 
-<script src="preferences.js?v=1"></script>
+<script src="preferences.js?v=2"></script>
 <script src="filters.js?v=1"></script>
-<script src="media-panel.js?v=2"></script>
+<script src="media-panel.js?v=4"></script>
 <script src="list-media.js?v=1"></script>
-<script src="app.js?v=144"></script>
-<script src="edge-scroll.js?v=4"></script>
+<script src="series.js?v=1"></script>
+<script src="novel-curl.js?v=2"></script>
+<script src="novel-pages.js?v=3"></script>
+<script src="novel-reader.js?v=5"></script>
+<script src="app.js?v=150"></script>
+<script src="edge-scroll.js?v=5"></script>
 </body>
 </html>

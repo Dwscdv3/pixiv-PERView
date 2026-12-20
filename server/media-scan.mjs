@@ -77,6 +77,7 @@ export async function scanMediaFiles({ images, originals, thumbnails, capture },
   const zip = new Map();
   const video = new Map();
   const texts = new Map();
+  const illustrations = new Map();
   const thumbs = new Map();
   const thumbRanks = new Map();
   const avatarIds = new Set();
@@ -94,6 +95,9 @@ export async function scanMediaFiles({ images, originals, thumbnails, capture },
     if (animation) return (bytes) => (animation[2] === 'zip' ? zip : video).set(animation[1], bytes);
     const text = name.match(/^(\d+)\.txt$/);
     if (text) return (bytes) => addFile(texts, text[1], bytes);
+    // 上传插图跨账号共享，只计占用。前缀不命中 capture 的 PID 规则，不进入批量删除。
+    const illustration = name.match(/^novel-(\d+)-\d+\.img$/);
+    if (illustration) return bytes => addFile(illustrations, illustration[1], bytes);
     const cover = name.match(/^(\d+)_cover\.(jpe?g|png|webp|gif)$/i);
     if (cover) return (bytes) => coverLegacy.set(cover[1], bytes);
   }
@@ -130,7 +134,7 @@ export async function scanMediaFiles({ images, originals, thumbnails, capture },
     scanDirectory(io, originals, original, capture),
     scanDirectory(io, thumbnails, thumbnail, capture),
   ]);
-  return { pages, covers, orig, coverOrig, coverLegacy, zip, video, texts, thumbs, thumbRanks, avatarIds };
+  return { pages, covers, orig, coverOrig, coverLegacy, zip, video, texts, illustrations, thumbs, thumbRanks, avatarIds };
 }
 
 // 同一账号的并发读取复用一次扫描。失效时直接丢弃本次引用，旧请求结束不能回填新缓存。

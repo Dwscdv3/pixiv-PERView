@@ -69,7 +69,9 @@ test('每个目录只读一遍，每张缩略图只量一次，保留旧版本�
   assert.deepEqual(result.quality.upgradeCover, { pages: 1 });
   assert.deepEqual(result.quality.upgradeThumbs, { keys: 1 });
   assert.deepEqual(result.thumbs, { files: 5, bytes: 85, redundant: { files: 2, bytes: 30 } });
-  assert.deepEqual(result.novels, { files: 1, bytes: 12, covers: { files: 4, bytes: 150 } });
+  assert.deepEqual(result.novels, {
+    files: 1, bytes: 12, covers: { files: 4, bytes: 150 }, illustrations: { files: 0, bytes: 0 },
+  });
   assert.deepEqual(result.unbookmarked, { works: 3, pages: 1, files: 8, bytes: 487 });
 });
 

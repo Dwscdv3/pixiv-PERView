@@ -4,7 +4,24 @@
  */
 
 // 只返回存储面板的标题和 HTML。刷新、点击确认与实际任务都在 app.js。
-function createMediaPanel(formatBytes, TRASH_ICON) {
+function createMediaPanel(TRASH_ICON) {
+  const units = ['KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+    if (bytes < 1024) return `${Math.trunc(bytes)} B`;
+    // 同 Windows StrFormatByteSizeW：从 KB 起满 1000 就换单位，仍按 1024 换算。
+    let value = bytes / 1024;
+    let unit = 0;
+    while (value >= 1000 && unit < units.length - 1) {
+      value /= 1024;
+      unit++;
+    }
+    const digits = value < 10 ? 2 : value < 100 ? 1 : 0;
+    const scale = 10 ** digits;
+    const truncated = Math.trunc(value * scale) / scale;
+    return `${truncated.toFixed(digits)} ${units[unit]}`;
+  }
+
   /**
    * 数据库行尾那枚「整理」图标：两条向内收的箭头（`><`），表示把散在空闲页里的东西挤到一起。
    * 不用垃圾桶 —— 它不删任何数据。
@@ -32,8 +49,8 @@ function createMediaPanel(formatBytes, TRASH_ICON) {
     (color
       ? `<i class="dl-media-dot" style="background:${color}"></i>`
       : '<i class="dl-media-dot blank"></i>') +
-    `<span class="dl-name">${name}</span>` +
-    `<span class="dl-num dl-ratio">${ratio}</span>` +
+    `<span class="dl-name${ratio ? '' : ' wide'}">${name}</span>` +
+    (ratio ? `<span class="dl-num dl-ratio">${ratio}</span>` : '') +
     `<span class="dl-num">${files}</span>` +
     `<span class="dl-num">${size}</span>` +
     `<span class="dl-media-act">${act}</span></div>`;
@@ -170,7 +187,8 @@ function createMediaPanel(formatBytes, TRASH_ICON) {
     const thumbBytes = stats.thumbs?.bytes ?? 0;
     const novelTextBytes = stats.novels?.bytes ?? 0;
     const novelCoverBytes = stats.novels?.covers?.bytes ?? 0;
-    const novelBytes = novelTextBytes + novelCoverBytes;
+    const illustrationBytes = stats.novels?.illustrations?.bytes ?? 0;
+    const novelBytes = novelTextBytes + novelCoverBytes + illustrationBytes;
     const db = stats.database ?? {};
     const quality = stats.quality ?? {};
     /* 堆叠条：分段顺序和下面的行完全一致，颜色在各行行首再点一次。
@@ -215,6 +233,13 @@ function createMediaPanel(formatBytes, TRASH_ICON) {
         size: formatBytes(novelCoverBytes),
         color: 'var(--seg-novel)',
         title: '小说封面：跟随「保留原图」选项存原图或 AVIF；缩略图在下面那行一起算',
+      }),
+      row({
+        name: '上传插图',
+        files: num(stats.novels?.illustrations?.files ?? 0),
+        size: formatBytes(illustrationBytes),
+        color: 'var(--seg-novel)',
+        title: '小说内手动补取的上传插图，跨账号共享，未纳入批量清理。引用作品的图片计入插画',
       }),
       // 缩略图与数据库不归上面任何一类：缩略图是跨分类的派生档，库是元数据本身
       sub('其他', true),

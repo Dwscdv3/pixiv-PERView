@@ -69,6 +69,8 @@ for (const id of [
   'artistFetchModal', 'afClose', 'afCancel', 'afGo', 'afSkip', 'afCountFiltered', 'afCountAll',
   'reload', 'sideLeft', 'sideTabs', 'scopeBar', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
   'authorFilter', 'followsRefresh', 'authorSort',
+  'addAuthor', 'addAuthorDialog', 'addAuthorForm', 'addAuthorInput', 'addAuthorError',
+  'addAuthorCancel', 'addAuthorSubmit',
   'followsSyncWrap', 'followsSyncText', 'followsSyncFill',
   'autoFetchBar', 'autoFetchState', 'autoFetchToggle',
   'searchSuggest', 'tagIncludeWrap', 'tagIncludeWork',
@@ -95,7 +97,7 @@ for (const id of [
   'optShowRating', 'optAutoDownload', 'optOverlayInfo', 'optReset',
   'lightbox', 'lbStage', 'lbImage', 'lbVideo', 'lbEmpty', 'lbPages', 'lbPanel', 'lbPanelBody',
   'lbClose', 'lbPrev', 'lbNext', 'lbCopy', 'lbShare',
-  'reader', 'rdCover', 'rdCoverBox', 'rdTitle', 'rdAuthor', 'rdTags', 'rdLink', 'rdBody', 'rdClose', 'rdEdit',
+  'reader', 'rdCoverBox', 'rdTitle', 'rdAuthor', 'rdTags', 'rdLink', 'rdBody', 'rdClose', 'rdEdit',
   'bmModal', 'bmClose', 'bmSub', 'bmThumb', 'bmWorkTitle', 'bmWorkAuthor', 'bmTagInput', 'bmTagEntry',
   'bmCount', 'bmHint', 'bmWorkTags', 'bmTagSearch', 'bmMineTags', 'bmMineCount', 'bmFetch', 'bmRestrict',
   'bmRating',
@@ -972,10 +974,10 @@ function syncFilterActive() {
   els.filterBox.classList.toggle('off', !settings.filterEnabled);
   els.btnFilter.classList.toggle('on', active);
   els.btnFilter.title = active
-    ? `默认过滤器：${text}（与搜索 AND，点此展开/收起）`
+    ? `默认过滤器：${text}`
     : settings.filterEnabled
-      ? '默认过滤器：未设置（点此展开）'
-      : '默认过滤器已停用（点开关启用）';
+      ? '默认过滤器未设置'
+      : '默认过滤器已停用';
 }
 
 /** 把默认过滤器的文本 / 展开状态同步到界面。 */
@@ -1106,7 +1108,7 @@ function saveFilterDefault() {
   settings.filterFollowed = isAll ? false : Boolean(settings.followedOnly);
   saveSettings();
   renderFilters();
-  toast(isAll ? '当前是全部，默认筛选已清空' : '已存为默认筛选，下次打开自动套用');
+  toast(isAll ? '已清空默认筛选' : '已设为默认筛选');
 }
 
 /**
@@ -1143,20 +1145,14 @@ function toggleFollowedOnly() {
 
 function renderFilters() {
   const groups = [
-    { dim: 'sources', items: FILTER_SOURCES },
-    { dim: 'types', items: FILTER_TYPES },
+    { dim: 'sources', items: FILTER_SOURCES, hint: '两项都不选时包含未收藏作品' },
+    { dim: 'types', items: FILTER_TYPES, hint: '可多选，不选时显示全部类型' },
   ];
 
   const saved = filterDefaultMatches();
   const followed = Boolean(settings.followedOnly);
 
-  // 来源是三态，光看按钮看不出「两个都不选 = 全部作品」，提示里说清楚
-  const hintOf = (dim, on) => {
-    if (dim !== 'sources') return `${on ? '点一下取消' : '点一下加入'}（同一组内是或，两组之间是且）`;
-    return on
-      ? '点一下取消；选一个或都选 = 只看收藏，两个都不选才是全部作品（含未收藏）'
-      : '点一下加入；只要选了就是只看收藏（选一个看一档，都选看全部收藏）';
-  };
+  const pinTitle = saved ? '取消默认筛选' : '将来源、类型和关注状态设为默认';
 
   // 两组各一块，看着就是「来源一组、类型一组」；不给组名也不给数字，
   // 顶栏一行要省地方，按钮上的数也一直在变，看着反而吵。
@@ -1171,18 +1167,17 @@ function renderFilters() {
               const on = state.filters[group.dim].has(item.v);
               return `<button type="button" class="sc-btn${on ? ' on' : ''}"
                 data-dim="${group.dim}" data-v="${item.v}" aria-pressed="${on ? 'true' : 'false'}"
-                title="${hintOf(group.dim, on)}"
+                title="${group.hint}"
                 >${escapeHtml(item.label)}</button>`;
             })
             .join('')}</div>`,
       )
       .join('') +
     `<button type="button" class="sc-follow${followed ? ' on' : ''}" aria-pressed="${followed}"
-       title="${followed ? '只看关注作者：网格与左栏都已收窄，点一下取消' : '只列出你在 pixiv 关注了的作者：网格与左栏一起收窄（来源不限时含未收藏的作品）'}"
+       title="同时筛选作品和作者列表"
        >只看关注</button>` +
     `<button type="button" class="sc-save${saved ? ' on' : ''}" aria-pressed="${saved ? 'true' : 'false'}"
-       title="${saved ? '已钉住当前筛选，再点一次取消' : '把当前的来源 / 类型 / 只看关注钉住，下次打开自动套用'}"
-       aria-label="${saved ? '已钉住当前筛选' : '把当前筛选钉住'}"
+       title="${pinTitle}" aria-label="${pinTitle}"
        >${saved ? ICON_PIN : ICON_PIN_OFF}</button>`;
 }
 
@@ -1238,8 +1233,8 @@ function renderFollowsSync(job) {
 
   els.followsRefresh.classList.toggle('busy', running);
   els.followsRefresh.title = running
-    ? '正在更新关注列表，点一下停止（停下不会写入半份列表）'
-    : '从 pixiv 更新关注列表（平时每天自动更新一次）';
+    ? '停止更新，保留原关注列表'
+    : '更新关注列表（每天自动更新）';
 
   els.followsSyncWrap.hidden = !running || state.sidePanel !== 'authors';
   if (running) {
@@ -1339,7 +1334,7 @@ function renderSideTabs() {
 let sidePanelSeq = 0;
 
 /**
- * 拉左栏数据（标签或作者）。
+ * 拉左栏数据（标签或作者）。成功返回 true，失败返回 false，过期请求不返回值。
  *
  * `silent` 用于「列表已经有一份、只是补刷」的场合（展开左栏时）：不清空、
  * 不跳回顶部，请求回来直接换数据重画。左栏收起期间我们不再跟着筛选去拉，
@@ -1356,6 +1351,7 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
   renderSideTabs();
   // 「只看关注」是作者面板专属的，标签面板上藏起来
   els.authorFilter.hidden = panel !== 'authors';
+  els.addAuthor.hidden = panel !== 'authors';
   els.autoFetchBar.hidden = panel !== 'authors';
   els.followsSyncWrap.hidden = panel !== 'authors' || !followsRunning;
   if (panel === 'authors') renderAuthorSort();
@@ -1402,12 +1398,15 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
       renderSpecialFilter();
       renderTags();
     }
+    return true;
   } catch (err) {
     if (seq !== sidePanelSeq) return;
     // 静默刷新失败就留着旧列表，别把能看的东西换成一句报错
-    if (silent) return;
-    sidebarView.items = [];
-    els.sideList.innerHTML = `<div class="side-empty">加载失败：${escapeHtml(err.message)}</div>`;
+    if (!silent) {
+      sidebarView.items = [];
+      els.sideList.innerHTML = `<div class="side-empty">加载失败：${escapeHtml(err.message)}</div>`;
+    }
+    return false;
   }
 }
 
@@ -1760,7 +1759,7 @@ function renderRatingFilter() {
     html +=
       `<button type="button" class="rating-chip${on ? ' on' : ''}" data-rating="${value}"` +
       ` aria-pressed="${on ? 'true' : 'false'}" style="--rc:${ratingColor(value)}"` +
-      ` title="${value}/10${countText}${on ? '（再点取消）' : ''}">${value}</button>`;
+      ` title="${value}/10${countText}">${value}</button>`;
   }
 
   els.ratingFilter.innerHTML = html;
@@ -1773,12 +1772,12 @@ function renderSpecialFilter() {
   );
 
   const rows = [
-    { key: 'unrated', label: '未评分', count: state.special?.unrated ?? 0, hint: '收藏标签里没有 n/10 的作品' },
+    { key: 'unrated', label: '未评分', count: state.special?.unrated ?? 0, hint: '无评分标签' },
     {
       key: 'untagged',
       label: '未打标签',
       count: state.special?.untagged ?? 0,
-      hint: '除了评分之外没有任何收藏标签的作品（只挂着一个 n/10 也算）',
+      hint: '无收藏标签或仅有评分',
     },
   ];
 
@@ -1790,7 +1789,7 @@ function renderSpecialFilter() {
       return (
         `<button type="button" class="special-chip${on ? ' on' : ''}" data-special="${row.key}"` +
         ` aria-pressed="${on ? 'true' : 'false'}"` +
-        ` title="${row.hint}${on ? '（再点取消）' : ''}">${row.label}${cnt}</button>`
+        ` title="${row.hint}">${row.label}${cnt}</button>`
       );
     })
     .join('');
@@ -1967,7 +1966,7 @@ function groupCardHtml(group, expanded, filtering) {
           ${escapeHtml(group.representative)}
         </button>
         <span class="tag-link" title="组内 ${group.tags.length} 个成员">${group.tags.length}</span>
-        <span class="cnt" title="组内共 ${group.union} 个作品（同一作品打了多个成员标签只算一次）；成员计数之和 ${group.total}">${group.union}</span>
+        <span class="cnt" title="去重后 ${group.union} 件作品，标签计数合计 ${group.total}">${group.union}</span>
         <button class="tag-more" type="button" data-more-group="${escapeHtml(group.id)}" title="标签组操作">⋯</button>
       </div>
       ${body}
@@ -2071,6 +2070,55 @@ els.sideTabs.addEventListener('click', (event) => {
   els.sideQuery.value = '';
   closeSideMenu();
   loadSidePanel();
+});
+
+els.addAuthor.addEventListener('click', () => {
+  els.addAuthorForm.reset();
+  els.addAuthorError.hidden = true;
+  els.addAuthorDialog.showModal();
+});
+els.addAuthorCancel.addEventListener('click', () => els.addAuthorDialog.close());
+els.addAuthorForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (els.addAuthorSubmit.disabled) return;
+  els.addAuthorError.hidden = true;
+  els.addAuthorInput.readOnly = true;
+  els.addAuthorSubmit.disabled = els.addAuthor.disabled = true;
+  els.addAuthorSubmit.textContent = '添加中…';
+  els.addAuthorCancel.textContent = '关闭';
+  let result;
+  try {
+    result = await postJson('/api/artist/add', { input: els.addAuthorInput.value.trim() });
+  } catch (err) {
+    if (!els.addAuthorDialog.open) return toast(err.message, 'err');
+    els.addAuthorError.textContent = err.message;
+    els.addAuthorError.hidden = false;
+    els.addAuthorInput.focus();
+    els.addAuthorInput.select();
+    return;
+  } finally {
+    els.addAuthorInput.readOnly = false;
+    els.addAuthorSubmit.disabled = els.addAuthor.disabled = false;
+    els.addAuthorSubmit.textContent = '添加';
+    els.addAuthorCancel.textContent = '取消';
+  }
+
+  const locate = els.addAuthorDialog.open;
+  els.addAuthorDialog.close();
+  const message = result.added ? `已添加作者「${result.name}」` : `作者「${result.name}」已在列表中`;
+  if (state.sidePanel === 'authors' && settings.leftOpen) {
+    const loaded = await loadSidePanel({ silent: true });
+    if (loaded === false) return toast(message + '，列表刷新失败', 'warn');
+    // 手动关窗后只补刷，不打断用户在别处的浏览。
+    if (loaded && locate && settings.leftOpen) {
+      if (!state.authors.some((a) => a.author_id === result.artist_id)) {
+        return toast(message + '，当前筛选条件下不可见', 'warn');
+      }
+      if (state.sideQuery) await focusAuthorInSidebar(result.artist_id);
+      else scrollSidebarToAuthor(result.artist_id);
+    }
+  }
+  toast(message);
 });
 
 /** 作者打分：POST 之后只更新这一行，不重拉整个列表（会丢滚动位置）。 */
@@ -3320,6 +3368,7 @@ function cardSignature(record) {
     record.hasImage,
     record.hasCover,
     record.localNovel,
+    record.readingPercent,
     record.localUgoira,
     record.downloading,
     record.error ?? '',
@@ -3814,7 +3863,10 @@ function renderCardInner(card, record) {
     badge = `<span class="badge warn" title="作品在 pixiv 上已失效">${DEAD_LABEL[level] ?? '已失效'}</span>`;
   }
   else if (record.localUgoira) badge = '<span class="badge">动图</span>';
-  else if (isNovel) badge = '<span class="badge">小说</span>';
+  else if (isNovel) {
+    const progress = Number(record.readingPercent) || 0;
+    badge = '<span class="badge">小说' + (progress > 0 ? ' · 已读 ' + progress + '%' : '') + '</span>';
+  }
 
   // 多图作品在右上角标页数（和 pixiv 网页端一样）。动图的 pages 是帧数，
   // 小说的是 1，都不该显示这个角标。
@@ -4134,7 +4186,7 @@ let lastMediaStats = null;
 const TRASH_ICON =
   '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M6.2 1.5h3.6l.6 1.3H13v1.4H3V2.8h2.6l.6-1.3zM4.2 4.8h7.6l-.5 8.3a1.2 1.2 0 0 1-1.2 1.1H5.9a1.2 1.2 0 0 1-1.2-1.1l-.5-8.3zM6.4 6.3v6.2h1V6.3h-1zm2.2 0v6.2h1V6.3h-1z"/></svg>';
 
-const renderMediaPanel = createMediaPanel(formatBytes, TRASH_ICON);
+const renderMediaPanel = createMediaPanel(TRASH_ICON);
 
 async function refreshMediaStats(force = false) {
   if (!force && Date.now() - mediaStatsAt < 30000) return;
@@ -4159,17 +4211,16 @@ async function refreshMediaStats(force = false) {
     els.dlBackfill.textContent = `补齐原图 ${still.missingOriginals ?? 0}`;
     els.dlCompressAll.textContent = `补齐压缩 ${upgradeCompress}`;
     els.dlCompressAll.title =
-      `把有原图、最高档低于目标质量的页和封面升到 q${quality.target ?? 50}；` +
-      `另有 ${quality.upgradeMain?.needsOriginal ?? 0} 页没有原图，需要先补原图`;
+      `将有原图的页面和封面升级至 q${quality.target ?? 50}。` +
+      `${quality.upgradeMain?.needsOriginal ?? 0} 页需先补原图`;
     if (els.dlThumbs) els.dlThumbs.textContent = `补齐缩略图 ${upgradeThumbs}`;
     if (els.dlAvatars) {
       const avatars = stats.avatars ?? {};
       els.dlAvatars.textContent = `补齐作者头像 ${avatars.missing ?? 0}`;
       els.dlAvatars.title =
-        `给还没缓存头像的作者逐位抓一张小头像：共 ${avatars.authors ?? 0} 位作者，已有 ${avatars.cached ?? 0} 位。` +
-        '走普通请求节奏，随时可以停。' +
+        `已缓存 ${avatars.cached ?? 0}/${avatars.authors ?? 0} 位作者的头像` +
         (avatars.failed
-          ? `\n已跳过 ${avatars.failed} 位抓不到头像的（注销 / 没有头像地址）；删掉 data/avatar-missing.json 可以重新试。`
+          ? `\n已跳过 ${avatars.failed} 位获取失败的作者`
           : '');
     }
     updateOrigSizesTitle();
@@ -4191,8 +4242,8 @@ function renderUgoiraPanel(info) {
   els.dlUgoiraAll.disabled = Boolean(job.running) || info.pending === 0;
   els.dlUgoiraAll.title =
     info.pending > 0
-      ? `把还没编码的 ${info.pending} 个动图包（zip）逐个转成 AV1/MP4`
-      : '动图都已经编码过了';
+      ? `将 ${info.pending} 个动图包转为 AV1/MP4`
+      : '动图已全部编码';
 }
 
 // 上一轮轮询看到的校验状态：点按钮时用它区分「刚开始」和「本来就在跑」
@@ -4249,7 +4300,7 @@ const MAINT_LABELS = {
 let lastOrigSizesJob = null;
 
 function updateOrigSizesTitle() {
-  const base = '给「下过原图、压完又清掉」的页补录原图大小：只问大小不下载，随时可停、停了再点接着来';
+  const base = '只查询大小，不下载原图。可中断续查';
   const lines = [];
   const job = lastOrigSizesJob;
   if (job && (job.running || Number(job.total) > 0)) {
@@ -4267,9 +4318,9 @@ function updateOrigSizesTitle() {
   // 还差多少页没量过 —— 服务端按「有文件、库里没大小」现算，和按钮的目标一致
   const missing = Number(lastMediaStats?.static?.missingSizes);
   if (Number.isFinite(missing) && missing > 0) {
-    lines.push(`还剩 ${missing.toLocaleString('zh-CN')} 页没量过大小`);
+    lines.push(`待查询 ${missing.toLocaleString('zh-CN')} 页`);
   }
-  els.dlOrigSizesWrap.title = lines.length > 0 ? `${lines.join('；')}。\n${base}` : base;
+  els.dlOrigSizesWrap.title = lines.length > 0 ? `${lines.join('\n')}\n${base}` : base;
 }
 
 function renderMaintPanel(job) {
@@ -4940,8 +4991,8 @@ function updateBatchButtons() {
   els.dlAll.disabled = inFlight > 0;
   els.dlFirst.disabled = inFlight > 0 || scopeFirstMissing === 0;
   els.dlFirst.title = scopeFirstMissing > 0
-    ? `当前筛选下有 ${scopeFirstMissing} 个作品还缺首张，各下第一页`
-    : '当前筛选下的作品都已有首张，暂时不用补';
+    ? `补齐当前筛选中 ${scopeFirstMissing} 件作品的第一页`
+    : '第一页已全部下载';
   els.dlClear.disabled = !q || (q.pending === 0 && !q.active);
 }
 
@@ -4972,7 +5023,7 @@ function renderDownloadPanel(data) {
           <span>${escapeHtml(s.label)}</span>
           <span class="n">${empty ? '✓' : missingPages}</span>
         </button>
-        <button class="dl-source-first" data-source-first="${s.key}" ${noFirst === 0 ? 'disabled' : ''} title="只下载「${escapeHtml(s.label)}」里每个作品的第一页（${noFirst} 个作品还缺首张）">第一页<span class="n">${noFirst}</span></button>
+        <button class="dl-source-first" data-source-first="${s.key}" ${noFirst === 0 ? 'disabled' : ''} title="补齐「${escapeHtml(s.label)}」中 ${noFirst} 件作品的第一页">第一页<span class="n">${noFirst}</span></button>
       </div>`;
     })
     .join('');
@@ -5042,8 +5093,8 @@ function renderDescriptionJob(job) {
   els.dlDesc.textContent = running ? '停止抓取' : '抓取简介';
   els.dlDesc.classList.toggle('stop', running);
   els.dlDesc.title = running
-    ? '停下还没抓的作品，正在请求的这一件走完就停；已经抓到的会保留'
-    : '给当前筛选下还没有简介的插画 / 动图逐个抓取简介；小说简介随列表入库，不在此列';
+    ? '当前请求完成后停止，保留已抓取的简介'
+    : '补齐当前筛选中插画、漫画和动图的简介';
 
   els.dlDescMeta.hidden = !running && !job.finishedAt;
   els.dlDescBar.hidden = !running;
@@ -5374,6 +5425,18 @@ const lb = {
 };
 
 let stripPid = null;
+let mangaSeries;
+
+function mountSeries(record, options) {
+  return createSeriesPanel({
+    ...options, record, api, toast, openExternal,
+    async open(next) {
+      if (record.type !== 'novel') closeLightbox();
+      const card = state.cardMap.get(String(next.pid));
+      await openLightbox(card?._record ?? next, card);
+    },
+  });
+}
 
 // 网格里鼠标停在哪张卡片上 —— L / C 在非大图状态下操作这张
 let hoveredRecord = null;
@@ -5407,6 +5470,7 @@ async function openLightbox(record, card) {
   lb.index = 0;
 
   await ensureDownloaded(record, card);
+  if (lb.record !== record) return;
 
   // 没图也照样打开：失效作品还留着标题、作者、简介、标签，
   // 直接 return 会把「点一下看看是什么」这件事彻底堵死。
@@ -5548,17 +5612,22 @@ async function enqueueMissingPages(record) {
 }
 
 function renderPageStrip(record, totalPages, currentPage) {
-  if (totalPages <= 1) {
+  const manga = record.type === 'manga';
+  if (mangaSeries && mangaSeries.record !== record) {
+    mangaSeries.panel.destroy();
+    mangaSeries = null;
+  }
+  if (!manga && totalPages <= 1) {
     els.lbPages.innerHTML = '';
     stripPid = null;
     return;
   }
 
   if (stripPid === String(record.pid)) {
-    for (const el of els.lbPages.children) {
+    for (const el of els.lbPages.querySelectorAll('.lb-page-thumb')) {
       el.classList.toggle('active', Number(el.dataset.page) === currentPage);
     }
-    els.lbPages.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+    if (!mangaSeries?.directory.hidden) els.lbPages.querySelector('.lb-page-thumb.active')?.scrollIntoView({ block: 'nearest' });
     return;
   }
 
@@ -5584,9 +5653,26 @@ function renderPageStrip(record, totalPages, currentPage) {
     frag.appendChild(item);
   }
 
-  els.lbPages.innerHTML = '';
-  els.lbPages.appendChild(frag);
-  els.lbPages.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+  if (manga && !mangaSeries) {
+    const tabs = document.createElement('div');
+    tabs.className = 'lb-tabs';
+    const listButton = document.createElement('button');
+    const seriesButton = document.createElement('button');
+    listButton.textContent = '目录';
+    seriesButton.textContent = '系列';
+    tabs.append(listButton, seriesButton);
+    const directory = document.createElement('div');
+    directory.className = 'lb-sheet-list';
+    const container = document.createElement('section');
+    container.className = 'series-list';
+    els.lbPages.replaceChildren(tabs, directory, container);
+    const panel = mountSeries(record, { directory, container, listButton, seriesButton,
+      owner: accountUi.current, current: () => lb.record === record });
+    mangaSeries = { record, panel, directory };
+  }
+  const directory = mangaSeries?.directory ?? els.lbPages;
+  directory.replaceChildren(frag);
+  if (!directory.hidden) directory.querySelector('.lb-page-thumb.active')?.scrollIntoView({ block: 'nearest' });
 }
 
 // 简介行右侧的两个小图标：铅笔（追加提示词）与垃圾桶（删除译文）
@@ -5793,7 +5879,7 @@ function renderInfoPanel(record) {
       tools.push(
         `<button type="button" class="trans-icon" data-desc-refresh="${escapeHtml(
           record.pid,
-        )}" title="重新从 pixiv 取一次简介（失败不会覆盖本地已有内容）">${ICON_REFRESH}</button>`,
+        )}" title="刷新简介，失败时保留原内容">${ICON_REFRESH}</button>`,
       );
     }
 
@@ -5827,12 +5913,12 @@ function renderInfoPanel(record) {
       tools.push(
         `<button type="button" class="trans-icon danger" data-trans-delete="${escapeHtml(
           record.pid,
-        )}" title="只删除译文，原文与图片都不动">${ICON_TRASH}</button>`,
+        )}" title="仅删除译文">${ICON_TRASH}</button>`,
       );
     }
 
     html += `<div class="section section-row trans-row"><span class="trans-label">作品简介${
-      stale ? '<span class="trans-stale-dot" title="翻译之后原文又改过，建议点「重翻」">!</span>' : ''
+      stale ? '<span class="trans-stale-dot" title="原文已更新，建议重翻">!</span>' : ''
     }</span><span class="trans-tools">${tools.join('')}</span></div>`;
 
     html += descText || descTrans
@@ -5891,7 +5977,6 @@ function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  // 存储空间那一列一张就是几个 G，只报到 MB 会变成「3463.6 MB」这种数字，读起来比对齐还费劲
   if (bytes < 1024 ** 3) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
@@ -6595,7 +6680,7 @@ function showLightboxPage() {
     els.lbImage.onerror = null;
     els.lbImage.removeAttribute('src');
     els.lbImage.style.visibility = 'hidden';
-    els.lbPages.innerHTML = '';
+    renderPageStrip(record, 1, 0);
     stopUgoiraPolling();
     playStageVideo(record);
   } else {
@@ -6603,7 +6688,7 @@ function showLightboxPage() {
     els.lbImage.onerror = null;
     els.lbImage.removeAttribute('src');
     els.lbImage.style.visibility = 'hidden';
-    els.lbPages.innerHTML = '';
+    renderPageStrip(record, record.type === 'manga' ? totalPages : 1, page);
     stopStageVideo();
     renderEmptyStage(record, hasZip || record.ugoiraPending ? 'ugoira' : 'plain');
     // 有 zip 说明编码已排上队（或正在编）；连 zip 都没有但后端正在下，
@@ -6757,6 +6842,8 @@ function stepRecord(delta) {
 }
 
 function closeLightbox() {
+  mangaSeries?.panel.destroy();
+  mangaSeries = null;
   els.lightbox.hidden = true;
   els.lbImage.removeAttribute('src');
   stopStageVideo();
@@ -6867,45 +6954,108 @@ function renderReaderTags(record) {
 }
 
 let readerSequence = 0;
+const readerWrites = createReadingQueue();
+let readerSession;
+let readerFocus;
+
 async function openReader(record, card) {
+  readerSession?.destroy();
+  readerSession = null;
   const sequence = ++readerSequence;
+  const current = () => sequence === readerSequence && readerRecord === record;
+  if (els.reader.hidden) readerFocus = document.activeElement;
   readerRecord = record;
   els.reader.hidden = false;
+  els.reader.classList.add('rd-wait');
   document.body.style.overflow = 'hidden';
-
+  els.rdClose.focus();
   els.rdTitle.textContent = displayTitle(record);
   els.rdAuthor.textContent = displayAuthor(record);
   renderReaderTags(record);
-  els.rdLink.href = record.url || '#';
-  els.rdCoverBox.innerHTML = '<span>加载中…</span>';
-  els.rdBody.innerHTML = '<div class="rd-loading">正在读取正文…</div>';
+  els.rdLink.href = /^https?:\/\//i.test(record.url) ? record.url : 'https://www.pixiv.net/novel/show.php?id=' + record.pid;
+  els.rdCoverBox.replaceChildren();
+  els.rdBody.textContent = '正在读取正文…';
+  const owner = accountUi.current;
+  const url = '/api/novel/' + record.pid;
+  const ownerParam = owner ? '&uid=' + encodeURIComponent(owner) : '';
 
+  function showCover() {
+    const img = document.createElement('img');
+    img.alt = '作品封面';
+    img.src = '/api/cover/' + record.pid + '?v=' + (record._coverV ?? thumbUrlVersion);
+    els.rdCoverBox.replaceChildren(img);
+  }
 
   try {
-    const data = await api(`/api/novel/${record.pid}`);
-    if (sequence !== readerSequence || readerRecord !== record) return;
-    // 阅读器封面占满左栏宽，按实际容器宽 × DPR 请求
-    const coverTarget = Math.round((els.rdCoverBox.clientWidth || 300) * (window.devicePixelRatio || 1));
-    els.rdCoverBox.innerHTML = data.cover
-      ? `<img src="/api/cover/${record.pid}?w=${coverTarget}&v=${record._coverV ?? thumbUrlVersion}" alt="">`
-      : '<span>无封面</span>';
-    els.rdBody.textContent = data.content || '（正文为空）';
-    els.rdBody.scrollTop = 0;
+    await readerWrites.drain(record.pid);
+    if (!current()) return;
+    const [data, markup] = await Promise.all([
+      api(url + '?reader=1' + ownerParam), import('./novel-markup.js?v=1'),
+    ]);
+    if (!current()) return;
+    if (String(data.pid) !== String(record.pid) || (owner && owner !== data.reading.uid)) {
+      throw new Error('作品或账号已变更，请重新打开');
+    }
     record.hasCover = Boolean(data.cover);
     record.localNovel = true;
-    if (card) refreshCard(card, record);
+    if (data.cover) showCover();
+    else {
+      const button = document.createElement('button');
+      button.textContent = '补封面';
+      button.onclick = async () => {
+        button.disabled = true;
+        button.textContent = '补取中…';
+        try {
+          const result = await api(url + '?cover=1&uid=' + encodeURIComponent(data.reading.uid));
+          if (!current()) return;
+          if (!result.cover) throw new Error('暂无可用封面');
+          record.hasCover = true;
+          showCover();
+          if (card?.isConnected && card._record === record) refreshCard(card, record);
+        } catch (error) {
+          if (!current()) return;
+          button.disabled = false;
+          button.textContent = '重试';
+          toast(error.message, 'warn');
+        }
+      };
+      els.rdCoverBox.append(button);
+    }
+    els.reader.classList.remove('rd-wait');
+    readerSession = createNovelReader({
+      root: els.reader, record, data, markup, settings, saveSettings, api, toast, current, writes: readerWrites,
+      series: options => mountSeries(record, options),
+      onProgress(percent) {
+        record.readingPercent = percent;
+        const visible = state.cardMap.get(String(record.pid));
+        if (visible?._record === record && els.reader.hidden) refreshCard(visible, record);
+      },
+    });
+    if (card?.isConnected && card._record === record) refreshCard(card, record);
   } catch (err) {
-    if (sequence !== readerSequence || readerRecord !== record) return;
-    els.rdBody.innerHTML = `<div class="rd-loading">读取失败：${escapeHtml(err.message)}</div>`;
+    if (!current()) return;
+    els.rdBody.textContent = '读取失败：' + err.message + '　';
+    const retry = document.createElement('button');
+    retry.textContent = '重试';
+    retry.onclick = () => openReader(record, card);
+    els.rdBody.append(retry);
   }
 }
 
 function closeReader() {
+  if (els.reader.hidden) return;
+  readerSession?.destroy();
+  const card = state.cardMap.get(String(readerRecord?.pid));
+  if (card?._record === readerRecord && card._sig !== cardSignature(readerRecord)) refreshCard(card, readerRecord);
+  readerSession = null;
   readerSequence++;
   readerRecord = null;
   els.reader.hidden = true;
-  els.rdBody.textContent = '';
+  els.rdBody.replaceChildren();
+  els.rdCoverBox.replaceChildren();
   document.body.style.overflow = '';
+  if (readerFocus?.isConnected) readerFocus.focus({ preventScroll: true });
+  readerFocus = null;
 }
 
 els.rdClose.addEventListener('click', closeReader);
@@ -8053,12 +8203,14 @@ els.reload.addEventListener('click', async () => {
 
 window.addEventListener('keydown', (event) => {
   if (!els.reader.hidden) {
-    if (event.key === 'Escape') closeReader();
+    if (!els.bmModal.hidden || !els.bmPick.hidden) return;
+    if (readerSession) readerSession.keydown(event);
+    else if (event.key === 'Escape') closeReader();
     return;
   }
 
   // 编辑对话框 / 挑标签弹窗 / 挑页弹窗开着时，按键归它们自己管（Esc 在各自的监听里处理）
-  if (!els.bmModal.hidden || !els.bmPick.hidden || !els.shareModal.hidden) return;
+  if (els.addAuthorDialog.open || !els.bmModal.hidden || !els.bmPick.hidden || !els.shareModal.hidden) return;
 
   // 输入框里打字、或者按着 Ctrl/Alt 的组合键（Ctrl+C 等）都不要抢
   const tag = event.target?.tagName;
@@ -8608,8 +8760,8 @@ function renderSync(sync, pacer) {
   els.syncStart.textContent = running ? '停止同步' : '同步收藏';
   els.syncStart.classList.toggle('stop', running);
   els.syncStart.title = running
-    ? '停下还没翻的页，当前这一页走完就停'
-    : '从 pixiv 同步收藏（增量或全量）';
+    ? '当前页完成后停止'
+    : '从 pixiv 增量或全量同步';
   els.syncMeta.hidden = !running && !sync.finishedAt;
   els.syncBar.hidden = !running;
 
@@ -8630,11 +8782,11 @@ function renderSync(sync, pacer) {
           (tag ? `（${tag}）` : '') +
           (mapped ? ` · 已映射 ${mapped}` : '') +
           failTail + waiting;
-        els.syncMeta.title = `${sync.current}：按收藏标签逐个翻页，把标签映射回作品；缓存每 10 个标签落盘，中断可续`;
+        els.syncMeta.title = `${sync.current}：按标签匹配作品，每 10 个标签保存一次进度`;
       } else {
         els.syncMeta.textContent =
           `补抓标签 ${index}/${total}` + (changed ? `（已改 ${changed}）` : '') + failTail + waiting;
-        els.syncMeta.title = `${sync.current}：翻页已完成，正在逐条检查收藏标签`;
+        els.syncMeta.title = `${sync.current}：正在逐条检查收藏标签`;
       }
       return;
     }
@@ -8748,8 +8900,8 @@ function renderArtistFetch(snap) {
   els.artistFetchStart.textContent = running ? '停止抓取' : '抓取作者作品';
   els.artistFetchStart.classList.toggle('stop', running);
   els.artistFetchStart.title = running
-    ? '停下后面还没抓的作者，当前这位抓完就停'
-    : '抓取作者名下的全部作品（增量或全量）';
+    ? '停止抓取，未抓完的作者需重抓'
+    : '增量或全量抓取，含未收藏作品';
   els.artistFetchMeta.hidden = !running && !snap.finishedAt;
   els.artistFetchBar.hidden = !running;
 
@@ -8796,8 +8948,8 @@ function renderProfileJob(job) {
   els.artistProfileStart.textContent = running ? '停止抓取作者信息' : '抓取作者信息';
   els.artistProfileStart.classList.toggle('stop', running);
   els.artistProfileStart.title = running
-    ? '停下还没抓的作者，正在请求的这一位走完就停；已经抓到的会保留'
-    : '给当前筛选下还没整份抓过资料的作者补齐简介和联系方式（网页 / Twitter 等）';
+    ? '当前请求完成后停止，保留已抓取的资料'
+    : '补齐当前筛选中作者的简介和联系方式';
 
   els.artistProfileMeta.hidden = !running && !job.finishedAt;
   els.artistProfileBar.hidden = !running;
@@ -8944,7 +9096,7 @@ els.artistFetchStart.addEventListener('click', async () => {
   if (artistRunning) {
     try {
       await api('/api/artist-fetch/stop', { method: 'POST' });
-      toast('已请求停止，当前作者抓完这批就停');
+      toast('已请求停止抓取');
     } catch {
       /* 停止失败不打断界面 */
     }
@@ -8995,8 +9147,8 @@ function renderAutoFetch(data = {}) {
 
   els.autoFetchToggle.textContent = paused ? '继续' : '暂停';
   els.autoFetchToggle.title = paused
-    ? '恢复后台自动抓取到期作者'
-    : '暂停后台自动抓取（只停定时那一轮，手动抓取照常）';
+    ? '恢复自动抓取'
+    : '暂停自动抓取，手动抓取不受影响';
 
   if (runningAuto) {
     els.autoFetchState.textContent =
@@ -9010,8 +9162,8 @@ function renderAutoFetch(data = {}) {
   }
 
   els.autoFetchBar.title = paused
-    ? '后台不会自己开始抓取；点「继续」恢复'
-    : '每 5 分钟检查一次到期的作者，每次最多 3 位；有下载 / 同步在跑时让路';
+    ? '自动抓取已暂停'
+    : '每 5 分钟检查一次，最多抓取 3 位作者。下载或同步时暂缓';
 
   // 自动调度跑完一轮：作者行的「库里几件」变了，重新拉一次左栏
   if (fetch && !fetch.running && fetch.finishedAt && fetch.finishedAt !== autoFetchSettledAt) {

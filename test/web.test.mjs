@@ -133,25 +133,45 @@ test('前端筛选参数直传后端，评分按钮覆盖评分词，未收藏�
   assert.deepEqual(selectRecords(params).list.map((r) => r.pid), ['1']);
 });
 
+test('存储面板按 Windows 的方式截去多余小数并切换单位，保留估算标记', () => {
+  const context = vm.createContext({});
+  vm.runInContext(read('media-panel.js'), context);
+  const render = context.createMediaPanel('');
+  const gb = 1024 ** 3;
+  for (const [bytes, size] of [
+    [1023, '1023 B'], [1024, '1.00 KB'], [1340, '1.30 KB'], [1000 * 1024, '0.97 MB'],
+    [123.4 * 1024 ** 2, '123 MB'], [9.999 * gb, '9.99 GB'], [10 * gb, '10.0 GB'],
+    [99.99 * gb, '99.9 GB'], [100 * gb, '100 GB'], [1000 * gb - 1, '999 GB'],
+    [1000 * gb, '0.97 TB'], [1024 * gb - 1, '0.99 TB'], [1536 * gb, '1.50 TB'],
+  ]) {
+    const { title, html } = render({
+      static: { originals: { bytes }, cleanedOriginals: { bytes, estimatedPages: 1 } },
+    });
+    assert.equal(title, '共 ' + size);
+    assert.ok(html.includes('>~' + size + '</span>'));
+  }
+});
+
 test('存储面板不重复累加清理项，估算标记和按钮取决于实际统计', () => {
   const context = vm.createContext({});
   vm.runInContext(read('media-panel.js'), context);
-  const render = context.createMediaPanel((bytes) => bytes + 'B', '');
+  const render = context.createMediaPanel('');
   const empty = render({});
   assert.equal(empty.title, '');
   assert.doesNotMatch(empty.html, /data-clean="cleanup-unbookmarked"/);
   assert.match(empty.html, /data-vacuum="1"[^>]* disabled/);
   const { title, html } = render({
     static: {
-      compressed: { bytes: 30, pages: 2 }, ratio: 0.25, ratioPages: 1,
-      cleanedOriginals: { pages: 2, bytes: 120, estimatedPages: 1 },
+      compressed: { bytes: 512 * 1024, pages: 2 }, ratio: 0.25, ratioPages: 1,
+      cleanedOriginals: { pages: 2, bytes: 2 * 1024 ** 2, estimatedPages: 1 },
     },
-    database: { bytes: 2000000, estimatedReclaim: 1048576 },
-    unbookmarked: { bytes: 30, works: 2, files: 3, pages: 2 },
+    database: { bytes: 2 * 1024 ** 2, estimatedReclaim: 1048576 },
+    unbookmarked: { bytes: 512 * 1024, works: 2, files: 3, pages: 2 },
   });
-  assert.equal(title, '共 2000030B');
+  assert.equal(title, '共 2.50 MB');
   assert.match(html, /~25\.0%/);
-  assert.match(html, /~120B/);
+  assert.match(html, /~2\.00 MB/);
+  assert.ok(html.includes('所有账号均未收藏的作品'));
   assert.match(html, /data-clean="cleanup-unbookmarked"/);
   assert.doesNotMatch(html, /data-vacuum="1"[^>]* disabled/);
   assert.match(html, /data-clean="cleanup"[^>]* disabled/);

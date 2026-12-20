@@ -74,7 +74,7 @@ const LEGACY_DB_FORMATS = new Set(['dollery/db/1', 'perview/db/1']);
  * 版本比代码新（用户装回了旧版）时直接报错，而不是让 `CREATE TABLE IF NOT EXISTS`
  * 悄悄跳过、然后读到一堆缺列的行。
  */
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 19;
 
 /**
  * 结构升级：键是「升到第几版」，按顺序跑。
@@ -82,6 +82,13 @@ const SCHEMA_VERSION = 17;
  * 只做能安全重复执行的改动（先查再改），失败也不至于把库弄坏。
  */
 const MIGRATIONS = {
+  // 19：系列表由 SCHEMA 创建。旧书签只有起点，继续按位置显示。
+  19(db) {
+    const fields = db.prepare('PRAGMA table_info(novel_marks)').all();
+    if (!fields.some(f => f.name === 'end_position')) db.exec('ALTER TABLE novel_marks ADD COLUMN end_position INTEGER');
+  },
+  // 18：SCHEMA 创建阅读进度、正文书签和上传插图映射，无需回填或扫描旧正文。
+  18() {},
   // 17：去掉 media_files 的 pid 索引。它是我建 v16 时顺手加的「以后按作品批量删会用到」，
   // 但实际没有任何查询走它 —— 所有读写都按 key 走主键。实测这个索引占 808 KiB，
   // 而且每次写入都要跟着维护。pid 列留着（人工排查方便），索引等真有查询再加。
@@ -434,6 +441,52 @@ CREATE TABLE IF NOT EXISTS artist_ratings (
   score     INTEGER,
   at        TEXT,
   PRIMARY KEY (account, artist_id)
+) WITHOUT ROWID;
+
+-- 进度和书签按账号隔离。位置按规范化后正文的 UTF-16 偏移记录。
+CREATE TABLE IF NOT EXISTS novel_progress (
+  account TEXT NOT NULL,
+  pid TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  percent INTEGER NOT NULL,
+  PRIMARY KEY (account, pid)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS novel_marks (
+  account TEXT NOT NULL,
+  pid TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  note TEXT NOT NULL,
+  updated INTEGER NOT NULL,
+  end_position INTEGER,
+  PRIMARY KEY (account, pid, position)
+) WITHOUT ROWID;
+
+-- 列表与详情提供的系列归属属于作品。远端目录可能因账号可见范围而不同。
+CREATE TABLE IF NOT EXISTS series_works (
+  kind TEXT NOT NULL,
+  pid TEXT NOT NULL,
+  series_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  ordinal INTEGER,
+  PRIMARY KEY (kind, pid)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS series_order ON series_works(kind, series_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS series_pages (
+  account TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  series_id TEXT NOT NULL,
+  page INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  PRIMARY KEY (account, kind, series_id, page)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS novel_images (
+  pid TEXT NOT NULL,
+  image_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  PRIMARY KEY (pid, image_id)
 ) WITHOUT ROWID;
 
 -- 最后查看时间：账号 × 作品，毫秒时间戳。
@@ -806,6 +859,17 @@ export function createWriter(db) {
     upsertSql('artworks', ARTWORK_COLUMNS, ['pid'], { keepExisting: true, overwrite: ['status'] }),
   );
   const markStmt = db.prepare(upsertSql('bookmarks', BOOKMARK_COLUMNS, ['account', 'pid']));
+  const seriesStmt = db.prepare(`INSERT INTO series_works VALUES (?,?,?,?,?)
+    ON CONFLICT(kind,pid) DO UPDATE SET series_id=excluded.series_id,
+      title=CASE WHEN excluded.title='' AND excluded.series_id=series_id THEN title ELSE excluded.title END,
+      ordinal=CASE WHEN excluded.series_id=series_id THEN COALESCE(excluded.ordinal,ordinal) ELSE excluded.ordinal END`);
+  function saveSeries(kind, pid, series) {
+    seriesStmt.run(kind, String(pid), series.id, series.title ?? '', series.order ?? null);
+  }
+  function writeArtwork(record) {
+    artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
+    if (record.series?.id) saveSeries(record.type === 'novel' ? 'novel' : 'manga', record.pid, record.series);
+  }
   const artistStmt = db.prepare(upsertSql('artists', ARTIST_COLUMNS, ['artist_id']));
   const ratingStmt = db.prepare(upsertSql('artist_ratings', RATING_COLUMNS, ['account', 'artist_id']));
   // 删除必须带上来源：公开↔私密搬移时，「目标写入」和「原来源删除」两条语句
@@ -832,15 +896,14 @@ export function createWriter(db) {
   }
 
   return {
-    artwork(record) {
-      artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
-    },
+    artwork: writeArtwork,
+    series: saveSeries,
     bookmark(record, { account, source }) {
       writeMark(record, account, source);
     },
     /** 作品 + 收藏一起写，同步/编辑走这个，保证两层不会写出半条记录。 */
     record(record, { account, source }) {
-      artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
+      writeArtwork(record);
       writeMark(record, account, source);
     },
     /**
@@ -850,7 +913,7 @@ export function createWriter(db) {
      * 写进 bookmarks 会让它凭空出现在收藏列表里。
      */
     artworksOnly(records) {
-      for (const record of records) artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
+      for (const record of records) writeArtwork(record);
     },
     /** 取消收藏 / 搬到别的来源：只摘用户层那一行，作品层的元数据留着。 */
     deleteBookmark(account, pid, source) {
@@ -867,7 +930,7 @@ export function createWriter(db) {
     rewriteSource(account, source, records) {
       dropSourceStmt.run(String(account), String(source));
       for (const record of records) {
-        artStmt.run(...pick(toArtworkRow(record), ARTWORK_COLUMNS));
+        writeArtwork(record);
         writeMark(record, account, source);
       }
     },

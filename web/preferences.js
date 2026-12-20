@@ -8,6 +8,7 @@ function createViewerPreferences(api) {
   const SETTINGS_KEY = 'pixiv-viewer-settings.v2';
 
   const DEFAULT_SETTINGS = {
+    reader: {}, // 排版与视图选项。正文书签、进度按账号另存于 SQLite。
     sort: 'desc',
     ratio: '3:4', // auto | 32:45 (= 640×900) | 3:4 | 1:1 | 4:3 | 16:9
     cardWidth: 260,
