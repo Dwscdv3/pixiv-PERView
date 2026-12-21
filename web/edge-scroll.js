@@ -64,9 +64,25 @@
     const el = item.el;
     const rect = el.getBoundingClientRect();
     const maxScroll = el.scrollHeight - el.clientHeight;
+    // 滚动内容可以穿过浮动顶栏下方。轨道只占可见直边，滑块、
+    // 点按定位和拖动共用这段长度，滚动范围仍取自真实容器。
+    let start = 0;
+    let end = 0;
+    let overlap = 0;
+    let inset = 0;
+    if (maxScroll > 1 && document.documentElement.hasAttribute('data-glass-appearance')) {
+      const css = getComputedStyle(el);
+      inset = 3;
+      const right = item.side === 'right';
+      const corner = (value) => Math.min(rect.height / 2, parseFloat(value) || 0);
+      overlap = parseFloat(css.scrollPaddingTop) || 0;
+      start = Math.max(overlap, corner(right ? css.borderTopRightRadius : css.borderTopLeftRadius));
+      end = corner(right ? css.borderBottomRightRadius : css.borderBottomLeftRadius);
+    }
+    const height = rect.height - start - end;
 
     // 容器被折叠、弹窗没打开、内容不够一屏时 rect 为 0 或没得滚，条收起来
-    if (rect.width <= 0 || rect.height <= 0 || maxScroll <= 1) {
+    if (rect.width <= 0 || height <= 0 || maxScroll <= 1) {
       item.visible = false;
       item.bar.classList.remove('es-on');
       return;
@@ -75,15 +91,15 @@
     item.visible = true;
     item.bar.classList.add('es-on');
 
-    const left = item.side === 'left' ? rect.left : rect.right - item.width;
+    const left = item.side === 'left' ? rect.left + inset : rect.right - item.width - inset;
     item.bar.style.left = Math.round(left) + 'px';
-    item.bar.style.top = Math.round(rect.top) + 'px';
-    item.bar.style.height = Math.round(rect.height) + 'px';
+    item.bar.style.top = Math.round(rect.top + start) + 'px';
+    item.bar.style.height = Math.round(height) + 'px';
 
-    const trackH = Math.max(0, rect.height - item.pad * 2);
+    const trackH = Math.max(0, height - item.pad * 2);
     const thumbH = Math.min(
       trackH,
-      Math.max(MIN_THUMB, Math.round((trackH * el.clientHeight) / el.scrollHeight)),
+      Math.max(MIN_THUMB, Math.round((trackH * (el.clientHeight - overlap)) / (el.scrollHeight - overlap))),
     );
     const maxTop = Math.max(0, trackH - thumbH);
     const top = maxScroll > 0 ? (el.scrollTop / maxScroll) * maxTop : 0;

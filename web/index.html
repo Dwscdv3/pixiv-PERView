@@ -10,11 +10,15 @@
 <link rel="icon" href="/favicon.svg?v=7" type="image/svg+xml" sizes="any">
 <link rel="stylesheet" href="style.css?v=103">
 <link rel="stylesheet" href="novel-reader.css?v=6">
+<link rel="stylesheet" href="liquid-glass.css?v=18">
+<link rel="stylesheet" href="glass-ui.css?v=14">
 </head>
 <body>
 
 <header class="toolbar">
-  <button id="btnLeft" class="icon-btn edge-in-toolbar" title="筛选 / 作者 / 标签">☰</button>
+  <button id="btnLeft" class="icon-btn edge-in-toolbar" title="筛选 / 作者 / 标签" aria-label="筛选 / 作者 / 标签">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14q3 0 3 3v10q0 3-3 3H5q-3 0-3-3V7q0-3 3-3ZM9 4v16M5.5 8h.5m-.5 4h.5"/></svg>
+  </button>
 
   <!-- 来源 × 类型：组内多选（OR），两组之间 AND。原先在侧栏占两行，挪到顶栏一行更省地方 -->
   <div class="scope-bar" id="scopeBar" role="group" aria-label="收藏筛选（同一组内可多选）"></div>
@@ -32,7 +36,7 @@
       </label>
     </div>
     <div class="search-box">
-      <input id="search" type="search" placeholder="搜索，例如 风景 AND is:ai -type:novel" autocomplete="off" spellcheck="false">
+      <input id="search" type="search" aria-label="搜索作品" placeholder="搜索，例如 风景 AND is:ai -type:novel" autocomplete="off" spellcheck="false">
       <div class="search-suggest" id="searchSuggest" hidden></div>
     </div>
     <select id="sortMode" title="排序方式">
@@ -43,8 +47,10 @@
       <option value="recent">最近浏览</option>
       <option value="random">随机顺序</option>
     </select>
-    <button id="btnReshuffle" class="icon-btn" title="重新随机排序" hidden>⟳</button>
-    <button id="btnView" class="icon-btn" title="视图设置">
+    <button id="btnReshuffle" class="icon-btn" title="重新随机排序" aria-label="重新随机排序" hidden>
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h2c6 0 7 12 13 12h3m-3-3 3 3-3 3M3 18h2c2 0 3.5-1.5 5-3.5m4-5C15.5 7.5 16 6 18 6h3m-3-3 3 3-3 3"/></svg>
+  </button>
+    <button id="btnView" class="icon-btn" title="视图设置与外观" aria-label="视图设置与外观">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
         <g stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none">
           <line x1="2" y1="4.5" x2="14" y2="4.5"/>
@@ -67,8 +73,12 @@
     </div>
     <span id="queueState" class="queue-state"></span>
     <span id="counter">—</span>
-    <button id="reload" class="icon-btn" title="刷新">⟳</button>
-    <button id="btnRight" class="icon-btn edge-in-toolbar" title="下载管理">▤</button>
+    <button id="reload" class="icon-btn" title="刷新" aria-label="刷新">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 8a8.5 8.5 0 1 0 .3 7M20 3v5h-5"/></svg>
+  </button>
+    <button id="btnRight" class="icon-btn edge-in-toolbar" title="下载管理" aria-label="下载管理">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v13m-5-5 5 5 5-5M3 15v3a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-3"/></svg>
+  </button>
   </div>
 </header>
 
@@ -278,6 +288,48 @@
 
 <div class="popover" id="viewPopover" hidden>
   <div class="pop-title">视图设置</div>
+  <div class="pop-field glass-appearance" hidden>
+    <span class="pop-label">外观</span>
+    <div class="glass-schemes" role="group" aria-label="外观" id="glassTheme">
+      <button type="button" data-mode="auto">跟随系统</button>
+      <button type="button" data-mode="light">浅色</button>
+      <button type="button" data-mode="dark">深色</button>
+    </div>
+  </div>
+
+  <div class="pop-field glass-transparency" id="glassTintField" hidden>
+    <div class="pop-label">
+      <label for="glassTint">液态玻璃通透度</label>
+      <button id="glassTintReset" type="button" aria-label="恢复默认通透度">默认</button>
+    </div>
+    <div class="glass-tint-preview" aria-hidden="true">
+      <span class="glass-tint-sample">
+        <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+        搜索
+      </span>
+      <span class="glass-tint-sample">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="4"/><circle cx="9" cy="9" r="1.5"/><path d="m5 18 4-4 3 2 4-5 4 4"/></svg>
+      </span>
+    </div>
+    <div class="glass-tint-scale">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M6.7 12A5.3 5.3 0 0 1 12 6.7"/></svg>
+      <input type="range" id="glassTint" min="0" max="100" step="1" value="50" aria-describedby="glassTintHint">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="currentColor"/><path d="M6.7 12A5.3 5.3 0 0 1 12 6.7" stroke="var(--panel)"/></svg>
+    </div>
+    <span id="glassTintHint" class="glass-tint-hint">向左更通透，向右增强色调</span>
+  </div>
+  <div class="pop-field glass-transparency" id="glassBlurField" hidden>
+    <div class="pop-label">
+      <label for="glassBlur">背景模糊</label>
+      <button id="glassBlurReset" type="button" aria-label="恢复默认模糊程度">默认</button>
+    </div>
+    <div class="glass-tint-scale">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>
+      <input type="range" id="glassBlur" min="0" max="100" step="1" value="50" aria-describedby="glassBlurHint">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6" stroke="none" fill="currentColor" style="filter:blur(2px)"/></svg>
+    </div>
+    <span id="glassBlurHint" class="glass-tint-hint">向左更清晰，向右更模糊</span>
+  </div>
 
   <div class="pop-field">
     <span class="pop-label">封面比例</span>
@@ -355,9 +407,15 @@
       <path d="M9.8 6.2a2.4 2.4 0 0 0-3.4 0L3.8 8.8a2.4 2.4 0 0 0 3.4 3.4l1-1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
     </svg>
   </button>
-  <button class="lb-btn lb-close" id="lbClose" title="关闭 (Esc)">✕</button>
-  <button class="lb-btn lb-prev" id="lbPrev" title="上一个作品 (←)">‹</button>
-  <button class="lb-btn lb-next" id="lbNext" title="下一个作品 (→)">›</button>
+  <button class="lb-btn lb-close" id="lbClose" title="关闭 (Esc)" aria-label="关闭 (Esc)">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5l14 14M5 19 19 5"/></svg>
+  </button>
+  <button class="lb-btn lb-prev" id="lbPrev" title="上一个作品 (←)" aria-label="上一个作品 (←)">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 4l-8 8 8 8"/></svg>
+  </button>
+  <button class="lb-btn lb-next" id="lbNext" title="下一个作品 (→)" aria-label="下一个作品 (→)">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4l8 8-8 8"/></svg>
+  </button>
 </div>
 
 <div id="reader" class="reader" role="dialog" aria-modal="true" aria-labelledby="rdTitle" hidden>
@@ -791,7 +849,9 @@
 <script src="novel-curl.js?v=2"></script>
 <script src="novel-pages.js?v=3"></script>
 <script src="novel-reader.js?v=5"></script>
-<script src="app.js?v=150"></script>
-<script src="edge-scroll.js?v=5"></script>
+<script src="liquid-glass.js?v=22"></script>
+<script src="glass-ui.js?v=12"></script>
+<script src="app.js?v=157"></script>
+<script src="edge-scroll.js?v=6"></script>
 </body>
 </html>

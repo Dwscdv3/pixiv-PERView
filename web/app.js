@@ -110,6 +110,9 @@ for (const id of [
   els[id] = document.getElementById(id);
 }
 
+// 实验性外观只接管表现与手势。缺少组件脚本时仍走原有控件和定位逻辑。
+const glassUI = globalThis.createGlassUI?.(els);
+
 /* ── 慢接口诊断 ──────────────────────────────────────────────
  * 只在列表类接口上记端到端耗时（含网络 + 服务端 + 解析 JSON），用来区分
  * 「服务端慢」还是「浏览器渲染慢」。默认超过 200ms 才打，地址栏带 ?timing=1
@@ -633,6 +636,7 @@ const CTX_MENU_GROUPS = [
 ];
 
 const ctx = { record: null, page: 0 };
+glassUI?.bindCardMenu(CTX_MENU_GROUPS, openLightbox);
 
 async function copyPid(record) {
   const ok = await copyText(String(record.pid ?? ''));
@@ -947,6 +951,7 @@ document.addEventListener('keydown', (event) => {
 
 // 网格封面：卡片对象上挂着 _record
 els.grid.addEventListener('contextmenu', (event) => {
+  if (event.defaultPrevented) return;
   const card = event.target.closest('.card');
   if (!card?._record) return;
   event.preventDefault();
@@ -970,6 +975,7 @@ function syncFilterActive() {
   const active = settings.filterEnabled && text !== '';
 
   els.filterEnabled.checked = settings.filterEnabled;
+  glassUI?.refreshSwitch(els.filterEnabled);
   els.filterPill.classList.toggle('on', active);
   els.filterBox.classList.toggle('off', !settings.filterEnabled);
   els.btnFilter.classList.toggle('on', active);
@@ -986,6 +992,7 @@ function syncFilterUI() {
   // 正在这个框里打字时别回写，否则 trim 会把刚敲的尾随空格吃掉、光标也会跳
   if (document.activeElement !== els.defaultFilter && els.defaultFilter.value !== text) {
     els.defaultFilter.value = text;
+    glassUI?.refreshField(els.defaultFilter);
   }
   els.filterBox.hidden = !settings.filterOpen;
   els.btnFilter.setAttribute('aria-expanded', String(Boolean(settings.filterOpen)));
@@ -1000,6 +1007,7 @@ function syncSortUI() {
   }
   const effective = effectiveSort();
   if (els.sortMode.value !== effective) els.sortMode.value = effective;
+  glassUI?.refreshSort();
   els.btnReshuffle.hidden = effective !== 'random';
 }
 
@@ -1017,6 +1025,7 @@ function applySettings({ rerender = true } = {}) {
   els.optShowRating.checked = settings.showRating;
   els.optAutoDownload.checked = settings.autoDownload;
   els.optOverlayInfo.checked = settings.overlayInfo;
+  glassUI?.refreshOptions();
   // 信息叠在图上时，卡片高度只由图片决定，CSS 那边靠这个 class 切换
   document.body.classList.toggle('overlay-info', settings.overlayInfo);
 
@@ -1158,27 +1167,40 @@ function renderFilters() {
   // 顶栏一行要省地方，按钮上的数也一直在变，看着反而吵。
   // 「只看关注」自己一枚、不进任何 .sc-group：它不是第三档筛选，
   // 而是让整块范围收窄到关注的人，所以单独一圈边。
-  els.scopeBar.innerHTML =
-    groups
-      .map(
-        (group) =>
-          `<div class="sc-group">${group.items
-            .map((item) => {
-              const on = state.filters[group.dim].has(item.v);
-              return `<button type="button" class="sc-btn${on ? ' on' : ''}"
-                data-dim="${group.dim}" data-v="${item.v}" aria-pressed="${on ? 'true' : 'false'}"
-                title="${group.hint}"
-                >${escapeHtml(item.label)}</button>`;
-            })
-            .join('')}</div>`,
-      )
-      .join('') +
-    `<button type="button" class="sc-follow${followed ? ' on' : ''}" aria-pressed="${followed}"
-       title="同时筛选作品和作者列表"
-       >只看关注</button>` +
-    `<button type="button" class="sc-save${saved ? ' on' : ''}" aria-pressed="${saved ? 'true' : 'false'}"
-       title="${pinTitle}" aria-label="${pinTitle}"
-       >${saved ? ICON_PIN : ICON_PIN_OFF}</button>`;
+  // 筛选项固定。保留按钮、键盘焦点、横向滚动位置和正在回弹的玻璃。
+  const create = !els.scopeBar.childElementCount;
+  if (create) {
+    els.scopeBar.innerHTML =
+      groups
+        .map(
+          (group) =>
+            `<div class="sc-group">${group.items
+              .map((item) =>
+                `<button type="button" class="sc-btn" data-dim="${group.dim}" data-v="${item.v}"
+                  title="${group.hint}">${escapeHtml(item.label)}</button>`,
+              )
+              .join('')}</div>`,
+        )
+        .join('') +
+      '<button type="button" class="sc-follow" title="同时筛选作品和作者列表">只看关注</button>' +
+      '<button type="button" class="sc-save"><span class="sc-pin-art" aria-hidden="true"></span></button>';
+  }
+  const mark = (button, on) => {
+    button.classList.toggle('on', on);
+    button.setAttribute('aria-pressed', String(on));
+  };
+  for (const button of els.scopeBar.querySelectorAll('.sc-btn')) {
+    mark(button, state.filters[button.dataset.dim].has(button.dataset.v));
+  }
+  mark(els.scopeBar.querySelector('.sc-follow'), followed);
+  const pin = els.scopeBar.querySelector('.sc-save');
+  if (pin.getAttribute('aria-pressed') !== String(saved)) {
+    mark(pin, saved);
+    pin.title = pinTitle;
+    pin.setAttribute('aria-label', pinTitle);
+    pin.querySelector('.sc-pin-art').innerHTML = saved ? ICON_PIN : ICON_PIN_OFF;
+  }
+  if (create) glassUI?.mountScopes();
 }
 
 /**
@@ -1325,9 +1347,10 @@ els.authorSort.addEventListener('change', () => {
 // ---------- 左栏 ----------
 
 function renderSideTabs() {
-  for (const btn of els.sideTabs.children) {
+  for (const btn of els.sideTabs.querySelectorAll('button[data-panel]')) {
     btn.classList.toggle('active', btn.dataset.panel === state.sidePanel);
   }
+  glassUI?.refreshTabs();
 }
 
 // 换类别 / 换面板时可能有多个请求同时在飞，只让最后一次的结果落地
@@ -1361,6 +1384,9 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
   els.tagMinWork.value = String(Number(settings.tagMinWork) || 0);
   // 门槛只管「作品标签」；不含作品标签时整个列表都是自己打的标签，这一项没有意义
   els.tagMinWork.disabled = !settings.tagIncludeWork;
+  for (const field of [els.tagIncludeWork, els.onlyGroups, els.hidePopularTags, els.tagMinWork]) {
+    glassUI?.refreshField(field);
+  }
   renderRatingFilter();
   renderSpecialFilter();
   applyTagPanelVisibility();
@@ -1453,7 +1479,7 @@ function authorRowHtml(a) {
   // 一行里再塞一个金色小数字太吵，而颜色扫一眼就能分出高低。
   const fetched = Boolean(a.last_sync);
   // 名字的颜色就是分数：直接用作品评分那套色阶，10 分再补一层辉光
-  const nameStyle = score > 0 ? ` style="color:${ratingHex(score)}${ratingGlow(score)}"` : '';
+  const nameStyle = score > 0 ? ` style="color:${ratingColor(score)}${ratingGlow(score)}"` : '';
 
   // tooltip 分四行，用原生 title 的换行符。名字和评分不写在这 —— 名字就在行上、
   // 评分的颜色就是分数；作品数用 works（库里全部，含未收藏、不受筛选影响），
@@ -1693,6 +1719,7 @@ async function focusAuthorInSidebar(authorId) {
   if (state.sideQuery) {
     state.sideQuery = '';
     els.sideQuery.value = '';
+    glassUI?.refreshField(els.sideQuery);
   }
 
   if (state.sidePanel === 'authors') {
@@ -1713,6 +1740,7 @@ async function focusAuthorInSidebar(authorId) {
 function renderAuthorSort() {
   if (!els.authorSort) return;
   els.authorSort.value = settings.authorSort === 'score' ? 'score' : 'count';
+  glassUI?.refreshField(els.authorSort);
 }
 
 /* ── 标签面板的显示过滤 ──────────────────────────────────
@@ -1763,6 +1791,7 @@ function renderRatingFilter() {
   }
 
   els.ratingFilter.innerHTML = html;
+  glassUI?.applyForm(els.ratingFilter);
 }
 
 /** 特殊筛选：未评分 / 未打标签。两个开关互不影响，可以同时开（AND）。 */
@@ -1793,6 +1822,7 @@ function renderSpecialFilter() {
       );
     })
     .join('');
+  glassUI?.applyForm(els.specialFilter);
 }
 
 /**
@@ -2068,6 +2098,7 @@ els.sideTabs.addEventListener('click', (event) => {
   state.sidePanel = btn.dataset.panel;
   state.sideQuery = '';
   els.sideQuery.value = '';
+  glassUI?.refreshField(els.sideQuery);
   closeSideMenu();
   loadSidePanel();
 });
@@ -2253,6 +2284,7 @@ function addTagToSearch(tag) {
   const current = els.search.value.trim();
   const next = current ? `${current} AND ${term}` : term;
   els.search.value = next;
+  glassUI?.refreshSearch();
   state.query = next;
   reloadAll();
 }
@@ -3127,14 +3159,15 @@ function paintGrid(force = false) {
   if (gridView.heldRatio !== null && !gridView.ratioApplied) {
     const total = pad * 2 + prefix[rowCount] - gap;
     els.grid.style.height = `${total}px`;
-    const range = total - wrap.clientHeight;
+    const range = wrap.scrollHeight - wrap.clientHeight;
     wrap.scrollTop = range > 0 ? gridView.heldRatio * range : 0;
     gridView.ratioApplied = true;
   }
 
   const scrollTop = wrap.scrollTop;
-  const viewTop = Math.max(0, scrollTop - pad);
-  const viewBottom = scrollTop + wrap.clientHeight;
+  const inset = glassUI ? els.grid.offsetTop : 0;
+  const viewTop = Math.max(0, scrollTop - pad - inset);
+  const viewBottom = scrollTop + wrap.clientHeight - inset;
   const first = findSlot(prefix, viewTop);
   const last = findSlot(prefix, Math.min(viewBottom, prefix[rowCount]));
   const start = Math.max(0, first - 2);
@@ -3429,7 +3462,7 @@ function createCard(record, { eager = false } = {}) {
 
   // 用 _record 而不是闭包里的 record：卡片可能被回收复用，记录对象会换新的
   card.addEventListener('click', () => {
-    if (card._record) openLightbox(card._record, card);
+    if (card._record) openLightbox(card._record, card, true);
   });
   card.addEventListener('mouseenter', () => {
     hoveredRecord = card._record;
@@ -3531,7 +3564,7 @@ function withAlpha(hex, alpha) {
 
 function ratingColor(value, kind = 'text') {
   const hex = ratingHex(value);
-  return kind === 'bg' ? withAlpha(hex, 0.16) : hex;
+  return kind === 'bg' ? withAlpha(hex, 0.16) : (glassUI?.ratingInk(hex) ?? hex);
 }
 
 /**
@@ -5028,6 +5061,7 @@ function renderDownloadPanel(data) {
     })
     .join('');
 
+  glassUI?.applyForm(els.dlSources);
   const fails = (q.failedList ?? []).slice(-6).reverse();
   els.dlFails.innerHTML = fails.length
     ? `<div class="side-sub">最近失败</div><ul class="dl-fails">${fails
@@ -5431,7 +5465,7 @@ function mountSeries(record, options) {
   return createSeriesPanel({
     ...options, record, api, toast, openExternal,
     async open(next) {
-      if (record.type !== 'novel') closeLightbox();
+      if (record.type !== 'novel') closeLightbox(false);
       const card = state.cardMap.get(String(next.pid));
       await openLightbox(card?._record ?? next, card);
     },
@@ -5455,7 +5489,8 @@ function markViewed(record) {
   api(`/api/view/${pid}`, { method: 'POST' }).catch(() => {});
 }
 
-async function openLightbox(record, card) {
+async function openLightbox(record, card, origin = false) {
+  glassUI?.viewer.stop();
   markViewed(record);
   if (record.type === 'novel') {
     await openReader(record, card);
@@ -5478,7 +5513,9 @@ async function openLightbox(record, card) {
 
   showLightboxPage();
   els.lightbox.hidden = false;
+  if (glassUI?.compactViewer.matches) els.lbPanel.scrollTop = 0;
   document.body.style.overflow = 'hidden';
+  if (origin && glassUI) glassUI.viewer.open(record, card, origin, availRect());
 
   if (hasImage) fetchDescription(record);
 
@@ -6060,6 +6097,7 @@ async function renderMediaBox(record, page) {
     '</div>' +
     `<div class="media-info">${origRow}${compRow}</div>` +
     `<div class="media-actions">${primary}</div>`;
+  glassUI?.mountMedia(box);
 }
 
 /* 媒体版本的一行：色点 / 名称 / 备注（缺省标记也放这里）/ 大小 / 行内删除。
@@ -6151,6 +6189,7 @@ async function renderUgoiraBox(record) {
   box.innerHTML =
     `<div class="media-info">${zipRow}${videoRow}</div>` +
     (actions.length ? `<div class="media-actions">${actions.join('')}</div>` : '');
+  glassUI?.mountMedia(box);
 }
 
 /* ── 详情页等待进度：补原图 / 压缩都要等，得有条东西在动 ────
@@ -6774,6 +6813,9 @@ function availRect() {
   const W = els.lbStage.clientWidth;
   const H = els.lbStage.clientHeight;
 
+  // A narrow viewer keeps both panels below the stage.
+  if (glassUI?.compactViewer.matches) return { W, H, left: 0, right: 0, width: W, height: H };
+
   const left = els.lbPages && els.lbPages.childElementCount > 0 ? els.lbPages.offsetWidth : 0;
   const right = els.lbPanelBody && els.lbPanelBody.childElementCount > 0 ? els.lbPanel.offsetWidth : 0;
 
@@ -6837,11 +6879,13 @@ function stepRecord(delta) {
   const target = neighborRecord(delta);
   if (!target) return;
   const targetCard = state.cardMap.get(String(target.pid));
-  closeLightbox();
+  closeLightbox(false);
   openLightbox(target, targetCard);
 }
 
-function closeLightbox() {
+function closeLightbox(animate = true) {
+  if (animate !== false) glassUI?.viewer.close(lb.record, lb.card, lb.index, lb.fitted);
+  else glassUI?.viewer.stop();
   mangaSeries?.panel.destroy();
   mangaSeries = null;
   els.lightbox.hidden = true;
@@ -8036,9 +8080,11 @@ function insertSearchTerm(term) {
   editor.input.value = next;
   if (editor === FILTER_EDITOR) {
     settings.defaultFilter = next.trim();
+    glassUI?.refreshField(els.defaultFilter);
     saveSettings();
     els.btnFilter.classList.toggle('on', settings.defaultFilter !== '');
   } else {
+    glassUI?.refreshSearch();
     state.query = next.trim();
   }
   hideSuggest();
@@ -8099,16 +8145,19 @@ function positionViewPopover() {
 
 els.btnView.addEventListener('click', (event) => {
   event.stopPropagation();
+  if (glassUI) return;
   const willShow = els.viewPopover.hidden;
   if (willShow) positionViewPopover();
   els.viewPopover.hidden = !willShow;
 });
 
 window.addEventListener('resize', () => {
+  if (glassUI) return;
   if (!els.viewPopover.hidden) positionViewPopover();
 });
 
 document.addEventListener('click', (event) => {
+  if (glassUI) return;
   if (els.viewPopover.hidden) return;
   if (els.viewPopover.contains(event.target) || event.target === els.btnView) return;
   els.viewPopover.hidden = true;
@@ -8202,6 +8251,7 @@ els.reload.addEventListener('click', async () => {
 });
 
 window.addEventListener('keydown', (event) => {
+  if (event.target?.closest?.('.lg-menu-layer')) return;
   if (!els.reader.hidden) {
     if (!els.bmModal.hidden || !els.bmPick.hidden) return;
     if (readerSession) readerSession.keydown(event);
@@ -8413,6 +8463,7 @@ function renderAccountEditor() {
 function renderAccountPop() {
   if (accountUi.editing) renderAccountEditor();
   else renderAccountList();
+  glassUI?.applyForm(els.accountPop);
 }
 
 /**
@@ -8435,15 +8486,21 @@ async function loadAccounts({ check = false } = {}) {
 
 function setAccountPop(open) {
   accountUi.open = Boolean(open);
-  els.accountPop.hidden = !accountUi.open;
+  if (!glassUI) els.accountPop.hidden = !accountUi.open;
   if (accountUi.open) {
     accountUi.editing = null;
     renderAccountPop();
+    glassUI?.account.open();
     loadAccounts({ check: true });
   } else {
     accountUi.editing = null;
+    glassUI?.account.close();
   }
 }
+
+els.btnAccount.addEventListener('glassclose', () => {
+  if (accountUi.open) setAccountPop(false);
+});
 
 async function switchToAccount(uid, message = '已切换账号，正在重新加载…') {
   try {
@@ -8728,6 +8785,7 @@ async function loadState() {
   if (qParam) {
     state.query = qParam;
     els.search.value = qParam;
+    glassUI?.refreshSearch();
   }
 
   const sortParam = params.get('sort');
@@ -9316,6 +9374,8 @@ function renderConfig() {
     .join('');
 
   // 未实现的那几项（AI）留着占位但锁住，免得让人以为填了就会生效
+  glassUI?.applyForm(els.cfgBody);
+  glassUI?.applyForm(els.cfgTabs);
   for (const field of configUi.fields) {
     if (!field.unavailable) continue;
     const control = els.cfgBody.querySelector(`[data-path="${CSS.escape(field.path)}"]`);
