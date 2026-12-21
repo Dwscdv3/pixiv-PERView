@@ -1114,13 +1114,14 @@ var LiquidGlassJS = (() => {
         source.style.background = hdr ? 'white url("' + white8x + '") center/cover' : "white";
       }
       band.style.display = "block";
+      const assist = clamp((2.5 - devicePixelRatio) / 1.5, 0, 1);
+      const dense = hdr ? 1 - assist : 0;
       if (accent) {
-        const upper = 1 - 0.178 * bias, lower = 0.86 + 0.14 * bias;
+        const upper = 1 - mix(0.178, 0.15, dense) * bias, lower = 1 - mix(0.14, 0.28, dense) * (1 - bias);
         source.style.maskImage = gradient + ",linear-gradient(rgba(0,0,0," + upper + "),rgba(0,0,0," + lower + "))";
       } else if (gradient) source.style.maskImage = gradient;
       else lightSymbol(source, fx, fy, true);
-      const assist = clamp((2.5 - devicePixelRatio) / 1.5, 0, 1);
-      const gain2 = hdr ? accent ? (0.57 + 0.3 * bias) * (1 + (0.67 - 0.16 * bias) * assist) : (0.793 - 0.071 * bias) * (1 + 0.4 * assist) : accent ? 1.91 : 2.1;
+      const gain2 = hdr ? accent ? mix(0.57 + 0.3 * bias, 0.62 + 0.19 * bias, dense) * (1 + (0.67 - 0.16 * bias) * assist) : (0.793 - 0.071 * bias) * (1 + 0.4 * assist) : accent ? 1.91 : 2.1;
       band.style.opacity = clamp(level * gain2, 0, 1);
     };
   }
