@@ -33,12 +33,8 @@ var LiquidGlassJS = (() => {
     GlassList: () => GlassList,
     GlassMenu: () => GlassMenu,
     GlassNavigation: () => GlassNavigation,
-    GlassNotice: () => GlassNotice,
-    GlassPages: () => GlassPages,
     GlassPhotoViewer: () => GlassPhotoViewer,
     GlassPicker: () => GlassPicker,
-    GlassRating: () => GlassRating,
-    GlassRefresh: () => GlassRefresh,
     GlassScrollEdge: () => GlassScrollEdge,
     GlassSearch: () => GlassSearch,
     GlassSegment: () => GlassSegment,
@@ -96,9 +92,11 @@ var LiquidGlassJS = (() => {
   function rim(d, nx, ny, dark = false, panel = false, crest = 1) {
     if (dark) {
       const facing = Math.min(1, Math.abs(nx + ny) * Math.SQRT1_2);
-      if (panel) return crest * (7e-3 + 0.182 * facing) * Math.exp(-(((d - 0.48) / 0.44) ** 2));
+      const shoulder = panel && crest * (7e-3 + 0.182 * facing) * Math.exp(-(((d - 0.48) / 0.44) ** 2));
+      if (+panel === 1) return shoulder;
       const t = (d - 0.31) / (d < 0.31 ? 0.39 : 0.625);
-      return crest * (7e-3 + 0.185 * facing) * Math.exp(-t * t);
+      const button = crest * (7e-3 + 0.185 * facing) * Math.exp(-t * t);
+      return panel ? button + (shoulder - button) * panel : button;
     }
     const dot = -0.54 * nx - 0.842 * ny;
     const light = Math.pow(Math.abs(dot), 2.6) * (dot > 0 ? 1 : 0.82);
@@ -131,36 +129,37 @@ var LiquidGlassJS = (() => {
     map[i + 3] = Math.abs(dy) < 0.5 ? clamp(2 * Math.round(x * 0.5), 2, 254) : Math.max(2, Math.round(x));
   }
   function paintMaps(map, mask, width, height, w, h, r, bezel, held = false, power = 2, frost, style = {}) {
-    const { dark, field, coverage, pull, rimScale = 1, rimAA = 0 } = style;
+    const { neutralRim = style.dark, field, coverage, pull, rimScale = 1, rimAA = 0 } = style;
     const span = style.ray ? Math.max(w, h) : Math.max(r, bezel, 14, pull ? style.depth ?? 16.25 : 0);
     const cols = field ? width : Math.min(Math.ceil(width / 2), Math.ceil(span * width / w) + 1);
     const rows = field ? height : Math.min(Math.ceil(height / 2), Math.ceil(span * height / h) + 1);
     const vector32 = new Uint32Array(map.buffer, map.byteOffset, width * height);
-    const mask32 = new Uint32Array(mask.buffer, mask.byteOffset, width * height);
+    const mask32 = mask && new Uint32Array(mask.buffer, mask.byteOffset, width * height);
     const frost32 = frost && new Uint32Array(frost.buffer, frost.byteOffset, width * height);
     const out = { d: 0, nx: 0, ny: 0 };
-    const ramp3 = Math.max(7, bezel * 0.46);
+    const core = style.coreStart == null ? 0.5 : style.coreStart * bezel;
+    const ramp3 = style.coreStart == null ? Math.max(7, bezel * 0.46) : 0.18 * bezel;
     function put(index, dx, dy, gloss, blur) {
       const i = index * 4;
       writeVector(map, i, dx, dy);
-      mask[i + 3] = gloss;
+      if (mask) mask[i + 3] = gloss;
       if (frost) frost[i + 3] = blur;
     }
     function light(d, nx, ny, alpha) {
-      if (d >= 14 * rimScale) return 0;
+      if (!mask || d >= 14 * rimScale) return 0;
       if (style.droplet) {
         const edge = Math.abs(d / rimScale - 0.55);
         const facing = 0.36 + 0.64 * (nx * nx - ny * ny) ** 2;
         return Math.round(255 * facing * Math.exp(-edge * 1.18));
       }
       return Math.round(
-        255 * (held ? Math.abs(ny) ** 4 * (ny < 0 ? 1 : 0.8) * Math.exp(-Math.max(0, d / rimScale - 0.5) * 1.25) : alpha * rimSample(d, nx, ny, dark, pull, 1, rimScale, rimAA))
+        255 * (held ? Math.abs(ny) ** 4 * (ny < 0 ? 1 : 0.8) * Math.exp(-Math.max(0, d / rimScale - 0.5) * 1.25) : alpha * rimSample(d, nx, ny, neutralRim, pull, 1, rimScale, rimAA))
       );
     }
     function fillRow(row) {
       const start = row + cols, end = row + width - cols;
       vector32.fill(vector32[start - 1], start, end);
-      mask32.fill(mask32[start - 1], start, end);
+      mask32?.fill(mask32[start - 1], start, end);
       if (frost32) frost32.fill(frost32[start - 1], start, end);
     }
     for (let y = 0; y < rows; y++) {
@@ -171,11 +170,24 @@ var LiquidGlassJS = (() => {
         const { d, nx, ny } = field ? field(px2, py) : sampleField(out, px2, py, w, h, r, power);
         const alpha = coverage ? clamp(0.5 + d * width / w, 0, 1) : 1;
         if (coverage) coverage[(row + x) * 4 + 3] = Math.round(255 * alpha);
-        const t = clamp(d / bezel, 0, 1);
-        const offset = (held ? -selectorOffset(t) : pull ? (style.offset ?? menuOffset)(d, Math.min(w, h), style.depth, ny) : lut[Math.round(t * 1024)]) * 127.5;
-        if (style.ray) style.ray(out, px2, py, d, nx, ny);
-        const dx = style.ray ? out.dx : nx * offset, dy = style.ray ? out.dy : ny * offset;
-        const q = frost ? clamp((d - 0.5) / ramp3, 0, 1) : 0;
+        let dx, dy;
+        if (style.ray) {
+          style.ray(out, px2, py, d, nx, ny);
+          dx = out.dx;
+          dy = out.dy;
+        } else {
+          const t = clamp(d / bezel, 0, 1);
+          let ray;
+          if (held) ray = -selectorOffset(t);
+          else if (pull) {
+            ray = (style.offset ?? menuOffset)(d, Math.min(w, h), style.depth, ny);
+            if (pull < 1) ray += (lut[Math.round(t * 1024)] - ray) * (1 - pull);
+          } else ray = lut[Math.round(t * 1024)];
+          const offset = ray * 127.5;
+          dx = nx * offset;
+          dy = ny * offset;
+        }
+        const q = frost ? clamp((d - core) / ramp3, 0, 1) : 0;
         const blur = Math.round(255 * q * q * (3 - 2 * q));
         const shift = style.rimShift && ny > 0 ? style.rimShift * ny * ny : 0;
         const top = light(d + shift, nx, ny, alpha);
@@ -183,8 +195,8 @@ var LiquidGlassJS = (() => {
         if (field) continue;
         const right = width - 1 - x;
         const across = held ? top : light(d, -nx, ny, alpha);
-        const below = dark && !held ? across : light(d, nx, -ny, alpha);
-        const opposite = held ? below : dark ? top : light(d, -nx, -ny, alpha);
+        const below = neutralRim && !held ? across : light(d, nx, -ny, alpha);
+        const opposite = held ? below : neutralRim ? top : light(d, -nx, -ny, alpha);
         if (x !== right) put(row + right, -dx, dy, across, blur);
         if (row !== other) {
           put(other + x, dx, -dy, below, blur);
@@ -199,14 +211,18 @@ var LiquidGlassJS = (() => {
     for (let y = rows; y < height - rows; y++) {
       const row = y * width;
       vector32.copyWithin(row, row - width, row);
-      mask32.copyWithin(row, row - width, row);
+      mask32?.copyWithin(row, row - width, row);
       frost32?.copyWithin(row, row - width, row);
     }
   }
+  var dropletGuard = 4;
   function makeMaps(w, h, r, bezel, ratio, held = false, power = 2, frosted = false, style = {}) {
-    const scale = Math.min(ratio, style.dark ? 3 : 2, Math.sqrt(6e5 / (w * h)), 4096 / w, 4096 / h);
+    const neutral = style.neutralRim ?? style.dark;
+    const scale = Math.min(ratio, neutral ? 3 : 2, Math.sqrt(6e5 / (w * h)), 4096 / w, 4096 / h);
     const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
+    const pad2 = style.ray ? Math.round(scale * dropletGuard) : 0;
     const key = [
+      pad2,
       w,
       h,
       r,
@@ -216,13 +232,15 @@ var LiquidGlassJS = (() => {
       held,
       power,
       frosted,
-      !!style.dark,
-      !!style.pull,
+      !!neutral,
+      +(style.pull || 0),
       style.depth,
       style.rimScale,
       style.rimAA,
       style.rimShift,
       !!style.droplet,
+      !!style.vectorOnly,
+      style.coreStart,
       style.key
     ].join("/");
     const cached = cache.get(key);
@@ -232,21 +250,42 @@ var LiquidGlassJS = (() => {
       return cached;
     }
     const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
+    canvas.width = width + 2 * pad2;
+    canvas.height = height + 2 * pad2;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     const displacement = ctx.createImageData(width, height);
-    const highlight = ctx.createImageData(width, height);
+    const highlight = style.vectorOnly ? null : ctx.createImageData(width, height);
     const frost = frosted ? ctx.createImageData(width, height) : null;
     const coverage = style.field ? ctx.createImageData(width, height) : null;
-    paintMaps(displacement.data, highlight.data, width, height, w, h, r, bezel, held, power, frost?.data, {
-      ...style,
-      coverage: coverage?.data
-    });
-    ctx.putImageData(displacement, 0, 0);
+    paintMaps(
+      displacement.data,
+      highlight?.data,
+      width,
+      height,
+      w,
+      h,
+      r,
+      bezel,
+      held,
+      power,
+      frost?.data,
+      {
+        ...style,
+        coverage: coverage?.data
+      }
+    );
+    if (pad2) {
+      ctx.fillStyle = "#80808080";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    ctx.putImageData(displacement, pad2, pad2);
     const vector = canvas.toDataURL();
-    ctx.putImageData(highlight, 0, 0);
-    const maps = { vector, mask: canvas.toDataURL() };
+    if (pad2 && (highlight || frost || coverage)) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    if (highlight) ctx.putImageData(highlight, 0, 0);
+    const maps = { vector, mask: highlight ? canvas.toDataURL() : "" };
     if (frost) {
       ctx.putImageData(frost, 0, 0);
       maps.frost = canvas.toDataURL();
@@ -280,7 +319,7 @@ var LiquidGlassJS = (() => {
     peak: 2.4,
     interactive: true,
     pressStyle: "auto",
-    adaptive: true,
+    adaptive: false,
     motionStrength: 1,
     cornerSmoothing: 0.55
   });
@@ -293,6 +332,7 @@ var LiquidGlassJS = (() => {
     shine: defaults.shine,
     peak: defaults.peak
   });
+  var clearWash = "linear-gradient(125deg,#ffffff19,#ffffff07 48%,#ffffff11)";
   var bounds = {
     refraction: [0, 96],
     bezel: [1, 128],
@@ -346,6 +386,73 @@ var LiquidGlassJS = (() => {
       rimAA: Math.min(1, Math.max(0, 2 / dpr - 1))
     };
   }
+
+  // src/timeline.js
+  var scopes = /* @__PURE__ */ new WeakMap();
+  function clockFor(node) {
+    for (let el = node; el; el = el.parentNode || el.host) {
+      const clock = scopes.get(el);
+      if (clock) return clock;
+    }
+    return realtime;
+  }
+  var MotionClock = class {
+    constructor(...roots2) {
+      this.orig = 0;
+      this.start = 0;
+      this.rate = 1;
+      this.running = /* @__PURE__ */ new Set();
+      for (const root of roots2) this.attach(root);
+    }
+    now(stamp = performance.now()) {
+      return this.orig + (stamp - this.start) * this.rate;
+    }
+    frame(tick) {
+      if (this === realtime) return requestAnimationFrame(tick);
+      return requestAnimationFrame((t) => tick(this.now(t)));
+    }
+    setRate(value) {
+      if (!Number.isFinite(value) || value <= 0) throw RangeError("Invalid motion rate");
+      if (value === this.rate) return;
+      const real = performance.now();
+      this.orig = this.now(real);
+      this.start = real;
+      this.rate = value;
+      for (const effect of this.running) effect.updatePlaybackRate(value);
+    }
+    attach(root) {
+      if (clockFor(root) === this) return () => {
+      };
+      scopes.set(root, this);
+      const start = (event) => {
+        for (const effect of event.target.getAnimations()) {
+          if (effect.transitionProperty === event.propertyName && event.type === "transitionrun")
+            this.track(effect);
+          if (effect.animationName === event.animationName && event.type === "animationstart")
+            this.track(effect);
+        }
+      };
+      root.addEventListener("transitionrun", start);
+      root.addEventListener("animationstart", start);
+      return () => {
+        root.removeEventListener("transitionrun", start);
+        root.removeEventListener("animationstart", start);
+        scopes.delete(root);
+      };
+    }
+    track(effect) {
+      if (this === realtime || this.running.has(effect)) return effect;
+      this.running.add(effect);
+      if (this.rate !== 1) effect.playbackRate = this.rate;
+      const release = () => this.running.delete(effect);
+      effect.finished.then(release, release);
+      return effect;
+    }
+    animate(target, frames, timing) {
+      return this.track(target.animate(frames, timing));
+    }
+  };
+  var realtime = new MotionClock();
 
   // src/trajectory.js
   function trajectory(rows) {
@@ -425,9 +532,11 @@ var LiquidGlassJS = (() => {
     }
     // Release and elastic return have independent clocks. A partly diffused
     // beam starts expanding from exactly the last contact radius.
-    release(now) {
+    release(now, level = 1) {
       this.up = now;
       this.mix = this.spread(now);
+      this.startLight = this.light = clamp(level, 0, 1);
+      this.flash = 1;
     }
     advance(now) {
       if (this.up === void 0) {
@@ -435,6 +544,11 @@ var LiquidGlassJS = (() => {
         return false;
       }
       this.elapsed = Math.max(0, now - this.up);
+      const t = clamp(this.elapsed / 72, 0, 1);
+      const target = Math.max(this.startLight, 0.76);
+      const attack = mix(smooth(0, 1, t), 1 - (1 - t) ** 3, this.startLight / target);
+      this.light = mix(this.startLight, target, attack);
+      this.flash = mix(1, target, attack);
       return this.elapsed < releaseTime;
     }
     move(x, y, now, samples) {
@@ -451,7 +565,8 @@ var LiquidGlassJS = (() => {
   }
   function buttonField(contact, spread, fx, fy, width, height, face, contour) {
     const [sx, , , sy, tx, ty] = face || [1, 0, 0, 1, 0, 0];
-    const initial = contact.diameter * mix(1.5, 3, spread);
+    const focused = contact.diameter * (contact.direct ? 3 : 1.5);
+    const initial = focused * (1 + spread);
     let r = initial, strength = mix(1, 0.59, spread);
     if (contact.elapsed) {
       const reach = lightReach(
@@ -462,7 +577,7 @@ var LiquidGlassJS = (() => {
         contour?.span ?? Math.min(width, height) / 2,
         contour?.power
       );
-      const wave = releaseField(initial, Math.max(initial * 1.5, reach), contact.elapsed);
+      const wave = releaseField(initial, Math.max(initial * 1.5, reach / 0.375), contact.elapsed, spread);
       r = wave.width;
       strength *= wave.fade * wave.density;
     }
@@ -475,6 +590,16 @@ var LiquidGlassJS = (() => {
     const cx = contact.box.left + contact.box.width / 2 + dx * zoomX;
     const cy = contact.box.top + contact.box.height / 2 + dy * zoomY;
     return { r, strength, spread, cx, cy, zoomX, zoomY, surface: surface2, mask };
+  }
+  function pressWash(beam, amount, dark) {
+    if (!beam?.direct) return 0;
+    const held = beam.up === void 0 ? amount : beam.startLight;
+    return (dark ? 0.052 : 0.04) * held * (1 - smooth(0, 150, beam.elapsed));
+  }
+  function materialMask(field, wash, opacity) {
+    if (!wash || !opacity) return field.mask;
+    const base = Math.min(1, wash / opacity).toFixed(4);
+    return field.mask + ",linear-gradient(rgb(255 255 255 / " + base + ") 0 100%)";
   }
   var ramp = [1, 0.96, 0.83, 0.64, 0.44, 0.25, 0.11, 0.032, 0];
   function radial(position, power = 1, floor = false) {
@@ -495,12 +620,17 @@ var LiquidGlassJS = (() => {
     }
     return Math.sqrt(maximum);
   }
-  var releaseTime = 420;
-  function releaseField(initial, reach, elapsed) {
-    const travel = smooth(0, 365, elapsed);
-    const width = mix(initial, Math.max(initial, reach), travel);
-    const fade2 = 1 - smooth(80, releaseTime, elapsed);
-    return { width, fade: fade2 ** 1.875, density: (initial / width) ** 1.2 };
+  var releaseTime = 300;
+  var minimumSpreadSpeed = 0.1;
+  function releaseField(initial, reach, elapsed, spread = 0) {
+    const t = clamp(elapsed / releaseTime, 0, 1);
+    const minimum = reach > 0 ? minimumSpreadSpeed * releaseTime : 0;
+    const extra = Math.max(0, reach - initial - minimum);
+    const travel = 1 - (1 - t) ** 3 * (1 + 2 * t);
+    const width = initial + minimum * t + extra * travel;
+    const core = 1 - mix(0.26, 0.12, spread) * smooth(0, 80, elapsed);
+    const fade2 = (1 - smooth(0, 1, t)) * core;
+    return { width, fade: fade2, density: 0.64 + 0.36 * Math.sqrt(initial / width) };
   }
 
   // src/white.js
@@ -540,69 +670,94 @@ var LiquidGlassJS = (() => {
     }
     return result;
   }
+  function scrollPhase(host) {
+    const dpr = devicePixelRatio;
+    if (Number.isInteger(dpr)) return "";
+    const phase = (n) => n - Math.round(n * dpr) / dpr;
+    let x = 0, y = 0;
+    for (let node = host; node; node = node.parentElement || node.getRootNode().host) {
+      if (node !== host) {
+        x += phase(node.scrollLeft);
+        y += phase(node.scrollTop);
+      }
+      if (getComputedStyle(node).position === "fixed") break;
+    }
+    return x || y ? x + "px " + y + "px" : "";
+  }
   function projectSymbol(host, el) {
     el.replaceChildren();
     if (!host) return false;
+    el.style.translate = scrollPhase(host);
     const label = host.querySelector(":scope > [data-glass-content]") || host;
     const icon = label.querySelector(':scope > svg:not([aria-hidden][width="0"])');
     const text = label.textContent.trim();
     const style = getComputedStyle(icon || label);
     el.style.color = style.color;
-    if (icon && !text) {
-      const svg2 = silhouette(icon);
+    if (label.classList.contains("lg-color-disc")) {
+      const chip = label.querySelector(":scope > .lg-color-chip");
+      if (!chip) return false;
+      const color = getComputedStyle(chip, "::before");
+      const disc = document.createElement("span");
+      disc.className = "lg-color-disc";
+      disc.style.width = style.width;
+      disc.style.height = style.height;
+      const swatch2 = document.createElement("span");
+      swatch2.className = "lg-color-chip";
+      swatch2.style.setProperty("--lg-swatch", color.backgroundColor);
+      swatch2.style.setProperty("--lg-alpha", color.opacity);
+      disc.append(swatch2);
+      el.append(disc);
+      return true;
+    }
+    let svg2;
+    if (icon) {
+      svg2 = silhouette(icon);
       if (!svg2) return false;
       svg2.style.width = style.width;
       svg2.style.height = style.height;
       svg2.style.fill = style.fill === "none" ? "none" : "currentColor";
       svg2.style.stroke = style.stroke === "none" ? "none" : "currentColor";
       svg2.style.strokeWidth = style.strokeWidth;
-      el.append(svg2);
-      return true;
+      if (!text) {
+        el.append(svg2);
+        return true;
+      }
     }
-    if (text && !icon && [...text].length < 12) {
-      el.textContent = text;
-      el.style.font = style.font;
-      el.style.letterSpacing = style.letterSpacing;
+    const picker = host.matches(".lg-picker > .lg-picker-button");
+    if (text && (picker || [...text].length < 12)) {
+      const ink = document.createElement("span");
+      const type = getComputedStyle(label);
+      if (picker) ink.className = "lg-return-picker";
+      ink.textContent = text;
+      for (const key of [
+        "fontFamily",
+        "fontSize",
+        "fontWeight",
+        "fontStyle",
+        "lineHeight",
+        "letterSpacing",
+        "wordSpacing",
+        "direction",
+        "textRendering",
+        "textShadow",
+        "fontSynthesis",
+        "fontVariant",
+        "fontKerning",
+        "fontVariationSettings",
+        "fontFeatureSettings"
+      ])
+        ink.style[key] = type[key];
+      if (svg2) {
+        ink.style.display = "inline-flex";
+        ink.style.alignItems = "center";
+        ink.style.gap = type.columnGap;
+        if (label.firstChild === icon) ink.prepend(svg2);
+        else ink.append(svg2);
+      }
+      el.append(ink);
       return true;
     }
     return false;
-  }
-  function handoff(host, glass) {
-    const { style } = host;
-    const { opacity, transition } = style;
-    const hadStyle = host.hasAttribute("style");
-    const ink = glass && host.querySelector(":scope > [data-glass-content]");
-    const hadInkStyle = ink?.hasAttribute("style");
-    const inkOpacity = ink?.style.opacity;
-    const strength = ink ? Number(getComputedStyle(ink).opacity) : 1;
-    const lens = glass?.backdrop.pane;
-    const overlays = glass ? [
-      glass.rim,
-      glass.glow,
-      glass.feedback.light,
-      glass.root.querySelector("[data-glass-crest]")
-    ].filter(Boolean) : [];
-    style.transition = "none";
-    function fade2(level, projected = false) {
-      if (!glass) {
-        style.opacity = String(level);
-        return;
-      }
-      style.opacity = level ? opacity : "0";
-      const alpha = level === 1 ? "" : String(level);
-      lens.style.opacity = glass.tint.style.opacity = glass.external.style.opacity = alpha;
-      if (glass.canvas) glass.canvas.style.opacity = alpha;
-      if (ink) ink.style.opacity = level === 1 ? inkOpacity : projected ? "0" : String(level * strength);
-      for (const plane of overlays) plane.style.filter = alpha ? "opacity(" + alpha + ")" : "";
-    }
-    function restore() {
-      fade2(1);
-      style.opacity = opacity;
-      style.transition = transition;
-      if (!hadStyle && !style.length) host.removeAttribute("style");
-      if (ink && !hadInkStyle && !ink.style.length) ink.removeAttribute("style");
-    }
-    return { fade: fade2, restore, ink: !!ink };
   }
   function drawSymbol(el, f, from, projected) {
     if (!f.iconLight || !f.surface) {
@@ -611,10 +766,12 @@ var LiquidGlassJS = (() => {
     }
     el.style.display = "grid";
     el.style.opacity = f.iconLight * (projected ? 1 : f.surface);
-    el.style.left = from.x + from.width / 2 + f.iconX - f.x + "px";
-    el.style.top = from.y + from.height / 2 + f.iconY - f.y + "px";
+    el.style.left = from.x + f.iconX + "px";
+    el.style.top = from.y + f.iconY + "px";
+    el.style.width = from.width + "px";
+    el.style.height = from.height + "px";
     const z = 0.88 + 0.12 * f.iconLight;
-    el.style.transform = "translate(-50%,-50%) scale(" + z + ")";
+    el.style.transform = z === 1 ? "none" : "scale(" + z + ")";
     el.style.filter = f.iconLight < 0.9 ? "blur(" + (1 - f.iconLight) * 0.8 + "px)" : "none";
   }
 
@@ -669,7 +826,7 @@ var LiquidGlassJS = (() => {
     if (nested && (css.visibility !== "visible" || css.opacity !== "1" || css.color !== box.css.color || css.transform !== "none" || css.filter !== "none" || css.mixBlendMode !== "normal" || css.maskImage !== "none" || css.scale !== "none" || css.rotate !== "none" || css.clipPath !== "none"))
       return;
     if (css.webkitTextFillColor && css.webkitTextFillColor !== css.color) return;
-    if (css.writingMode !== "horizontal-tb" || css.textTransform !== "none" || css.textShadow !== "none" || css.textDecorationLine !== "none" || css.textOverflow === "ellipsis" && label.scrollWidth > label.clientWidth + 1 || !css.font || !document.fonts || document.fonts.status === "loading")
+    if (css.writingMode !== "horizontal-tb" || css.textTransform !== "none" || css.textShadow !== "none" || css.textDecorationLine !== "none" || css.textOverflow === "ellipsis" && label.scrollWidth > label.clientWidth + 1 || !document.fonts)
       return;
     const nodes = Array.from(label.childNodes).filter(
       (n) => n.nodeType === Node.TEXT_NODE && n.nodeValue.trim()
@@ -680,6 +837,17 @@ var LiquidGlassJS = (() => {
     const text = css.whiteSpaceCollapse === "preserve" ? raw : raw.trim().replace(/[ \t\n\r\f]+/g, " ");
     if (!text || text.length > 160 || text.includes("\n") || /[\p{Extended_Pictographic}\uFE0F]/u.test(text))
       return;
+    const tabular = css.fontVariantNumeric === "tabular-nums";
+    const digits = tabular && raw === text && /^[\d\p{P}\p{Sc}\p{Sm} ]{1,32}$/u.test(text);
+    const font = css.font || (tabular ? [css.fontStyle, css.fontWeight, css.fontSize, css.fontFamily].join(" ") : "");
+    if (!font) return;
+    if (document.fonts.status === "loading") {
+      const family = css.fontFamily.toLowerCase();
+      for (const face of document.fonts) {
+        if (face.status === "loading" && family.includes(face.family.toLowerCase().replace(/^['"]|['"]$/g, "")))
+          return;
+      }
+    }
     const range = new Range();
     range.selectNodeContents(node);
     const rect = local(range.getBoundingClientRect());
@@ -688,7 +856,8 @@ var LiquidGlassJS = (() => {
     const scale = Math.min(4, Math.sqrt(1e6 / (width * height)));
     const key = [
       text,
-      css.font,
+      font,
+      css.fontVariantNumeric,
       css.letterSpacing,
       css.wordSpacing,
       css.direction,
@@ -706,16 +875,26 @@ var LiquidGlassJS = (() => {
     ctx.scale(c.width / (width + 2 * pad), c.height / (height + 2 * pad));
     ctx.translate(pad, pad);
     ctx.direction = css.direction;
-    ctx.font = css.font;
+    ctx.font = font;
     ctx.fontKerning = css.fontKerning;
     if (css.letterSpacing !== "normal") ctx.letterSpacing = css.letterSpacing;
     if (css.wordSpacing !== "normal") ctx.wordSpacing = css.wordSpacing;
     ctx.textAlign = "center";
     const m = ctx.measureText(text);
-    if (Math.abs(m.width - rect.width) > Math.max(2, rect.width * 0.045)) return;
-    const x = rect.x + rect.width / 2;
     const baseline = rect.y + (rect.height + m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2;
-    ctx.fillText(text, x, baseline);
+    if (digits) {
+      let start = 0;
+      for (const glyph2 of text) {
+        range.setStart(node, start);
+        start += glyph2.length;
+        range.setEnd(node, start);
+        const cell = local(range.getBoundingClientRect());
+        ctx.fillText(glyph2, cell.x + cell.width / 2, baseline);
+      }
+    } else {
+      if (Math.abs(m.width - rect.width) > Math.max(2, rect.width * 0.045)) return;
+      ctx.fillText(text, rect.x + rect.width / 2, baseline);
+    }
     const image = url(c.toDataURL());
     recent.set(label, { key, image });
     return image;
@@ -890,6 +1069,60 @@ var LiquidGlassJS = (() => {
       style[prop + "Size"] = "200% 200%";
     }
     style[prop + "Position"] = (1 - x) * 100 + "% " + (1 - y) * 100 + "%";
+  }
+  function projectContact(parent, soft = false) {
+    const layer2 = document.createElement("span");
+    layer2.setAttribute("aria-hidden", "true");
+    layer2.style.cssText = "position:absolute;inset:0;pointer-events:none;mask-size:100% 100%";
+    const spot = document.createElement("span");
+    spot.style.cssText = "position:absolute;pointer-events:none;transform-origin:0 0";
+    if (soft) spot.style.maskImage = "radial-gradient(ellipse closest-side,#000 57%,transparent 110%)";
+    const planes = Array.from({ length: 2 }, () => {
+      const el = document.createElement("span");
+      el.style.cssText = "position:absolute;inset:0";
+      spot.append(el);
+      return el.style;
+    });
+    layer2.append(spot);
+    parent.append(layer2);
+    let crest;
+    return {
+      layer: layer2,
+      draw(glass, { x, y, w, h }, alpha, surface2) {
+        layer2.style.opacity = alpha;
+        if (surface2) layer2.style.maskImage = surface2.shadow.style.maskImage;
+        const pos = spot.style;
+        pos.left = x + "px";
+        pos.top = y + "px";
+        const [width, height] = glass.size;
+        pos.width = width + "px";
+        pos.height = height + "px";
+        pos.transform = "scale(" + w / width + "," + h / height + ")";
+        const lights = [glass.glow.style, glass.feedback.light.style];
+        for (let i = 0; i < planes.length; i++) {
+          const src = lights[i], dst = planes[i];
+          dst.opacity = src.opacity;
+          dst.background = src.background;
+          dst.maskImage = src.maskImage;
+        }
+        const band = glass.crest;
+        if (surface2 && band && band.style.display !== "none") {
+          if (!crest) {
+            crest = band.cloneNode(true);
+            spot.append(crest);
+          }
+          crest.style.opacity = band.style.opacity;
+          crest.firstElementChild.style.maskImage = band.firstElementChild.style.maskImage;
+          surface2.clipCrest(crest, {
+            x,
+            y,
+            w: width,
+            h: height,
+            matrix: [w / width, 0, 0, h / height, (w - width) / 2, (h - height) / 2]
+          });
+        } else if (crest) crest.style.opacity = 0;
+      }
+    };
   }
   function fadingSymbol(viewport) {
     afterLight ??= spotImage("tail");
@@ -1170,7 +1403,12 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
   var gaussian = (x) => Math.exp(-0.5 * x * x);
   var valid = (v, fallback) => Number.isFinite(v) && v > 0 ? v : fallback;
   function panelProfile(radius, spreadRadius, spread, release = 0, opacity = 1, reach = 0) {
-    const { width, fade: fade2, density } = releaseField(mix(radius, spreadRadius, spread), reach, release);
+    const { width, fade: fade2, density } = releaseField(
+      mix(radius, spreadRadius, spread),
+      reach,
+      release,
+      spread
+    );
     const energy = opacity * fade2 * density;
     const strength = mix(1, 0.59, spread) * energy;
     const inkStrength = mix(3.4, 1.7, spread) * energy;
@@ -1193,16 +1431,18 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
   function radial2(x, y, r, stops3) {
     return "radial-gradient(circle " + r.toFixed(2) + "px at " + x.toFixed(2) + "px " + y.toFixed(2) + "px," + stops3 + ")";
   }
-  function ramp2(profile, ink = false, gain2 = 1) {
+  function ramp2(profile, ink = false, gain2 = 1, shade = false) {
+    const rgb = shade ? "0 0 0" : "255 255 255";
     return stops2.map((d) => {
       const a = ink ? profile.inkGain(d * profile.width) : profile.at(d * profile.width);
       const alpha = ink ? 1 - ((1 + a) ** (1 / 2.4) - 1) / (8 ** (1 / 2.4) - 1) : a * gain2;
-      return "rgb(255 255 255 / " + alpha.toFixed(4) + ") " + Math.round(d * 100) + "%";
+      return "rgb(" + rgb + " / " + alpha.toFixed(4) + ") " + Math.round(d * 100) + "%";
     }).join(",");
   }
   var PanelLight = class {
     constructor(node, signal, reduced, options = {}, rows) {
       this.node = node;
+      this.clock = clockFor(node);
       this.reduced = reduced;
       this.radius = valid(options.highlightRadius, 80);
       this.spreadRadius = valid(options.dragHighlightRadius, 128);
@@ -1225,41 +1465,40 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       signal.addEventListener("abort", () => this.clear(), { once: true });
     }
     press(x, y, origin) {
-      const now = performance.now();
+      const now = this.clock.now();
       this.x = x;
       this.y = y;
       this.field = new ContactField(origin?.x ?? x, origin?.y ?? y, scaleOf(this.node));
       this.field.move(x, y, now, origin?.samples);
       this.down = now;
       this.held = true;
-      this.up = null;
+      this.level = 0;
       this.wake();
     }
     move(x, y, samples) {
       if (!this.held) return;
       this.x = x;
       this.y = y;
-      this.field.move(x, y, performance.now(), samples);
+      this.field.move(x, y, this.clock.now(), samples);
       this.wake();
     }
     release(immediate = false) {
       if (immediate || this.reduced.matches) return this.clear();
       if (!this.held) return;
       this.held = false;
-      this.up = performance.now();
+      this.field.release(this.clock.now(), this.level);
       this.wake();
     }
     wake() {
-      if (!this.frame) this.frame = requestAnimationFrame((t) => this.tick(t));
+      if (!this.frame) this.frame = this.clock.frame((t) => this.tick(t));
     }
     tick(t) {
       this.frame = 0;
-      const elapsed = this.held ? 0 : Math.max(0, t - this.up);
-      if (!this.held && elapsed >= releaseTime) return this.clear();
-      const rise = this.reduced.matches ? 1 : smooth(0, 87, t - this.down);
-      const spread = this.field.spread(this.up ?? t, this.reduced.matches);
-      this.paint(this.x, this.y, spread, elapsed, rise);
-      if (!this.held || rise < 1 || this.field.diffuseAt !== null && spread < 1) this.wake();
+      if (!this.held && !this.field.advance(t)) return this.clear();
+      if (this.held) this.level = this.reduced.matches ? 1 : smooth(0, 87, t - this.down);
+      const spread = this.held ? this.field.spread(t, this.reduced.matches) : this.field.mix;
+      this.paint(this.x, this.y, spread, this.field.elapsed, this.held ? this.level : this.field.light);
+      if (!this.held || this.level < 1 || this.field.diffuseAt !== null && spread < 1) this.wake();
     }
     pose(x, y, spread, release, intensity) {
       cancelAnimationFrame(this.frame);
@@ -1316,7 +1555,7 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       }
       const positions = this.ink.map(({ el, undo }) => (undo.plane || el).getBoundingClientRect());
       if (this.control && !this.painted) {
-        node.dataset.lgPulse = node.matches(".lg-track,.lg-tabs,.lg-segment,.lg-control") ? "rail" : "fill";
+        node.dataset.lgPulse = node.matches(".lg-track,.lg-tabs,.lg-control") ? "rail" : "fill";
       }
       if (node.dataset.lgSpot !== mode) {
         node.dataset.lgSpot = mode;
@@ -1325,7 +1564,11 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       }
       this.painted = true;
       const gain2 = this.control && node.dataset.lgPulse === "fill" ? dark ? 0.15 : 0.32 : 1;
-      node.style.setProperty("--lg-spot-mask", radial2(px2, py, profile.width, ramp2(profile, false, gain2)));
+      const shade = this.control && node.dataset.lgPulse === "fill" && node.matches("button");
+      node.style.setProperty(
+        "--lg-spot-mask",
+        radial2(px2, py, profile.width, ramp2(profile, false, gain2, shade))
+      );
       if (this.ink.length) {
         const light = ramp2(profile, true);
         for (let i = 0; i < this.ink.length; i++) {
@@ -1589,7 +1832,7 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       invalidate() {
         last = "";
       },
-      paint(strength, hdr, peak, x = 0.5, y = 0.5, field, behind = false) {
+      paint(strength, hdr, peak, x = 0.5, y = 0.5, field, behind = false, wash = 0) {
         const power = clamp(strength, 0, 1);
         if (!power) {
           el.style.opacity = 0;
@@ -1602,8 +1845,9 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
           el.style.background = useHDR ? 'url("' + white4x + '") center/cover' : "white";
           last = key;
         }
-        el.style.opacity = power * (useHDR ? (peak - 1) * (field ? 0.2 : 0.16) : 0.145);
-        el.style.maskImage = field?.mask ?? "radial-gradient(ellipse at " + x * 100 + "% " + y * 100 + "%,#fff 0%,rgba(0,0,0,.74) " + Math.round(12 + power * 65) + "%,rgba(0,0,0,.64) 100%)";
+        const opacity = power * (useHDR ? (peak - 1) * (field ? 0.2 : 0.16) : 0.145);
+        el.style.opacity = opacity;
+        el.style.maskImage = field ? materialMask(field, wash, opacity * (useHDR ? 4 ** (1 / 2.4) : 1)) : "radial-gradient(ellipse at " + x * 100 + "% " + y * 100 + "%,#fff 0%,rgba(0,0,0,.74) " + Math.round(12 + power * 65) + "%,rgba(0,0,0,.64) 100%)";
       }
     };
   }
@@ -1639,6 +1883,7 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
     };
   }
   function bindPress(host, { motion, signal, draw, enabled = () => true, canPull = true, keepAlive, spot }) {
+    const clock = clockFor(host);
     const live = new PressMotion(spot ? 1 : buttonResponse);
     let state = live;
     let frame2 = 0, last = 0, holdUntil = 0, source = null, startX, startY, bounds3;
@@ -1662,22 +1907,18 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       const moving = state.step(active3, dt, targetX, targetY, beam?.layout ?? bounds3);
       if (state.pressure.x >= 0.9) needsLift = false;
       const radiating = beam?.advance(now);
-      if (beam?.up !== void 0) {
-        beam.light = Math.max(state.light.x, smooth(0, 87, beam.elapsed));
-        if (active3 || beam.symbol === void 0) beam.symbol = state.symbol.x;
-      }
       if (!moving && !active3) {
         if (!radiating) beam = null;
         if (!spot) liftLayer(host, false);
       }
       paint();
       if (moving || radiating || active3 && (source === null || beam && beam.diffuseAt !== null && beam.mix < 1 || keepAlive?.(state)))
-        frame2 = requestAnimationFrame(tick);
+        frame2 = clock.frame(tick);
     }
     function wake() {
       if (frame2) return;
-      last = performance.now();
-      frame2 = requestAnimationFrame(tick);
+      last = clock.now();
+      frame2 = clock.frame(tick);
     }
     function begin(id2, px2, py, target) {
       if (source !== null || host.matches(":disabled,[aria-disabled=true]") || host.closest("[inert]"))
@@ -1691,6 +1932,7 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       source = id2;
       if (!spot) liftLayer(host, true);
       const unit = spot ? 0 : scaleOf(host);
+      const button = !spot && host.matches("button,a,[role=button],.lg-button,[data-lg=button],[data-glass-control]");
       if (spot) spot.press(px2, py);
       else {
         beam = new ContactField(px2, py, unit, bounds3, {
@@ -1698,12 +1940,13 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
           height: pressLength(host.offsetHeight, bounds3.height) || bounds3.height
         });
         beam.target = target;
+        beam.direct = button || host.matches(".lg-search");
         beam.mix = 0;
       }
       startX = px2;
       startY = py;
       targetX = targetY = 0;
-      holdUntil = performance.now() + 70;
+      holdUntil = clock.now() + 70;
       needsLift = true;
       focusX = clamp((px2 - bounds3.left) / bounds3.width, 0, 1);
       focusY = clamp((py - bounds3.top) / bounds3.height, 0, 1);
@@ -1712,7 +1955,6 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
         state.light.reset(0.65);
         paint();
       } else {
-        const button = !spot && host.matches("button,a,[role=button],.lg-button,[data-lg=button],[data-glass-control]");
         state.touch(button ? unit : 0, button && host.getAttribute("aria-haspopup") === "menu");
         paint();
         wake();
@@ -1727,11 +1969,11 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       const samples = e.getCoalescedEvents?.();
       spot?.move(e.clientX, e.clientY, samples);
       if (beam && canPull) {
-        beam.move(e.clientX, e.clientY, performance.now(), samples);
+        beam.move(e.clientX, e.clientY, clock.now(), samples);
         focusX = (e.clientX - bounds3.left) / bounds3.width;
         focusY = (e.clientY - bounds3.top) / bounds3.height;
         if (motion.matches) {
-          beam.mix = beam.spread(performance.now(), true);
+          beam.mix = beam.spread(clock.now(), true);
           paint();
         }
       }
@@ -1749,7 +1991,10 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       if (source === null) return;
       tracking?.abort();
       spot?.release(cancel);
-      if (!cancel && !motion.matches && state.menuStart === void 0) beam?.release(performance.now());
+      if (beam && !cancel && !motion.matches && state.menuStart === void 0) {
+        beam.release(clock.now(), state.light.x);
+        beam.symbol = state.symbol.x;
+      }
       if (!spot) liftLayer(host, false, true);
       source = null;
       targetX = targetY = 0;
@@ -1847,15 +2092,27 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       if (beam) {
         beam.up = void 0;
         beam.elapsed = 0;
-        beam.light = beam.symbol = void 0;
+        beam.light = beam.flash = beam.symbol = void 0;
       }
       state.menuStart = Math.max(0.115, state.age);
-      const until = performance.now() + (state.menuStart + 0.018 - state.age) * 1e3;
+      const until = clock.now() + (state.menuStart + 0.018 - state.age) * 1e3;
       holdUntil = Math.max(holdUntil, until + 29);
       wake();
       return until;
     }
     return { reset: reset2, down, release: () => end(), completeLift, paint, present, dispose };
+  }
+  function alignBackdrop(pane, face, box) {
+    if (!face) {
+      pane.style.transform = "";
+      return;
+    }
+    const dpr = devicePixelRatio;
+    function bias(pos, scale) {
+      const origin = Math.round(pos) * dpr;
+      return (Math.floor(origin) + 0.5 - origin) / (scale * dpr);
+    }
+    pane.style.transform = "translate(" + bias(box?.left || 0, face[0]) + "px," + bias(box?.top || 0, face[3]) + "px)";
   }
   function bindMotion(glass, mounted2) {
     const {
@@ -1876,6 +2133,7 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
     const crest = contactRim(glass);
     let profile = "standard", special = false;
     const contrast = matchMedia("(prefers-contrast:more),(forced-colors:active)");
+    let sampleBox;
     let lastAge = -1, lastStyle, lastDark, lastSize;
     function draw(state, fx, fy, beam) {
       const power = state.pressure.x;
@@ -1901,6 +2159,11 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
         glass.face = m;
         transform = "matrix(" + m.join(",") + ")";
       }
+      const lens = glass.state.lens === "svg" && glass.face;
+      if (!lens) sampleBox = null;
+      else if (beam) sampleBox = beam.box;
+      else if (!Number.isInteger(devicePixelRatio)) sampleBox ??= host.getBoundingClientRect();
+      alignBackdrop(glass.backdrop.pane, lens, sampleBox);
       root.style.transform = transform;
       if (project) content.style.transform = project(glass.face, w, h);
       if (editable) {
@@ -1915,7 +2178,8 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       const darkSymbol = flash(field || motion.matches || accent ? 0 : state.symbol.x * shine);
       light.el.style.transform = transform;
       const extended = glass.state.hdr && glass.state.light !== "sdr" && peak > 1;
-      const signal2 = special ? Math.max(pressEnvelope(profile, state.age), state.handoff) * (state.active ? 1 : amount) * intensity : 0;
+      const flashGain = beam?.flash ?? (state.active ? 1 : amount);
+      const signal2 = special ? Math.max(pressEnvelope(profile, state.age), state.handoff) * flashGain * intensity : 0;
       if (special && signal2 > 0) {
         lamp.paint(profile, signal2, amount * intensity, extended && glass.state.light === "avif", field);
         light.invalidate();
@@ -1940,16 +2204,18 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       else if (field) {
         if (special) {
           const gain2 = accent ? accentSpot(Math.min(0.738, state.age), size[0], size[1], "center")[0] : symbolGain(state.age, state.handoff);
-          edgeLevel = clamp(gain2 * intensity * (state.active ? 1 : amount), 0, 1);
+          edgeLevel = clamp(gain2 * intensity * flashGain, 0, 1);
           edgeBias = accent ? clamp((gain2 - 0.32) / 0.305, 0, 1) : state.handoff ** 2;
           edgeGradient = field.mask;
         } else if (!motion.matches && !contrast.matches) {
           edgeLevel = clamp(amount * intensity * 0.32, 0, 1);
           edgeGradient = field.mask;
         }
-        glow.style.background = field.mask;
         const wash = extended ? 0.27 - 0.23 * clamp((peak - 1) / 1.4, 0, 1) : 0.27;
-        glow.style.opacity = special ? edgeLevel : amount * wash * intensity;
+        const base = contrast.matches || motion.matches ? 0 : pressWash(beam, amount, glass.dark) * shine;
+        const opacity = Math.max(base, special ? edgeLevel : amount * wash * intensity);
+        glow.style.background = materialMask(field, base, opacity);
+        glow.style.opacity = opacity;
       } else if (!special) {
         glow.style.opacity = amount * (bloom ? 1 : 0.57) * shine;
         const center2 = fx * 100 + "% " + fy * 100 + "%";
@@ -2051,22 +2317,42 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
   var serial = 0;
   var backdropBlur = (px2) => "blur(calc(" + px2 + "px * var(--lg-blur-scale, 1)))";
   var ns = "http://www.w3.org/2000/svg";
+  var blackFloor = [
+    0.1,
+    0.102,
+    0.111,
+    0.18,
+    0.243,
+    0.307,
+    0.37,
+    0.434,
+    0.497,
+    0.56,
+    0.623,
+    0.686,
+    0.749,
+    0.812,
+    0.875,
+    0.938,
+    1
+  ];
+  var floorCurve = blackFloor.join(" ");
   function svg(tag, attrs) {
     const node = document.createElementNS(ns, tag);
     for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
     return node;
   }
-  function colorMatrix(gray, color, base) {
+  function colorMatrix(gray, color, base, opaque = false) {
     const y = [0.2126, 0.7152, 0.0722];
     const rows = y.map((_, i) => [
       ...y.map((weight, j) => (i === j ? color : 0) + weight * (gray - color)),
       0,
       base
     ]);
-    rows.push([0, 0, 0, 1, 0]);
+    rows.push(opaque ? [0, 0, 0, 0, 1] : [0, 0, 0, 1, 0]);
     return rows.flat().join(" ");
   }
-  var buttonLight = colorMatrix(0.16, 0.8, 0.457);
+  var buttonLight = colorMatrix(0.16, 0.8, 0.457, true);
   var panelLight = colorMatrix(-0.55, 0.8, 0.62);
   function autoLens() {
     const chromium = navigator.userAgentData?.brands?.some((b) => b.brand === "Chromium") || /(?:Chrome|Chromium)\//.test(navigator.userAgent);
@@ -2080,6 +2366,7 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       "aria-hidden": true,
       style: "position:absolute;pointer-events:none"
     });
+    const pad2 = dispersion ? dropletGuard : 0;
     const filter = svg("filter", {
       id: id2,
       x: "0%",
@@ -2088,9 +2375,14 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       height: "100%",
       "color-interpolation-filters": "sRGB"
     });
+    if (pad2) {
+      filter.setAttribute("filterUnits", "userSpaceOnUse");
+      filter.setAttribute("x", -pad2);
+      filter.setAttribute("y", -pad2);
+    }
     const field = svg("feImage", {
-      x: 0,
-      y: 0,
+      x: -pad2,
+      y: -pad2,
       width: "100%",
       height: "100%",
       preserveAspectRatio: "none",
@@ -2143,7 +2435,7 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
     const displace = () => {
       for (const node of offsets) node.setAttribute("scale", 2 * amount * gain2);
     };
-    let transfer, matte, composite;
+    let transfer, matte, composite, floor;
     const apply = (lens, vector, refraction, blur, saturation, width, height, dark = false, coverage) => {
       if (coverage && lens === "svg" && !matte) {
         matte = field.cloneNode(false);
@@ -2158,15 +2450,14 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
         matte?.remove();
         composite?.remove();
       }
-      if (dark && !transfer) {
-        transfer = svg("feComponentTransfer", { result: "transmitted" });
-        for (const component of "RGB")
-          transfer.append(
-            svg("feFunc" + component, {
-              type: "table",
-              tableValues: ".100 .102 .111 .18 .243 .307 .37 .434 .497 .56 .623 .686 .749 .812 .875 .938 1"
-            })
-          );
+      if (dark && floor !== +dark) {
+        if (!transfer) {
+          transfer = svg("feComponentTransfer", { result: "transmitted" });
+          for (const component of "RGB") transfer.append(svg("feFunc" + component, { type: "table" }));
+        }
+        floor = +dark;
+        const curve = floor === 1 ? floorCurve : blackFloor.map((v, i) => (i / 16 + (v - i / 16) * floor).toFixed(5)).join(" ");
+        for (const channel of transfer.children) channel.setAttribute("tableValues", curve);
       }
       if (dark && !transfer.parentNode)
         filter.insertBefore(transfer, composite?.parentNode ? composite : null);
@@ -2233,43 +2524,92 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       if (!tone.parentNode) filter.insertBefore(tone, end);
       reflect(mask, "transmitted", panelLight, 2);
     };
+    apply.softenRim = (mask, sigma) => {
+      pane.style.maskImage = 'linear-gradient(black,black),url("' + mask + '")';
+      pane.style.maskSize = "100% 100%";
+      pane.style.maskComposite = "exclude";
+      pane.style.backdropFilter += " blur(" + sigma.toFixed(3) + "px)";
+    };
+    const blends = /* @__PURE__ */ new Map();
+    function variant(name, vectors) {
+      let channels2 = blends.get(name);
+      if (!vectors) {
+        channels2?.forEach(({ image, mix: mix3 }) => {
+          image.remove();
+          mix3.remove();
+        });
+        blends.delete(name);
+        return;
+      }
+      if (!channels2) {
+        channels2 = fields.map((field2, i) => {
+          const image = field2.cloneNode(false);
+          image.setAttribute("result", name + i);
+          const mix3 = svg("feComposite", {
+            in2: name + i,
+            operator: "arithmetic",
+            result: name + "Blend" + i
+          });
+          offsets[i].before(image, mix3);
+          return { image, mix: mix3 };
+        });
+        blends.set(name, channels2);
+      }
+      channels2.forEach(({ image }, i) => {
+        image.setAttribute("width", lastWidth + 2 * pad2);
+        image.setAttribute("height", lastHeight + 2 * pad2);
+        if (image.getAttribute("href") !== vectors[i]) image.setAttribute("href", vectors[i]);
+      });
+      let last;
+      return (base, fraction) => {
+        const changed = last !== fraction;
+        last = fraction;
+        return channels2.map(({ mix: mix3 }, i) => {
+          if (changed) {
+            mix3.setAttribute("k2", 1 - fraction);
+            mix3.setAttribute("k3", fraction);
+          }
+          if (mix3.getAttribute("in") !== base[i]) mix3.setAttribute("in", base[i]);
+          return fraction === 0 ? base[i] : fraction === 1 ? name + i : name + "Blend" + i;
+        });
+      };
+    }
+    apply.alternate = (rest, moving) => {
+      const travel = variant("moving", moving);
+      const shrink = variant("rest", rest);
+      const primary = fields.map((field2) => field2.getAttribute("result"));
+      let lastTravel, lastShrink;
+      const update2 = (weight, gap = 0) => {
+        if (lastTravel === gap && lastShrink === weight) return;
+        lastTravel = gap;
+        lastShrink = weight;
+        let sources = primary;
+        if (travel) sources = travel(sources, gap);
+        if (shrink) sources = shrink(sources, weight);
+        offsets.forEach((offset2, i) => {
+          if (offset2.getAttribute("in2") !== sources[i]) offset2.setAttribute("in2", sources[i]);
+        });
+      };
+      update2(0);
+      return travel || shrink ? update2 : null;
+    };
     apply.gain = (value) => {
       if (gain2 === value) return;
       gain2 = value;
       if (amount) displace();
     };
-    let ink;
-    apply.accent = (color) => {
-      if (!color) {
-        ink?.remove();
-        ink = void 0;
-        for (const node of offsets) node.setAttribute("in", "SourceGraphic");
-        return;
-      }
-      if (!ink) {
-        ink = svg("feComponentTransfer", { in: "SourceGraphic", result: "symbols" });
-        for (const channel of "RGB") ink.append(svg("feFunc" + channel, { type: "table" }));
-        filter.prepend(ink);
-        for (const node of offsets) node.setAttribute("in", "symbols");
-      }
-      for (let i = 0; i < 3; i++) {
-        const v = color[i] / 255;
-        ink.children[i].setAttribute(
-          "tableValues",
-          [0, 0.125, 0.25, 0.318, 0.25 + v * 0.28, 0.17 + v * 0.54, 0.07 + v * 0.77, 0.91 * v, v].join(" ")
-        );
-      }
-    };
     apply.resize = (w, h) => {
       if (lastWidth !== w) {
         lastWidth = w;
-        for (const node of fields) node.setAttribute("width", w);
+        if (pad2) filter.setAttribute("width", w + 2 * pad2);
+        for (const node of fields) node.setAttribute("width", w + 2 * pad2);
         matte?.setAttribute("width", w);
         crest?.[0].setAttribute("width", w);
       }
       if (lastHeight !== h) {
         lastHeight = h;
-        for (const node of fields) node.setAttribute("height", h);
+        if (pad2) filter.setAttribute("height", h + 2 * pad2);
+        for (const node of fields) node.setAttribute("height", h + 2 * pad2);
         matte?.setAttribute("height", h);
         crest?.[0].setAttribute("height", h);
       }
@@ -2680,12 +3020,25 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     }
     return avif;
   }
+  var cast = (color) => "color-mix(in srgb," + color + " calc(100% * var(--lg-material-share,1)),transparent)";
   function layer(parent, tag = "span") {
     const el = document.createElement(tag);
     el.style.cssText = "display:block;position:absolute;inset:0;width:100%;height:100%;pointer-events:none;border-radius:inherit;";
     parent.append(el);
     el.style.cornerShape = "inherit";
     return el;
+  }
+  function materialFade(glass) {
+    const { root, backdrop, external, tint, rim: rim2, glow, feedback } = glass;
+    return (level) => {
+      const alpha = level === 1 ? "" : String(level);
+      root.style.setProperty("--lg-material-share", alpha);
+      backdrop.pane.style.opacity = external.style.opacity = alpha;
+      if (glass.canvas) glass.canvas.style.opacity = alpha;
+      const filter = alpha ? "opacity(" + alpha + ")" : "";
+      tint.style.filter = rim2.style.filter = glow.style.filter = feedback.light.style.filter = filter;
+      if (glass.crest) glass.crest.style.filter = filter;
+    };
   }
   var LiquidGlass = class {
     constructor(host, options = {}) {
@@ -2882,6 +3235,11 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.rimStyle
       );
     }
+    // Automatic material reflects ambient colour at rest in either theme.
+    // Only contact uses extended white. Keep explicit HDR lab sources selectable.
+    get neutralRim() {
+      return this.dark || this.options.light === "auto" || this.options.light === "sdr";
+    }
     paintRim() {
       const grouped = this.maps && this.dark && this.state.lens === "svg" && !this.gpu && !this.host.hasAttribute("data-primary");
       const tint = this.options.variant === "regular" ? (this.state.busy ? 166 : 97) / 255 : 0;
@@ -2890,7 +3248,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     }
     paintLight() {
       const { peak, shine } = this.options;
-      const light = this.dark ? "sdr" : this.state.light;
+      const light = this.neutralRim ? "sdr" : this.state.light;
       this.paintRim();
       this.rim.style.opacity = Math.min(1, shine);
       this.source.style.background = light === "css" ? "color(rec2100-linear " + [peak, peak, peak].join(" ") + ")" : light === "avif" ? 'url("' + white4x + '") center/cover' : "white";
@@ -2903,10 +3261,10 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const busy = regular && this.state.busy;
       const undercoat = this.state.lens === "css" ? "#36363675" : "transparent";
       this.paintRim();
-      this.tint.style.backgroundImage = dark ? "none" : "linear-gradient(125deg,#fff3,#ffffff09 48%,#ffffff20)";
+      this.tint.style.backgroundImage = dark ? "none" : this.neutralRim ? clearWash : "linear-gradient(125deg,#fff3,#ffffff09 48%,#ffffff20)";
       this.tint.style.backgroundColor = dark ? regular ? busy ? "#161616a6" : "#19191961" : undercoat : regular ? busy ? "#f9faff97" : "#ffffff51" : "transparent";
-      this.tint.style.boxShadow = dark ? "none" : "inset 0 1px 2px #fff5,inset 0 -1px 3px #12143126,inset 0 0 10px #ffffff30,inset 0 0 1px 1px #1214311a";
-      this.root.style.boxShadow = busy ? dark ? "0 9px 26px -5px #000a,0 2px 6px #0004" : "0 9px 28px -6px #11193868,0 2px 7px #0c14312b" : dark ? "0 9px 28px -7px #0008,0 2px 5px #0002" : "0 9px 28px -7px #0c0e2f47,0 2px 5px #0c0e2f14";
+      this.tint.style.boxShadow = dark ? "none" : this.neutralRim ? "inset 0 -1px 2px #1214311a,inset 0 0 1px 1px #1214310e" : "inset 0 1px 2px #fff5,inset 0 -1px 3px #12143126,inset 0 0 10px #ffffff30,inset 0 0 1px 1px #1214311a";
+      this.root.style.boxShadow = busy ? dark ? `0 9px 26px -5px ${cast("#000a")},0 2px 6px ${cast("#0004")}` : `0 9px 28px -6px ${cast("#11193868")},0 2px 7px ${cast("#0c14312b")}` : dark ? `0 9px 28px -7px ${cast("#0008")},0 2px 5px ${cast("#0002")}` : `0 9px 28px -7px ${cast("#0c0e2f47")},0 2px 5px ${cast("#0c0e2f14")}`;
     }
     refresh() {
       if (this.dead) return;
@@ -2922,12 +3280,12 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.size = [w, h, r];
       this.dark = (this.state.appearance ?? this.state.theme) === "dark";
       const scale = scaleOf(this.host);
-      const key = [w, h, r, width, power, devicePixelRatio, this.dark, scale].join("/");
+      const key = [w, h, r, width, power, devicePixelRatio, this.neutralRim, scale].join("/");
       if (this.mapKey !== key) {
         this.mapKey = key;
         this.rimStyle = rimMetrics(scale);
         this.maps = makeMaps(w, h, r, width, devicePixelRatio, false, power, false, {
-          dark: this.dark,
+          neutralRim: this.neutralRim,
           ...this.rimStyle
         });
         this.rim.style.maskImage = 'url("' + this.maps.mask + '")';
@@ -3138,7 +3496,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       spacing,
       bezel,
       smoothing,
-      dark,
+      true,
+      // use the measured neutral crest in both themes
       moving,
       rimMetrics(unit)
     );
@@ -3151,6 +3510,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
   function fusionRim(back, foreground, lens, dark, mask) {
     const shared = dark && lens === "svg";
     back.rim(shared ? mask : null, 1);
+    foreground.style.background = "white";
     foreground.style.display = shared ? "none" : "block";
     if (!shared) foreground.style.maskImage = 'url("' + mask + '")';
   }
@@ -3238,26 +3598,24 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.rim = layer2(root);
       this.linked = linked;
     }
-    render(w, h, shapes, unit, group) {
-      const { dark, media, peak, spacing, refraction, blur, smoothing, bezelWidth } = group;
-      const hdr = media.matches && !dark;
-      if (this.hdr !== hdr || this.dark !== dark) {
-        this.hdr = hdr;
+    render(w, h, shapes, unit, group, moving = false) {
+      this.width = w;
+      this.height = h;
+      const { dark, spacing, refraction, blur, smoothing, bezelWidth } = group;
+      if (this.dark !== dark) {
         this.dark = dark;
         this.shadow.style.background = dark ? "rgba(0,0,0,.34)" : "rgba(16,19,33,.12)";
-        const fill = dark ? autoLens() === "svg" ? "transparent" : "#36363675" : "linear-gradient(120deg,#fff3,#ffffff0f,#ffffff28)";
+        const fill = dark ? autoLens() === "svg" ? "transparent" : "#36363675" : clearWash;
         if (this.fill) this.fill.style.background = "var(--lg-fusion-fill," + fill + ")";
         else this.backdrop.pane.style.background = fill;
-        this.rim.style.background = hdr ? 'url("' + white4x + '") center/cover' : "white";
-        this.rim.style.opacity = hdr ? peak / 4 : 1;
       }
-      const key = JSON.stringify([w, h, unit, devicePixelRatio, this.dark, spacing, shapes]);
+      const key = JSON.stringify([w, h, unit, devicePixelRatio, this.dark, spacing, moving, shapes]);
       if (this.key === key) return;
       this.key = key;
       let maps = this.maps.get(key);
       if (maps) this.maps.delete(key);
       else {
-        maps = fusionImages(w, h, shapes, spacing, bezelWidth, smoothing, this.dark, false, unit);
+        maps = fusionImages(w, h, shapes, spacing, bezelWidth, smoothing, this.dark, moving, unit);
         maps.cost = maps.coverage.length + maps.mask.length + maps.vector.length;
         this.cachedSize += maps.cost;
       }
@@ -3274,6 +3632,25 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (this.fill) this.fill.style.maskImage = this.shadow.style.maskImage;
       this.outside.style.maskImage = 'linear-gradient(#000 0 0),url("' + coverage + '")';
       fusionRim(this.backdrop, this.rim, lens, this.dark, mask);
+    }
+    fade(level) {
+      const alpha = level === 1 ? "" : String(level);
+      this.backdrop.pane.style.opacity = this.rim.style.opacity = this.outside.style.opacity = alpha;
+      if (this.fill) this.fill.style.opacity = alpha;
+    }
+    // Match the shared coverage in a member's own (pre-transform) space.
+    // The luminance channel gates just the specular line at the neck.
+    clipCrest(crest, { x, y, w, h, matrix }) {
+      if (!crest || crest.style.display === "none") return;
+      const [sx, , , sy, tx, ty] = matrix ?? [1, 0, 0, 1, 0, 0];
+      const left = x + (1 - sx) * w / 2 + tx;
+      const top = y + (1 - sy) * h / 2 + ty;
+      const style = crest.style;
+      style.maskImage = "var(--lg-crest)," + this.shadow.style.maskImage;
+      style.maskSize = "100% 100%, " + this.width / sx + "px " + this.height / sy + "px";
+      style.maskPosition = "0 0, " + -left / sx + "px " + -top / sy + "px";
+      style.maskMode = "alpha, luminance";
+      style.maskComposite = "intersect";
     }
     destroy() {
       this.maps.clear();
@@ -3458,8 +3835,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           surface2.left = left;
           surface2.top = top;
         }
-        surface2.width = width;
-        surface2.height = height;
         surface2.render(
           width,
           height,
@@ -3467,17 +3842,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           unit,
           this
         );
-        for (const item of row) {
-          const { crest, face } = item.glass;
-          if (!crest || crest.style.display === "none") continue;
-          const sx = face?.[0] ?? 1, sy = face?.[3] ?? 1;
-          const style = crest.style;
-          style.maskImage = "var(--lg-crest)," + surface2.shadow.style.maskImage;
-          style.maskSize = "100% 100%, " + width / sx + "px " + height / sy + "px";
-          style.maskPosition = "0 0, " + (left - item.left) / sx + "px " + (top - item.top) / sy + "px";
-          style.maskMode = "alpha, luminance";
-          style.maskComposite = "intersect";
-        }
+        for (const [glass, shape] of surface2.shapes) surface2.clipCrest(glass.crest, shape);
       });
       while (this.surfaces.length > groups.length) this.surfaces.pop().destroy();
       this.mark(joined);
@@ -3536,6 +3901,21 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.refresh();
       });
       this.children.observe(host, { childList: true });
+      const gap = (name) => name === "column-gap" || name === "row-gap";
+      const follow = () => {
+        this.gapFrame = 0;
+        this.refresh();
+        if (host.getAnimations().some((a) => gap(a.transitionProperty) && a.playState === "running"))
+          this.gapFrame = requestAnimationFrame(follow);
+      };
+      host.addEventListener(
+        "transitionrun",
+        (e) => {
+          if (e.target === host && gap(e.propertyName) && !this.gapFrame)
+            this.gapFrame = requestAnimationFrame(follow);
+        },
+        { signal }
+      );
       host.addEventListener(
         "pointerdown",
         (e) => {
@@ -3573,6 +3953,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const label = item.querySelector(":scope > [data-glass-content]");
       const flash = symbolLight2(label, controller.signal);
       const lamp = pressLamp(light.el, label);
+      const member = { root: item };
+      const crest = contactRim(member);
       const hadStyle = label?.hasAttribute("style");
       const transform = label?.style.transform;
       const project = contentBox(label, controller.signal);
@@ -3601,18 +3983,41 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           const symbol = beam?.symbol ?? state.symbol.x;
           flash(this.motion.matches || field ? 0 : state.symbol.x);
           const preserve = this.motion.matches || this.contrast.matches;
+          const hdr = this.media.matches && this.peak > 1;
           if (field && symbol * gain2 > 0 && !preserve)
-            lamp.paint("standard", symbol * gain2, amount, false, field);
+            lamp.paint("standard", symbol * gain2, amount, hdr, field);
           else lamp.disable();
-          light.paint(amount * gain2, this.media.matches, this.peak, fx, fy, field, preserve);
+          const wash = preserve ? 0 : pressWash(beam, amount, this.dark);
+          light.paint(amount * gain2, hdr, this.peak, fx, fy, field, preserve || beam?.direct, wash);
+          member.level = field && !preserve ? amount * gain2 * 0.32 : 0;
+          member.mask = field?.mask;
+          member.transform = face;
           this.refresh();
         }
       });
       this.contrast.addEventListener("change", press.paint, { signal: controller.signal });
+      this.media.addEventListener("change", press.paint, { signal: controller.signal });
+      const reflect = (shape, unit) => {
+        if (member.level) {
+          const { w, h, r } = shape;
+          const key = [w, h, r, unit, devicePixelRatio].join("/");
+          if (member.mapKey !== key) {
+            member.mapKey = key;
+            member.contour = cornerGeometry(w, h, r, this.smoothing);
+            member.size = [w, h, member.contour.span];
+            member.rimStyle = rimMetrics(unit);
+          }
+        }
+        crest(false, member.level, this.media.matches && this.peak > 1, 0.5, 0.5, member.mask, 0);
+        if (!member.level) return;
+        member.crest.style.transform = member.transform;
+        this.material.clipCrest(member.crest, shape);
+      };
       const dispose = () => {
         controller.abort();
         this.observer.unobserve(item);
         this.faces.delete(item);
+        member.crest?.remove();
         lamp.remove();
         light.el.remove();
         if (label) {
@@ -3624,7 +4029,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         if (!authoredStyle && !item.style.length && item.hasAttribute("style"))
           item.removeAttribute("style");
       };
-      return { dispose, present: press.present, down: press.down };
+      return { dispose, reflect, present: press.present, down: press.down };
     }
     refresh() {
       if (this.dead) return;
@@ -3645,10 +4050,13 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }).filter((s) => s.w && s.h);
       this.root.style.visibility = shapes.length ? "visible" : "hidden";
       if (!shapes.length) return;
-      this.material.render(w, h, shapes, scaleOf(this.host), this);
+      const unit = scaleOf(this.host);
+      this.material.render(w, h, shapes, unit, this);
+      for (const [el, shape] of this.shapes) this.members.get(el)?.reflect(shape, unit);
     }
     destroy() {
       if (this.dead) return;
+      cancelAnimationFrame(this.gapFrame);
       this.teardown();
       for (const member of this.members.values()) member.dispose();
       this.members.clear();
@@ -3707,6 +4115,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     constructor(host) {
       if (!(host instanceof HTMLElement)) throw TypeError("An HTMLElement is required");
       this.host = host;
+      this.clock = clockFor(host);
       this.events = new AbortController();
       this.undo = [];
       this.dead = false;
@@ -3854,7 +4263,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.finish();
         return;
       }
-      const start = performance.now();
+      const start = this.clock.now();
       const tick = (now) => {
         const age = Math.max(0, now - start);
         if (age >= reveal.duration) {
@@ -3862,9 +4271,9 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           return;
         }
         this.paint(mix(from, goal, reveal.at(age)[0]));
-        this.raf = requestAnimationFrame(tick);
+        this.raf = this.clock.frame(tick);
       };
-      this.raf = requestAnimationFrame(tick);
+      this.raf = this.clock.frame(tick);
     }
     toggle() {
       this.show(!this.opened);
@@ -3883,6 +4292,33 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     }
   };
 
+  // src/symbols.js
+  var symbols = {
+    done: { d: "M2.9 13.4 9.5 21.4 21.1 3.4", weight: 2.15 },
+    close: { d: "M3.75 3.75 20.25 20.25M3.75 20.25 20.25 3.75", weight: 2.2 },
+    back: { d: "M14.5 4.6 7 12 14.5 19.4", weight: 2.35 },
+    forward: { d: "M9.5 4.6 17 12 9.5 19.4", weight: 2.35 }
+  };
+  function glyph(shape) {
+    const ns2 = "http://www.w3.org/2000/svg";
+    const svg2 = document.createElementNS(ns2, "svg");
+    svg2.setAttribute("viewBox", "0 0 24 24");
+    svg2.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns2, "path");
+    if (typeof shape === "string") path.setAttribute("d", shape);
+    else {
+      svg2.classList.add("lg-symbol");
+      path.setAttribute("d", shape.d);
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", "currentColor");
+      path.setAttribute("stroke-width", shape.weight);
+      path.setAttribute("stroke-linecap", "round");
+      path.setAttribute("stroke-linejoin", "round");
+    }
+    svg2.append(path);
+    return svg2;
+  }
+
   // src/button.js
   var GlassButton = class extends Enhancement {
     constructor(host, { styled = true, ...options } = {}) {
@@ -3892,6 +4328,12 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (old) {
         this.glass = old;
         return;
+      }
+      const icon = host.dataset.lgIcon;
+      if (Object.hasOwn(symbols, icon) && !host.firstElementChild && !host.textContent.trim()) {
+        const mark = glyph(symbols[icon]);
+        host.append(mark);
+        this.undo.push(() => mark.remove());
       }
       this.label = host.querySelector(":scope > [data-glass-content]");
       if (!this.label) {
@@ -4287,9 +4729,9 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     constructor(layer2, panel, { speed = 1, onRest }) {
       this.panel = panel;
       this.container = layer2;
+      this.clock = clockFor(layer2);
       this.onRest = onRest;
       this.reduced = reduceMotion();
-      this.media = matchMedia("(dynamic-range: high)");
       this.speed = clamp(speed, 0.1, 3);
       this.progress = { x: 0 };
       this.goal = 0;
@@ -4299,6 +4741,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.shine.setAttribute("aria-hidden", "true");
       layer2.append(this.frame);
       this.back = makeBackdrop(this.frame);
+      this.back.pane.classList.add("lg-callout-backdrop");
       this.back.pane.setAttribute("aria-hidden", "true");
       this.viewport.append(panel);
       this.frame.append(this.shine, this.viewport);
@@ -4336,7 +4779,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
             depth: 19.47 * this.unit,
             offset: dark ? calloutOffset : void 0,
             rimShift: dark ? 0.125 * this.unit : 0,
-            dark
+            neutralRim: true
           }
         );
         const lens = autoLens(), graded = dark && lens === "svg";
@@ -4379,7 +4822,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const fresh = !origin || (open ? origin.opacity === 0 : origin.opacity === 1 && origin.scale === 1);
       this.goal = +open;
       cancelAnimationFrame(this.raf);
-      const start = performance.now();
+      const start = this.clock.now();
       const tick = (now) => {
         const t = immediate || this.reduced.matches ? curve.duration : Math.max(0, (now - start) * this.speed);
         this.pose = calloutPose(open, t, this.to, this.rtl);
@@ -4390,7 +4833,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
             this.pose[key] = mix(origin[key], end[key], key === "opacity" ? clamp(p, 0, 1) : p);
         }
         this.draw();
-        if (t < curve.duration) this.raf = requestAnimationFrame(tick);
+        if (t < curve.duration) this.raf = this.clock.frame(tick);
         else {
           this.raf = 0;
           this.onRest(open);
@@ -4455,7 +4898,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
   function sample(open, ms) {
     const pose = (open ? reveal2 : retract).at(ms);
     const visible = open ? smooth(0, 21, ms) : 1 - smooth(354, 466, ms);
-    const linger = open ? (1 - smooth(22, 91, ms)) * visible : 0;
+    const linger = open ? (1 - smooth(8, 134, ms)) * visible : 0;
     pose.push(visible, linger, ...open ? [0, 0, 0] : returnInk.at(ms));
     return pose;
   }
@@ -4589,7 +5032,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const radius = mix(from.radius, to.radius, clamp(width, 0, 1));
       const r = mix(radius, Math.min(w, h) * 0.5, clamp(round, 0, 1) * smooth(0, 0.22, width + height));
       const reveal3 = !!to.reveal;
-      const surface2 = reveal3 ? smooth(0, 0.25, width) : clamp(visible, 0, 1);
+      const floating = reveal3 && !to.attached;
+      const surface2 = floating ? smooth(0, 0.25, width) : clamp(visible, 0, 1);
       return {
         x,
         y,
@@ -4607,12 +5051,13 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         inkY: 0,
         dots: reveal3 ? 0 : clamp(dots, 0, 1),
         iconX: iconX * size * (dx > 0 ? 1 : -1),
-        iconY: iconY * size,
+        iconY: iconY * size * (to.up ? -1 : 1),
         iconLight: clamp(iconLight, 0, 1),
-        drop: reveal3 ? 0 : clamp(tear, 0, 1),
-        linger: reveal3 ? 0 : clamp(linger, 0, 1),
+        drop: floating ? 0 : clamp(tear, 0, 1),
+        linger: floating ? 0 : clamp(linger, 0, 1),
         tail: clamp(tail2, 0, 1),
-        flip: dx > 0
+        flip: dx > 0,
+        up: !!to.up
       };
     }
   };
@@ -4686,12 +5131,12 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     1092,
     1057
   ];
-  function retractField(w, h, r, power, { drop, tail: phase, flip }) {
+  function retractField(w, h, r, power, { drop, tail: phase, flip, up }) {
     const n = bulb.length;
     const nx = new Float64Array(n), ny = new Float64Array(n), bound = new Float64Array(n);
     for (let i = 0; i < n; i++) {
       const a = i * 2 * Math.PI / n;
-      const x = (flip ? -1 : 1) * Math.cos(a) * 2 / w, y = Math.sin(a) * 2 / h;
+      const x = (flip ? -1 : 1) * Math.cos(a) * 2 / w, y = (up ? -1 : 1) * Math.sin(a) * 2 / h;
       const length = Math.hypot(x, y);
       nx[i] = x / length;
       ny[i] = y / length;
@@ -4844,6 +5289,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
   var MorphSurface = class {
     constructor(container, content, { speed = 1, onRest, cornerSmoothing = 0.55 } = {}) {
       this.smoothing = cornerSmoothing;
+      this.clock = clockFor(container);
       this.frame = element("div", "lg-morph-frame");
       this.base = element("div", "lg-morph-base");
       this.shine = element("div", "lg-morph-shine");
@@ -4864,9 +5310,9 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.symbol = element("span", "lg-return-symbol");
       this.symbol.setAttribute("aria-hidden", "true");
       this.symbol.style.cssText = "position:absolute;display:none;place-items:center;pointer-events:none;white-space:nowrap;line-height:1";
-      this.frame.append(this.shine, this.symbol);
+      this.frame.append(this.shine);
+      container.append(this.symbol);
       this.container = container;
-      this.media = matchMedia("(dynamic-range: high)");
       this.reduced = reduceMotion();
       this.motion = new MenuMotion();
       this.progress = this.motion.progress;
@@ -4884,7 +5330,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           this.progress = this.motion.progress;
         }
         this.pull = pull;
-        this.hasSymbol = pull && !to.reveal && projectSymbol(trigger, this.symbol);
+        this.returnInk = pull && (!to.reveal || to.attached);
+        this.hasSymbol = this.returnInk && projectSymbol(trigger, this.symbol);
         this.symbol.style.display = "none";
       }
       this.from = from;
@@ -4906,6 +5353,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     // in-place halfway through a morph jumps both near edges on that frame.
     // Retarget the source separately, retaining velocity on repeated reversals.
     landAt(rect) {
+      if (this.returnInk) this.hasSymbol = projectSymbol(this.trigger, this.symbol);
+      this.handoff?.clearCoat();
       if (this.progress.x === 1 || this.reduced.matches) {
         this.landing = null;
         this.from = rect;
@@ -4917,50 +5366,70 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     }
     // Interpolate the boundary every frame. A small intermediate vector field
     // follows the changing aspect ratio instead of stretching the final map.
-    updateMaps(p, actual, dark) {
+    updateMaps(p, actual, dark, source, blend) {
       const index = Math.round(clamp(p, 0, 1) * 24);
       const vertical = this.pull ? index : Math.round(clamp(this.motion.height.x, 0, 1) * 24);
       const f = this.pull ? actual : morphFrame(this.from, this.to, index / 24, void 0, { height: vertical / 24 });
       const drop = f.drop > 0.012;
+      const tip = f.tip || 0;
       const w = Math.max(1, Math.round(f.w)), h = Math.max(1, Math.round(f.h));
       const settled = p === 1 && !this.progress.v && !this.edges;
       const warp = actual.warp > 3e-3;
       const measured = this.pull && !this.to.reveal && dark;
       const key = [
         dark,
+        blend,
         this.unit,
         devicePixelRatio,
         settled,
         warp,
-        ...this.pull ? [w, h, Math.round(f.r * 2), drop, Math.round(f.drop * 32), Math.round(f.tail * 32), f.flip] : [index, vertical, Math.round(w / 6), Math.round(h / 6)]
+        tip,
+        tip && this.to.arrow,
+        ...this.pull ? [
+          w,
+          h,
+          Math.round(f.r * 2),
+          drop,
+          Math.round(f.drop * 32),
+          Math.round(f.tail * 32),
+          f.flip,
+          f.up
+        ] : [index, vertical, Math.round(w / 6), Math.round(h / 6)]
       ].join("/");
       if (this.mapIndex === key) return;
       this.mapIndex = key;
-      const { span, power } = cssContour(w, h, f.r, this.smoothing);
+      const { span, power } = cssContour(w, h - tip, f.r, this.smoothing);
       const ratio = settled ? Math.min(dark ? 3 : 1.5, devicePixelRatio) : Math.min(drop ? 1.6 : 1, Math.sqrt(32e3 / w / h));
-      const style = { dark, pull: measured, ...rimMetrics(this.unit) };
+      const style = { neutralRim: true, pull: measured && blend, ...rimMetrics(this.unit) };
       if (drop) {
         style.field = retractField(w, h, span, power, f);
-        style.key = "drop";
+        style.key = "drop/" + key;
+      } else if (tip) {
+        const arrow = this.to.arrow * w / this.to.width;
+        style.field = calloutField({ width: w, height: h - tip, tip, arrow, up: f.up }, { span, power });
+        style.key = "tip/" + key;
       }
+      const bezel = Math.min(32, w / 3, h / 3);
       const maps = makeMaps(
         w,
         h,
         span,
-        Math.min(32, w / 3, h / 3),
+        source ? mix2(Math.min(source.bezel, w / 2, h / 2), bezel, blend) : bezel,
         ratio,
         false,
         power,
         !measured || warp,
         style
       );
-      this.shine.style.background = this.media.matches && !dark ? 'url("' + white4x + '") center/cover' : "white";
+      this.shine.style.background = "white";
       this.back.pane.style.maskSize = "100% 100%";
       this.back.pane.style.maskImage = maps.coverage ? 'url("' + maps.coverage + '")' : "none";
       this.frost.style.display = measured ? "none" : "";
       this.frost.style.maskImage = maps.frost ? 'url("' + maps.frost + '")' : "none";
-      const reach = style.pull ? Math.min(43.65, 0.42 * Math.min(w, h)) : 22;
-      this.back(autoLens(), maps.vector, reach, 0, 1, w, h, dark && !style.pull, maps.coverage);
+      const reach = measured ? Math.min(43.65, 0.42 * Math.min(w, h)) : 22;
+      const floor = dark && (measured ? 1 - blend : 1);
+      this.back(autoLens(), maps.vector, reach, 0, 1, w, h, floor, maps.coverage);
+      this.reach = reach;
       this.filter = this.back.pane.style.backdropFilter.replace(/^none$/, "");
       if (warp) this.front(autoLens(), maps.vector, 21, 0, 1, w, h);
       this.shine.style.maskImage = 'url("' + maps.mask + '")';
@@ -4969,6 +5438,13 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (!this.from) return;
       const p = this.progress.x, f = this.motion.frame(this.from, this.to);
       const { frame: frame2, base, panel, front, back, shine } = this;
+      if (this.to.tip !== void 0) {
+        f.tip = this.to.tip * smooth2(0.44, 1, f.depth);
+        f.inkY += (this.destination.tip - f.tip) / 2;
+        this.viewport.style.top = (f.up ? 0 : f.tip) + "px";
+        this.viewport.style.bottom = (f.up ? f.tip : 0) + "px";
+        applyContour(this.viewport, cssContour(f.w, f.h - f.tip, f.r, this.smoothing));
+      }
       let scaleX = 1, scaleY = 1;
       if (this.drag) {
         const dx = this.drag.x * f.depth, dy = this.drag.y * f.depth;
@@ -5001,11 +5477,36 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       frame2.style.transform = "translate(" + f.x + "px," + f.y + "px)" + (scaleX === 1 && scaleY === 1 ? "" : " scale(" + scaleX + "," + scaleY + ")");
       applyContour(frame2, cssContour(w, h, f.r, this.smoothing));
       const dark = this.container.dataset.theme === "dark";
-      const drop = f.drop > 0.012;
-      this.updateMaps(p, f, dark);
-      if (drop) frame2.style.borderRadius = "0";
-      base.style.boxShadow = drop || dark ? "none" : "";
-      if (this.pull && f.linger > 3e-3 && dark) {
+      const custom = f.drop > 0.012 || !!f.tip;
+      const source = this.to.attached && this.handoff?.glass?.options;
+      const blend = source ? smooth2(0, 0.56, f.depth) : 1;
+      this.updateMaps(p, f, dark, source, blend);
+      base.style.setProperty("--lg-menu-mix", blend);
+      if (source) this.handoff.coat(back.pane, f.surface * (1 - blend));
+      if (custom) frame2.style.borderRadius = "0";
+      base.style.boxShadow = custom || dark ? "none" : "";
+      base.style.setProperty("--lg-surface", f.surface);
+      if (source && f.linger > 3e-3 && this.handoff.glass.size && this.handoff.glass.focus[2]) {
+        const { x, y, width, height } = this.from;
+        const contact = this.contact ??= projectContact(this.viewport, true);
+        const exposure = +this.handoff.glass.glow.style.opacity;
+        const light = f.linger / Math.max(1e-5, 1 - exposure * f.source);
+        const w2 = width * 1.18, h2 = height * 1.18;
+        contact.draw(
+          this.handoff.glass,
+          {
+            x: (x - f.x) * 0.65 + (width - w2) / 2,
+            y: (y - f.y) * 0.65 + (height - h2) / 2,
+            w: w2,
+            h: h2
+          },
+          light
+        );
+      } else if (this.contact) {
+        this.contact.layer.remove();
+        this.contact = null;
+      }
+      if (this.pull && f.linger > 3e-3 && dark && !source) {
         const { x, y, width, height } = this.from;
         const wash = this.afterLight ??= fadingSymbol(this.viewport);
         wash.opacity = (0.365 * f.linger).toFixed(3);
@@ -5016,26 +5517,33 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       } else if (this.afterLight) this.afterLight.opacity = 0;
       const projected = this.hasSymbol && this.handoff?.ink && f.iconLight > 0;
       if (this.hasSymbol) drawSymbol(this.symbol, f, this.from, projected);
-      if (this.pull && !this.hasSymbol && f.dots) {
+      if (this.pull && !this.to.attached && !this.hasSymbol && f.dots) {
         const fallback = Math.max(0, (f.dots - 0.58) / 0.42);
         f.source = Math.max(f.source, fallback);
         f.surface = 1 - f.source;
       }
       this.onFrame?.(p);
-      frame2.style.boxShadow = drop ? "none" : "0 " + (2 + 8 * f.depth) + "px " + (14 + 26 * f.depth) + "px rgba(6,10,29," + (0.08 + 0.075 * f.depth) + ")";
+      frame2.style.boxShadow = custom ? "none" : "0 " + (2 + 8 * f.depth) + "px " + (14 + 26 * f.depth) + "px rgba(6,10,29," + (0.08 + 0.075 * f.depth) * f.surface + ")";
       frame2.style.visibility = p > 0 ? "visible" : "hidden";
-      if (this.handoff) this.handoff.fade(f.source, projected);
+      if (this.handoff) this.handoff.fade(f.source, projected, source ? f : null, this.from);
       else if (this.trigger) this.trigger.style.opacity = String(f.source);
-      back.pane.style.opacity = f.surface;
+      const s = dark && source && !f.depth && !f.linger && f.surface ? f.source : 0;
+      const coverage = 1 + s + s * s;
+      back.pane.style.opacity = f.surface * coverage;
       const measured = this.pull && !this.to.reveal && dark;
-      this.frost.style.opacity = measured ? 0 : f.surface * (0.06 + 0.94 * f.depth ** 2);
+      this.frost.style.opacity = measured ? 0 : f.surface * (0.06 * blend + 0.94 * f.depth ** 2);
       base.style.setProperty("--lg-depth", f.depth);
       back.resize(w, h);
-      back.gain(0.7 + 0.3 * f.depth);
-      const compact = measured ? 1 - smooth2(0.34, 0.88, f.depth) : 0;
-      const filter = backdropBlur(measured ? 2.25 + 2.7 * f.depth : 2.25) + " saturate(" + (1.18 + f.depth * 0.48) + ") " + this.filter + (compact ? " contrast(" + (1 - 0.204 * compact).toFixed(4) + ")" : "");
+      const gain2 = 0.7 + 0.3 * f.depth;
+      back.gain(source ? mix2(source.refraction / this.reach / coverage, gain2, blend) : gain2);
+      const compact = measured && !source ? 1 - smooth2(0.34, 0.88, f.depth) : 0;
+      const blur = measured ? 2.25 + 2.7 * f.depth : 2.25;
+      const saturation = 1.18 + f.depth * 0.48;
+      const chroma = source ? source.saturation - 1 : 0;
+      const remaining = Math.max(0, 1 + chroma / (coverage * (1 + s * chroma)));
+      const filter = backdropBlur(source ? mix2(source.blur / Math.sqrt(coverage), blur, blend) : blur) + " saturate(" + (source ? mix2(remaining, saturation, blend) : saturation) + ") " + this.filter + (compact ? " contrast(" + (1 - 0.204 * compact).toFixed(4) + ")" : "");
       back.pane.style.backdropFilter = filter;
-      shine.style.opacity = f.surface * (dark ? 0.97 : this.media.matches ? 0.48 : 0.9);
+      shine.style.opacity = f.surface * 0.97;
       panel.style.opacity = f.content;
       const focusBlur = Math.hypot(f.blur / f.zoom, 0.63 * f.warp);
       panel.style.filter = focusBlur > 0.31 ? "blur(" + focusBlur.toFixed(2) + "px)" : "none";
@@ -5070,19 +5578,29 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     }
     wake() {
       if (this.raf) return;
-      this.time = performance.now();
-      this.raf = requestAnimationFrame((t) => this.tick(t));
+      this.time = this.clock.now();
+      this.raf = this.clock.frame((t) => this.tick(t));
     }
     tick(now) {
       this.raf = 0;
       if (this.lift) {
         const { until, face } = this.lift;
         if (now < until) {
-          this.raf = requestAnimationFrame((t) => this.tick(t));
+          this.raf = this.clock.frame((t) => this.tick(t));
           return;
         }
         const { x, y, width, height } = face.getBoundingClientRect();
-        if (width && height) this.from = { x, y, width, height, radius: Math.min(width, height) / 2 };
+        if (width && height) {
+          const source = this.from;
+          const scale = Math.min(width / source.width, height / source.height);
+          this.from = {
+            x,
+            y,
+            width,
+            height,
+            radius: Math.min(width / 2, height / 2, source.radius * scale)
+          };
+        }
         this.time = until;
         this.lift = null;
       }
@@ -5117,11 +5635,12 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.draw();
       if (!this.edges && this.progress.x === this.goal && !this.progress.v) {
         this.onRest?.(!!this.goal);
-      } else this.raf = requestAnimationFrame((t) => this.tick(t));
+      } else this.raf = this.clock.frame((t) => this.tick(t));
     }
     destroy() {
       cancelAnimationFrame(this.raf);
       this.frame.remove();
+      this.symbol.remove();
     }
   };
 
@@ -5138,16 +5657,13 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       menu.options,
       () => menu.rows()
     );
-    const x = new Spring(), y = new Spring(), intensity = new Spring(), flash = new Spring(), slide = new Spring();
-    let active3 = false, tx = 0, ty = 0, start = 0, frame2 = 0, last = 0;
+    const x = new Spring(), y = new Spring(), slide = new Spring();
+    let active3 = false, tx = 0, ty = 0, frame2 = 0, last = 0;
     let previous, top, showing = false, scrubbing = false;
     function paintSelection() {
       if (showing) pill.style.transform = "translateY(" + (slide.x + top) + "px)";
     }
     function render() {
-      const p = clamp(intensity.x, 0, 1);
-      const power = clamp(flash.x, 0, 1);
-      pill.style.setProperty("--lg-pill-fill", (p * (0.211 - 0.146 * power)).toFixed(4));
       paintSelection();
       if (x.x || y.x || s.drag) {
         s.drag = x.x || y.x ? { x: x.x, y: y.x, recorded: scrubbing } : null;
@@ -5160,29 +5676,25 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       last = t;
       x.step(tx, dt, active3 ? 39 : 17, active3 ? 0.92 : 0.68);
       y.step(ty, dt, active3 ? 39 : 17, active3 ? 0.92 : 0.68);
-      const burst = active3 && t - start < 263;
       slide.step(0, dt, 48, 0.92);
-      intensity.step(+active3, dt, 43, 0.93);
-      flash.step(+burst, dt, burst ? 40 : 22, 0.92);
       render();
-      if (burst || x.x !== tx || y.x !== ty || slide.x || intensity.x !== +active3 || flash.x !== +burst || [x, y, intensity, flash, slide].some((q) => q.v))
-        frame2 = requestAnimationFrame(tick);
+      if (!x.settled(tx) || !y.settled(ty) || !slide.settled(0)) frame2 = menu.clock.frame(tick);
     }
     function wake() {
       if (s.reduced.matches) {
         x.reset(0);
         y.reset(0);
         slide.reset();
-        intensity.reset(+active3);
-        flash.reset(0);
         render();
       } else if (!frame2) {
-        last = performance.now();
-        frame2 = requestAnimationFrame(tick);
+        last = menu.clock.now();
+        frame2 = menu.clock.frame(tick);
       }
     }
     function clear(immediate = false) {
       active3 = false;
+      if (scrubbing) pill.style.removeProperty("--lg-pill-fill");
+      scrubbing = false;
       light.release(immediate);
       previous = null;
       showing = false;
@@ -5194,11 +5706,13 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (immediate) {
         cancelAnimationFrame(frame2);
         frame2 = 0;
-        for (const a of [x, y, intensity, flash]) a.reset(0);
+        x.reset();
+        y.reset();
         render();
       } else wake();
     }
     function update2(row, px2, py, recorded = false, origin) {
+      if (scrubbing && !recorded) pill.style.removeProperty("--lg-pill-fill");
       scrubbing = recorded;
       if (!recorded) {
         if (!active3) light.press(px2, py, origin);
@@ -5206,7 +5720,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }
       if (!active3) {
         active3 = true;
-        start = performance.now();
         layer2.dataset.lgPressing = "";
       }
       const rect = panel.getBoundingClientRect();
@@ -5230,11 +5743,12 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const item = row || previous;
       const within = px2 >= rect.left && px2 <= rect.right && py >= rect.top && py <= rect.bottom;
       const hit = panel.getRootNode().elementFromPoint?.(px2, py);
-      const divider = hit?.closest('hr,[role="separator"]') || !row && Array.from(panel.querySelectorAll('hr,[role="separator"]')).find((el) => {
+      const blocked = !row && hit?.closest(":disabled,[aria-disabled=true],[inert]");
+      const divider = !blocked && (hit?.closest('hr,[role="separator"]') || !row && Array.from(panel.querySelectorAll('hr,[role="separator"]')).find((el) => {
         const b = el.getBoundingClientRect();
         return b.width && Math.abs(py - b.y) < 12 * (s.unit || 1);
-      });
-      if (!within || !item || !panel.contains(item) || !row && !(divider && panel.contains(divider))) {
+      }));
+      if (!within || !item || !panel.contains(item) || disabled(item) || !row && !(divider && panel.contains(divider))) {
         showing = false;
         slide.reset();
         pill.style.opacity = "0";
@@ -5245,10 +5759,10 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const inset = Math.max(0, Math.min((r.width - height) / 2, r.left - rect.left));
       let anchor = r.top;
       if (recorded) {
-        const start2 = rect.top + inset, end = Math.max(start2, rect.bottom - inset - height);
+        const start = rect.top + inset, end = Math.max(start, rect.bottom - inset - height);
         const centre = py - height * 0.5;
         const f = row ? clamp(1 - Math.abs(centre - r.top) / Math.max(1, height * 0.5), 0, 1) : 0;
-        anchor = clamp(centre + (r.top - centre) * f * f * 0.94, start2, end);
+        anchor = clamp(centre + (r.top - centre) * f * f * 0.94, start, end);
       }
       const next = (anchor - pos.top - pos.height / 2) / s.scaleY;
       if (!showing || s.reduced.matches || recorded) slide.reset();
@@ -5278,8 +5792,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       frame2 = 0;
       x.reset(tx);
       y.reset(ty);
-      intensity.reset(level);
-      flash.reset(burst);
+      const fill = clamp(level, 0, 1) * (0.211 - 0.146 * clamp(burst, 0, 1));
+      pill.style.setProperty("--lg-pill-fill", fill.toFixed(4));
       render();
       light.pose(
         spot?.x ?? px2,
@@ -5518,6 +6032,85 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     return clear;
   }
 
+  // src/menu-handoff.js
+  function handoff(host, glass) {
+    const { style } = host;
+    const { opacity, transition } = style;
+    const hadStyle = host.hasAttribute("style");
+    const ink = glass && host.querySelector(":scope > [data-glass-content]");
+    const hadInkStyle = ink?.hasAttribute("style");
+    const inkOpacity = ink?.style.opacity;
+    const strength = ink ? Number(getComputedStyle(ink).opacity) : 1;
+    const material2 = glass && materialFade(glass);
+    style.transition = "none";
+    let layers;
+    function coat(pane, amount) {
+      if (!layers) {
+        layers = [];
+        const add = (source, below) => {
+          const style2 = getComputedStyle(source);
+          const { backgroundImage, opacity: opacity2 } = style2;
+          const backgroundColor = below && style2.getPropertyValue("--lg-base-fill") || style2.backgroundColor;
+          if (backgroundColor === "rgba(0, 0, 0, 0)" && backgroundImage === "none") return;
+          const plane = document.createElement("div");
+          plane.style.cssText = "position:absolute;inset:0;border-radius:inherit;corner-shape:inherit;mask-size:100% 100%";
+          Object.assign(plane.style, { backgroundColor, backgroundImage });
+          if (below) pane.before(plane);
+          else pane.after(plane);
+          layers.push({ plane, opacity: opacity2 });
+        };
+        add(glass.root, true);
+        add(glass.tint, false);
+      }
+      for (const { plane, opacity: opacity2 } of layers) {
+        plane.style.opacity = amount * opacity2;
+        if (amount) plane.style.maskImage = pane.style.maskImage;
+      }
+    }
+    let aligned = false;
+    function align(frame2, from) {
+      const overlap = !!(frame2?.linger && glass.size && frame2.source > 0);
+      if (!overlap && !aligned) return;
+      let scale = "", translate = "";
+      if (overlap) {
+        const [sx, , , sy, tx, ty] = glass.face || [1, 0, 0, 1, 0, 0];
+        const dw = frame2.w / from.width, dh = frame2.h / from.height;
+        const x = (frame2.x - from.x + (frame2.w - from.width) / 2) * glass.size[0] * sx / from.width;
+        const y = (frame2.y - from.y + (frame2.h - from.height) / 2) * glass.size[1] * sy / from.height;
+        scale = dw + " " + dh;
+        translate = x + (1 - dw) * tx + "px " + (y + (1 - dh) * ty) + "px";
+      }
+      for (const plane of [glass.root, glass.feedback.light]) {
+        plane.style.scale = scale;
+        plane.style.translate = translate;
+      }
+      aligned = overlap;
+    }
+    function fade2(level, projected = false, frame2, from) {
+      if (!glass) {
+        style.opacity = String(level);
+        return;
+      }
+      style.opacity = level ? opacity : "0";
+      material2(level);
+      align(frame2, from);
+      if (ink) ink.style.opacity = level === 1 ? inkOpacity : projected ? "0" : String(level * strength);
+    }
+    function clearCoat() {
+      for (const { plane } of layers || []) plane.remove();
+      layers = null;
+    }
+    function restore() {
+      clearCoat();
+      fade2(1);
+      style.opacity = opacity;
+      style.transition = transition;
+      if (!hadStyle && !style.length) host.removeAttribute("style");
+      if (ink && !hadInkStyle && !ink.style.length) ink.removeAttribute("style");
+    }
+    return { fade: fade2, restore, ink: !!ink, glass, coat, clearCoat };
+  }
+
   // src/menu-levels.js
   var MenuLevels = class {
     constructor(menu) {
@@ -5581,7 +6174,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.animate?.cancel();
       if (menu.surface.reduced.matches) return;
       const rtl = getComputedStyle(menu.panel).direction === "rtl";
-      this.animate = menu.panel.animate(
+      this.animate = menu.clock.animate(
+        menu.panel,
         [
           { translate: (rtl ? -1 : 1) * direction * 23 + "px", opacity: 0.05, filter: "blur(4px)" },
           { translate: "0px", opacity: 1, filter: "blur(0px)" }
@@ -5673,9 +6267,9 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       return this.node.matches('a[href],button:not([disabled]),[role=button],[tabindex="0"]') ? this.node : null;
     }
     focus() {
-      const action2 = this.action();
-      if (!action2 || this.frame.inert) return false;
-      const next = activeIn(action2) === action2 ? this.menu.rows()[0] : action2;
+      const action3 = this.action();
+      if (!action3 || this.frame.inert) return false;
+      const next = activeIn(action3) === action3 ? this.menu.rows()[0] : action3;
       next?.focus({ preventScroll: true });
       return !!next;
     }
@@ -5773,7 +6367,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         ...options
       };
       const { mode, activation, glass, preview, contextTarget } = this.options;
-      this.reveal = !this.callout && this.options.transition !== "standard" && (activation === "context" || !!design.reveal || mode === "popover" && this.options.transition === "pull-down");
+      this.reveal = this.options.transition !== "standard" && (activation === "context" || !!design.reveal || mode === "popover");
       if (!["auto", "pull-down", "standard", "callout"].includes(this.options.transition))
         throw TypeError("Unknown menu transition");
       this.defaultWidth = options.width === void 0;
@@ -5821,6 +6415,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.layer.setAttribute("popover", "manual");
       const container = options.container || this.layer.showPopover && panel.parentElement || trigger.closest("dialog") || document.body;
       container.append(this.layer);
+      this.undo.push(this.clock.attach(this.layer));
       this.syncTheme = watchTheme(trigger, options.theme, this.events.signal, (value) => {
         this.layer.dataset.theme = value;
         if (this.visible) {
@@ -5828,15 +6423,23 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           this.contact?.render();
         }
       });
-      const Surface = this.callout ? CalloutSurface : MorphSurface;
+      this.floating = this.callout && (!this.glass || glass === false || activation === "context");
+      const Surface = this.floating ? CalloutSurface : MorphSurface;
       this.surface = new Surface(this.layer, panel, {
         speed: options.speed,
         cornerSmoothing: options.cornerSmoothing,
         onRest: (open) => this.settled(open)
       });
-      this.scrollLayout = overlayScrollbar(this, panel, this.surface.viewport, () => {
+      if (this.callout) this.surface.frame.classList.add("lg-callout");
+      const port = design.scrollport || panel;
+      this.scrollLayout = overlayScrollbar(this, port, this.surface.viewport, () => {
         const inset = Math.ceil(this.surface.to?.radius ?? this.options.radius);
-        return [inset, inset];
+        if (port === panel) return [inset, inset];
+        const header = port.previousElementSibling;
+        return [
+          Math.max(inset, port.offsetTop, header ? header.offsetTop + header.offsetHeight : 0),
+          Math.max(inset, panel.clientHeight - port.offsetTop - port.offsetHeight)
+        ];
       });
       if (preview) {
         previews.add(preview);
@@ -5914,7 +6517,11 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           return;
         }
         const item = e.target.closest(entries);
-        if (!item || !panel.contains(item) || disabled(item) || mode !== "menu") return;
+        if (!item || !panel.contains(item) || mode !== "menu") return;
+        if (disabled(item)) {
+          e.preventDefault();
+          return;
+        }
         if (e.defaultPrevented) return;
         if (item.hasAttribute("data-lg-submenu")) {
           e.preventDefault();
@@ -5942,7 +6549,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.on(this.surface.reduced, "change", () => {
         if (this.visible) this.surface.play(this.opened);
       });
-      this.on(this.surface.media, "change", () => this.refresh());
       this.observer = new ResizeObserver(() => this.refresh());
     }
     contextSource(node) {
@@ -6026,6 +6632,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }
       if (index >= 0) {
         e.preventDefault();
+        delete this.layer.dataset.moved;
         items[index].focus();
       }
     }
@@ -6045,10 +6652,13 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const compact = this.useCompactWidth ? Math.max(1, Math.min(250 * unit, view.width - 20)) : normal;
       const opening = !this.surface.goal && !this.surface.progress.x;
       if (opening) {
-        this.compact = !this.point && !this.preview && o.mode === "menu" && o.activation !== "context" && o.transition !== "standard" && o.side !== "top" && compact > rect.width && (o.transition === "pull-down" || rect.width <= rect.height * 2.8 && rect.height <= 82 * unit);
+        this.pull = !this.point && !this.preview && o.mode === "menu" && o.activation !== "context" && o.transition !== "standard" && (o.transition === "pull-down" || rect.height <= 82 * unit);
+        this.compact = this.pull && o.side !== "top" && compact > rect.width && (o.transition === "pull-down" || rect.width <= rect.height * 2.8);
         this.layer.toggleAttribute("data-pull-down", this.compact);
       }
       let w = this.compact ? compact : normal;
+      if (o.mode === "popover")
+        this.layer.style.setProperty("--lg-panel-radius", Math.min(w / 2, o.radius) + "px");
       panel.style.width = w + "px";
       panel.style.maxHeight = Math.max(1, view.height - 20) + "px";
       let h = panel.offsetHeight;
@@ -6061,15 +6671,19 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.surface.configure(start, menu, null);
         return;
       }
+      let box;
       if (this.callout) {
         w = Math.max(1, Math.min(o.width, view.width - 2 * (o.margin ?? 10)));
         panel.style.width = w + "px";
-        const box2 = calloutBounds(rect, w, panel.offsetHeight, view, o, unit);
-        panel.style.maxHeight = box2.maxHeight + "px";
-        this.surface.configure(rect, box2);
-        return;
-      }
-      let box = menuBounds(rect, w, h, view, o);
+        box = calloutBounds(rect, w, panel.offsetHeight, view, o, unit);
+        panel.style.maxHeight = box.maxHeight + "px";
+        if (this.floating) {
+          this.surface.configure(rect, box);
+          return;
+        }
+        box.height += box.tip;
+        box.view = view;
+      } else box = menuBounds(rect, w, h, view, o);
       if (opening && this.compact && (box.up || h <= rect.height)) {
         this.compact = false;
         this.layer.removeAttribute("data-pull-down");
@@ -6079,7 +6693,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         box = menuBounds(rect, w, h, view, o);
       }
       if (this.compact) {
-        box.pullDown = !box.up;
         if (!box.up) {
           box.y = Math.min(Math.max(rect.y, view.y + 10), view.y + view.height - box.height - 10);
           if (o.align !== "center") {
@@ -6088,7 +6701,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           }
         }
       }
-      box.radius = Math.min(w / 2, h / 2, this.compact && this.useCompactRadius ? 28 * unit : o.radius);
+      if (!this.callout)
+        box.radius = Math.min(w / 2, h / 2, this.compact && this.useCompactRadius ? 28 * unit : o.radius);
       const face = source || rect;
       const radius = radiusOf(host, face.width, face.height);
       const from = {
@@ -6102,7 +6716,10 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         "data-lg-slide",
         o.mode === "menu" && o.tracking !== false && o.slideToSelect !== false && panel.scrollHeight <= panel.clientHeight + 1 && o.activation !== "manual"
       );
+      box.pullDown = this.compact || this.pull && !!this.glass;
       box.reveal = this.reveal || !box.pullDown && o.transition === "pull-down";
+      box.attached = !!this.glass && !this.point && (box.pullDown || box.reveal);
+      this.layer.toggleAttribute("data-lg-pull-optics", box.pullDown && !box.reveal);
       this.surface.configure(from, box, this.point ? null : host);
     }
     refresh() {
@@ -6143,7 +6760,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.preview?.begin(target);
         this.visible = true;
         this.restoreFocus = true;
-        if (!point && !this.preview && !this.callout) {
+        if (!point && !this.preview && !this.floating) {
           surface2.handoff = handoff(host, this.glass);
         }
         delete layer2.dataset.moved;
@@ -6156,7 +6773,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         else layer2.style.display = "block";
         this.refreshItems();
         this.measure(source);
-        if (contact && this.compact && this.glass) {
+        if (contact && surface2.to?.attached) {
           const until = this.glass.feedback.menuLift();
           if (until) surface2.lift = { until, face: this.glass.root };
         }
@@ -6224,7 +6841,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.panel.inert = true;
       if (this.preview) {
         this.preview.frame.inert = true;
-      } else if (!this.point && this.host.isConnected && !this.callout) {
+      } else if (!this.point && this.host.isConnected && !this.floating) {
         const r = this.host.getBoundingClientRect();
         if (r.width && r.height)
           this.surface.landAt({
@@ -6301,7 +6918,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
 
   // src/toolbar.js
   var slots = (host) => Array.from(host.querySelectorAll(":scope > [data-lg-tools]"));
-  var buttons = (host) => Array.from(host.querySelectorAll(':scope > :is(button,a,[role="button"])')).filter((el) => !el.hidden);
+  var action2 = ':is(button,a,[role="button"]):not([hidden])';
+  var buttons = (host) => Array.from(host.querySelectorAll(":scope > " + action2));
   var rects = (group, rtl) => buttons(group).map((el) => ({
     el,
     w: el.offsetWidth,
@@ -6321,13 +6939,11 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.speed = clamp(speed, 0.1, 3);
       this.spacing = clamp(spacing, 0, 60);
       this.motion = reduceMotion();
-      this.media = matchMedia("(dynamic-range: high)");
       this.cls(host, "lg-changing-toolbar");
-      this.bindings = /* @__PURE__ */ new Map();
-      this.pressed = /* @__PURE__ */ new Set();
       this.ink = /* @__PURE__ */ new Map();
       this.undo.push(restoreAttr(host, "data-lg-composing"));
       this.observe = new ResizeObserver(() => this.refresh());
+      this.contacts = [];
       for (const group of this.groups) {
         for (const name of ["hidden", "aria-hidden", "inert", "data-lg-visible"])
           this.undo.push(restoreAttr(group, name));
@@ -6339,12 +6955,22 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
             this.undo.push(() => b.destroy());
           }
         }
+        if (buttons(group).length > 1 && this.spacing) {
+          const joined = new GlassConnections(group, {
+            theme,
+            spacing: this.spacing,
+            contactOnly: true,
+            orientation: "horizontal",
+            selector: ":scope:not([inert]) > " + action2 + ':not([aria-expanded="true"])'
+          });
+          this.contacts.push(joined);
+          this.undo.push(() => joined.destroy());
+        }
       }
       const layer2 = this.lens = element("span", "lg-toolbar-lens");
       layer2.setAttribute("aria-hidden", "true");
-      this.back = makeBackdrop(layer2);
-      this.rim = element("span", "lg-toolbar-rim");
-      layer2.append(this.rim);
+      this.material = new FusionSurface(layer2, true);
+      this.undo.push(() => this.material.destroy());
       host.prepend(layer2);
       this.undo.push(() => layer2.remove());
       this.active = this.byName.get(initial) || this.groups[0];
@@ -6354,7 +6980,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.refresh();
       });
       this.on(this.motion, "change", () => this.finish());
-      this.on(this.media, "change", () => this.refresh());
       queueMicrotask(() => this.refresh());
     }
     get value() {
@@ -6367,25 +6992,27 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.fraction = 0;
       this.keep = null;
       this.lastPose = null;
+      this.departing = null;
       this.endPaint();
       for (const group of this.groups) {
         group.toggleAttribute("data-lg-visible", group === this.active);
         group.inert = group !== this.active;
         group.setAttribute("aria-hidden", String(group !== this.active));
       }
+      for (const joined of this.contacts) joined.refresh();
       if (this.restoreFocus) {
         this.restoreFocus = false;
         buttons(this.active).find((b) => !b.matches(':disabled,[aria-disabled="true"]'))?.focus({ preventScroll: true });
       }
     }
     endPaint() {
-      for (const el of this.pressed) el.removeAttribute("data-lg-lit");
-      this.pressed.clear();
+      this.transfer(0);
+      this.contact?.layer.remove();
+      this.contact = null;
       this.host.removeAttribute("data-lg-composing");
       this.lens.hidden = true;
       this.lens.style.removeProperty("width");
       this.lens.style.removeProperty("height");
-      this.lastKey = null;
       for (const anim of this.ink.values()) anim.cancel();
       this.ink.clear();
     }
@@ -6393,44 +7020,38 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (this.dead) return;
       this.unit = scaleOf(this.host);
       this.rtl = getComputedStyle(this.host).direction === "rtl";
-      for (const group of this.groups)
-        for (const el of buttons(group)) {
-          const g = glassFor(el);
-          if (!g || this.bindings.has(g)) continue;
-          const previous = g.onMotion;
-          const fn = () => {
-            previous?.();
-            if (this.active === group && !this.phase && !this.contactFrame) {
-              this.contactFrame = requestAnimationFrame(() => {
-                this.contactFrame = 0;
-                if (!this.phase && !this.dead) this.contact();
-              });
-            }
-          };
-          g.onMotion = fn;
-          this.bindings.set(g, () => {
-            if (g.onMotion === fn) g.onMotion = previous;
-          });
-        }
       if (this.phase) {
         this.measure();
         this.sample(this.elapsed);
-      } else this.contact();
+      } else for (const joined of this.contacts) joined.refresh();
     }
     measure() {
       this.many = rects(this.pair, this.rtl);
       this.single = rects(this.one, this.rtl);
     }
     start(pair, one) {
+      this.transfer(0);
       this.pair = pair;
       this.one = one;
       this.measure();
+      const origin = this.active === one ? this.many : this.single;
+      this.departing = origin.map((item, i) => {
+        const glass = glassFor(item.el);
+        return {
+          glass,
+          face: this.phase ? null : glass?.face,
+          item,
+          index: origin === this.single ? -1 : i,
+          joined: item.el.hasAttribute("data-lg-joined")
+        };
+      });
       for (const g of this.groups) {
         const visible = g === pair || g === one;
         g.toggleAttribute("data-lg-visible", visible);
         g.inert = true;
         g.setAttribute("aria-hidden", String(g !== this.active));
       }
+      for (const joined of this.contacts) joined.refresh();
     }
     pull(target, fraction) {
       const other = this.byName.get(target);
@@ -6478,7 +7099,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     animate(mode) {
       cancelAnimationFrame(this.raf);
       this.phase = mode;
-      let last = performance.now();
+      let last = this.clock.now();
       this.elapsed = 0;
       this.sample(0);
       const draw = (t) => {
@@ -6487,18 +7108,19 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         if (next >= (toolbarDuration[mode] || 260)) this.finish();
         else {
           this.sample(next);
-          this.raf = requestAnimationFrame(draw);
+          this.raf = this.clock.frame(draw);
         }
       };
-      this.raf = requestAnimationFrame(draw);
+      this.raf = this.clock.frame(draw);
     }
-    // Animate the real buttons, with the pointer disabled during handoff.
+    // Animate only the label. A blur or fractional opacity on the whole
+    // button would also flatten the live lens when it returns.
     // WAAPI cancellation restores authored inline transforms and transitions.
     label(item, shape, alpha, blur) {
-      const el = item.el;
+      const el = item.el.querySelector(":scope > [data-glass-content]") || item.el;
       const dx = (item.inset + item.w / 2 - shape.inset - shape.w / 2) * (this.rtl ? -1 : 1);
       const frame2 = {
-        transform: "translateX(" + dx + "px)",
+        transform: shape.lift ? "translate(" + dx + "px," + shape.y + "px) scale(" + shape.lift + ")" : "translateX(" + dx + "px)",
         opacity: clamp(alpha, 0, 1),
         filter: blur > 0.25 ? "blur(" + blur + "px)" : "none"
       };
@@ -6509,6 +7131,27 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         anim.currentTime = 0;
         this.ink.set(el, anim);
       } else anim.effect.setKeyframes([frame2, frame2]);
+    }
+    // A pressed action can already touch its neighbour at pointerup. The
+    // measured toolbar path starts at rest, so blend in from that live pose.
+    carry(shapes, time) {
+      if (this.phase === "pull" || !this.departing?.some((s) => s.face)) return 0;
+      const joined = this.departing.some((s) => s.joined);
+      const held = 1 - (joined ? smooth(0, 146, time) ** 2 : smooth(0, 115, time));
+      if (!held) return 0;
+      for (const { item, face, index } of this.departing || []) {
+        if (!face) continue;
+        const shape = shapes.at(index);
+        if (!shape) continue;
+        const [sx, , , sy, tx, ty] = face;
+        const inset = item.inset + item.w * (1 - sx) / 2 + (this.rtl ? tx : -tx);
+        shape.w = mix(shape.w, item.w * sx, held);
+        shape.h = mix(shape.h, item.h * sy, held);
+        shape.inset = mix(shape.inset, inset, held);
+        shape.y = ty * held;
+        shape.lift = [mix(1, sx, held), mix(1, sy, held)];
+      }
+      return held;
     }
     sample(time) {
       this.elapsed = time;
@@ -6540,6 +7183,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }
       this.lastPose = pose;
       const shapes = toolbarRects(pose, many, one);
+      const held = this.carry(shapes, time);
       const main = shapes.at(-1);
       for (let i = 0; i < many.length; i++) {
         const extra = i < many.length - 1;
@@ -6549,29 +7193,18 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.label(one[0], main, pose.solo, pose.soloBlur);
       const radius = this.spacing * toolbarSpacing(this.phase, time, this.fraction);
       pose.spacing = this.keep ? mix(this.keep.spacing, radius, smooth(0, 159, time)) : radius;
+      if (held) pose.spacing = mix(pose.spacing, this.spacing, held);
       this.paint(shapes, pose.spacing);
     }
-    contact() {
-      const items = buttons(this.active);
-      if (items.length < 2 || !items.some((el) => glassFor(el)?.face) || items.some((el) => el.getAttribute("aria-expanded") === "true")) {
-        if (this.host.hasAttribute("data-lg-composing")) this.endPaint();
-        return;
-      }
-      this.paint(
-        rects(this.active, this.rtl).map((s) => {
-          const m = glassFor(s.el)?.face;
-          s.el.toggleAttribute("data-lg-lit", !!m);
-          if (!m) return s;
-          this.pressed.add(s.el);
-          const w = s.w * m[0];
-          return {
-            w,
-            h: s.h * m[3],
-            inset: s.inset + (s.w - w) * 0.5 + (this.rtl ? 1 : -1) * m[4],
-            y: m[5]
-          };
-        })
-      );
+    // Once the lobes have separated, let their own lenses and shadows
+    // take over during the settling motion. The caption keeps its trajectory.
+    transfer(amount) {
+      if (!amount && !this.returning) return;
+      if (!this.returning)
+        this.returning = buttons(this.active).map(glassFor).filter(Boolean).map(materialFade);
+      for (const fade2 of this.returning) fade2(amount || 1);
+      this.material.fade(1 - amount);
+      if (!amount) this.returning = null;
     }
     paint(controls, spacing = this.spacing) {
       const items = controls.filter((s) => s.w > 0.5 && s.h > 0.5);
@@ -6579,7 +7212,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const gap = 2 + Math.ceil(items.length < 2 ? 0 : items.length === 2 ? spacing / 2 : spacing);
       const pad2 = gap - Math.floor(Math.min(...items.map((s) => s.inset)));
       const w = Math.ceil(Math.max(...items.map((s) => s.inset + s.w))) + pad2 + gap;
-      const h = Math.ceil(Math.max(...items.map((s) => s.h * (s.scaleY || 1) + Math.abs(s.y || 0) * 2))) + gap * 2;
+      const h = 2 * (Math.ceil(Math.max(...items.map((s) => s.h * (s.scaleY || 1) / 2 + Math.abs(s.y || 0)))) + gap);
       const shapes = items.map((s) => ({
         x: this.rtl ? pad2 + s.inset : w - pad2 - s.inset - s.w,
         y: (h - s.h) / 2 + (s.y || 0),
@@ -6588,45 +7221,41 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         r: s.h * 0.5,
         matrix: s.scaleY && s.scaleY !== 1 ? [1, 0, 0, s.scaleY, 0, 0] : void 0
       }));
-      const moving = !!this.phase;
-      const key = JSON.stringify([
-        this.dark,
-        this.unit,
-        moving,
-        pad2,
-        w,
-        h,
-        shapes,
-        spacing,
-        this.media.matches,
-        devicePixelRatio
-      ]);
-      if (key === this.lastKey) return;
-      this.lastKey = key;
-      this.host.dataset.lgComposing = "";
+      const duration = toolbarDuration[this.phase] || 260;
+      const amount = Number.isFinite(duration) ? smooth(duration - 88, duration, this.elapsed) : 0;
+      this.transfer(amount);
+      this.host.dataset.lgComposing = amount ? "returning" : "";
       this.lens.hidden = false;
       this.lens.style.insetInlineEnd = -pad2 + "px";
       this.lens.style.width = w + "px";
       this.lens.style.height = h + "px";
-      const maps = fusionImages(w, h, shapes, spacing, 12, 0.55, this.dark, moving, this.unit);
-      const lens = autoLens();
-      this.back(lens, maps.vector, 20, 2, 1.18, w, h, this.dark, maps.coverage);
-      this.back.pane.style.maskSize = "100% 100%";
-      this.back.pane.style.maskImage = 'url("' + maps.coverage + '")';
-      this.back.pane.style.background = this.dark ? "transparent" : "linear-gradient(120deg,#fff3,#ffffff0f,#ffffff20)";
-      const hdr = !this.dark && this.media.matches;
-      this.rim.style.background = hdr ? 'url("' + white4x + '") center/cover' : "white";
-      this.rim.style.opacity = hdr ? 0.6 : 1;
-      fusionRim(this.back, this.rim, lens, this.dark, maps.mask);
+      this.material.render(
+        w,
+        h,
+        shapes,
+        this.unit,
+        {
+          ...buttonMaterial,
+          dark: this.dark,
+          spacing,
+          bezelWidth: buttonMaterial.bezel,
+          smoothing: defaults.cornerSmoothing
+        },
+        true
+      );
+      const fade2 = 1 - smooth(36, 226, this.elapsed);
+      const lit = fade2 && this.departing?.find((s) => s.glass?.focus[2] && items.includes(controls.at(s.index)));
+      if (lit) {
+        const shape = shapes[items.indexOf(controls.at(lit.index))];
+        const contact = this.contact ??= projectContact(this.material.root);
+        contact.draw(lit.glass, shape, fade2, this.material);
+      } else if (this.contact) this.contact.layer.style.opacity = 0;
     }
     destroy() {
       if (this.dead) return;
       this.restoreFocus = false;
       this.finish();
       this.observe.disconnect();
-      cancelAnimationFrame(this.contactFrame);
-      for (const off of this.bindings.values()) off();
-      this.bindings.clear();
       super.destroy();
     }
   };
@@ -6713,7 +7342,203 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       root.addEventListener(type, start, { signal, passive: true });
   }
 
+  // src/droplet-optics.js
+  function selectorScale(offset, width, lift, segment = false) {
+    if (segment) return 1;
+    const distance = 2 * Math.abs(offset) / width;
+    return 1 + 0.155 * lift * (1 - smooth(0.38, 1, distance));
+  }
+  function capSample(u, phase, segment) {
+    const pull = segment ? u < 0.2 ? 0.35 - u : Math.max(0, 0.5 - u) ** 2 / 0.6 : 0.32 * Math.max(0, 1 - u / 0.345) ** 2;
+    return pull * (1 + 0.105 * phase);
+  }
+  function railBend(rail, phase, segment) {
+    if (rail >= 1) return () => 0;
+    const inset = rail * (segment ? 0.18 : 0.112);
+    const hit = 1 - rail + inset;
+    const fringe = phase * (segment ? 9e-3 : 0.015);
+    return (u) => {
+      const folded = segment ? 0 : (0.19 + phase * 0.032) * (1 - smooth(0.01, 0.105, u));
+      const entry = smooth(0, hit * 0.68, u);
+      const core = 1 - smooth(hit, hit + 0.115, u);
+      return folded - (inset + fringe) * entry * core;
+    };
+  }
+  function segmentRay(w, h, channel, moving, rail) {
+    const r = Math.min(w, h) / 2;
+    const phase = 1 - channel;
+    const bend2 = railBend(rail, phase, true);
+    const ray = (out, x, y, d, nx, ny) => {
+      const u = clamp(d / r, 0, 1);
+      const side = smooth(0.3, 0.78, Math.abs(nx));
+      const edge = rail - Math.abs(y - h / 2) / r;
+      const lateral = moving ? capSample(u, phase, true) : 0;
+      const arc = bend2(u);
+      out.dx = 255 * nx * (moving ? lateral * side * smooth(0, 0.32, edge) : arc * 0.5);
+      out.dy = 255 * ny * mix(arc, lateral, side * smooth(0.18, 0.47, edge));
+    };
+    return { ray, amount: r / 2 };
+  }
+  function switchRay(w, h, channel) {
+    const r = Math.min(w, h) / 2;
+    const amount = 0.5 * r, slope = 127.5 / amount;
+    const power = 1.58 * (1 + 0.31 * (1 - channel));
+    const reach = 0.24 * r;
+    const ray = (out, x, y, d, nx, ny) => {
+      const u = clamp(d / r, 0, 1);
+      const taper = Math.min(1, u / 0.4);
+      const edge = r * u * -Math.expm1(-power * (1 - u) ** 3);
+      const center2 = 0.095 * taper * (2 - taper);
+      out.dx = -slope * (reach * Math.tanh((x - w / 2) * center2 / reach) + nx * edge);
+      out.dy = -slope * ((y - h / 2) * center2 + ny * edge);
+    };
+    return { ray, amount };
+  }
+  function sliderRay(w, h, channel) {
+    const r = Math.min(w, h) / 2;
+    const amount = r / 2;
+    const slope = 127.5 / amount;
+    const power = 0.53 * (1 + 0.27 * (1 - channel));
+    const flare = 0.69 + 0.075 * (channel - 1);
+    const ray = (out, x, y, d, nx) => {
+      const q = clamp(1 - d / r, 0, 1);
+      const cap2 = power * r * q * nx * nx * smooth(0.49, 1, q);
+      const dy = y - h / 2;
+      const shoulder = smooth(0.2, 0.5, Math.abs(dy) / r);
+      const inset = 0.16 * dy * shoulder * (1 - nx * nx) * Math.min(1, 4 * (1 - q));
+      const depth = 1 - q;
+      const falloff2 = Math.max(0, 1 - depth / 0.42);
+      const roll = 0.65 + 0.35 * smooth(0, 0.045, depth);
+      const spread = flare * falloff2 ** 3 * roll * smooth(0.4, 0.93, Math.abs(nx));
+      out.dx = slope * nx * cap2 * 0.62;
+      out.dy = slope * (dy * spread - inset);
+    };
+    return { ray, amount };
+  }
+  function dropletRay(kind, w, h, channel, moving = false, rail = kind === "tab" ? 0.865 : 2 / 3) {
+    if (kind === "slider") return sliderRay(w, h, channel);
+    if (kind === "switch") return switchRay(w, h, channel);
+    if (kind === "segment") return segmentRay(w, h, channel, moving, rail);
+    const r = Math.min(w, h) / 2;
+    const phase = 1 - channel;
+    const bend2 = railBend(rail, phase, false);
+    const ray = (out, x, y, d, nx, ny) => {
+      const u = clamp(d / r, 0, 1);
+      const arc = bend2(u);
+      const side = moving ? smooth(0.27, 0.7, Math.abs(nx)) : 0;
+      const lateral = capSample(u, phase, false);
+      const line = rail - Math.abs(y - h / 2) / r;
+      out.dx = 255 * nx * mix(arc, lateral, side);
+      out.dy = 255 * ny * mix(arc, lateral, side * smooth(0.14, 0.32, line));
+    };
+    return { ray, amount: r / 2 };
+  }
+  function restingRay(kind, w, h, rw, rh, channel, rail) {
+    const { ray } = dropletRay(kind, rw, rh, channel, false, rail);
+    const sx = rw / w, sy = rh / h, r = Math.min(rw, rh) / 2;
+    const scale = Math.min(rw, rh) / Math.min(w, h);
+    return (out, x, y) => {
+      const { d, nx, ny } = sampleField(out, x * sx, y * sy, rw, rh, r);
+      ray(out, x * sx, y * sy, d, nx, ny);
+      out.dx *= scale / sx;
+      out.dy *= scale / sy;
+    };
+  }
+  function dropletLens(backdrop, node, rim2, kind, w, h, rw, rh, unit, plateHeight, trackHeight) {
+    const radius = Math.min(w, h) / 2;
+    const lens = autoLens();
+    const restRatio = rh * w / (rw * h);
+    const selector = kind === "tab" || kind === "segment";
+    const rail = selector ? plateHeight / h : 0;
+    const restRail = selector ? trackHeight / rh : 0;
+    const alternate = lens === "svg" && (selector || Math.abs(restRatio - 1) * radius > 0.5) ? [] : null;
+    const moving = lens === "svg" && selector ? [] : null;
+    const maps = [];
+    let scale;
+    for (let channel = 0; channel < 3; channel++) {
+      const { ray, amount } = dropletRay(kind, w, h, channel, false, rail);
+      scale = amount;
+      if (moving) {
+        moving.push(
+          makeMaps(w, h, radius, radius, devicePixelRatio, true, 2, false, {
+            vectorOnly: true,
+            ray: dropletRay(kind, w, h, channel, true, rail).ray,
+            key: "crossing-" + kind + "-" + channel + "-" + rail
+          }).vector
+        );
+      }
+      if (alternate) {
+        alternate.push(
+          makeMaps(w, h, radius, radius, Math.min(1, devicePixelRatio), true, 2, false, {
+            vectorOnly: true,
+            ray: restingRay(kind, w, h, rw, rh, channel, restRail),
+            key: [kind, channel, rw, rh, restRail].join("-")
+          }).vector
+        );
+      }
+      maps.push(
+        makeMaps(w, h, radius, radius, devicePixelRatio, true, 2, selector && channel === 1, {
+          ...rimMetrics(unit),
+          vectorOnly: channel !== 1,
+          ray,
+          droplet: kind !== "tab",
+          coreStart: selector && channel === 1 ? kind === "tab" ? 0.27 : 0.45 : void 0,
+          key: kind + "-" + channel + "-" + rail
+        })
+      );
+    }
+    backdrop(
+      lens,
+      maps.map((map) => map.vector),
+      scale,
+      0,
+      // The selection tint is already the authored ink colour.
+      selector ? 1 : 1.06,
+      w,
+      h
+    );
+    if (lens === "svg" && selector) {
+      backdrop.softenRim(maps[1].frost, 0.72 / Math.max(1, devicePixelRatio));
+    } else if (lens === "svg" && (kind === "slider" || devicePixelRatio > 1)) {
+      const ratio = Math.max(1, devicePixelRatio);
+      const sigma = kind === "slider" ? Math.min(0.64, 0.87 / ratio) : 0.54 / ratio;
+      backdrop.pane.style.backdropFilter += " blur(" + sigma.toFixed(3) + "px)";
+    }
+    const bend2 = backdrop.alternate(alternate, moving);
+    rim2.style.maskImage = 'url("' + maps[1].mask + '")';
+    return (p, gap = 0, ratio = rail) => {
+      const sx = p + (1 - p) * (rw / w), sy = p + (1 - p) * (rh / h);
+      const r = Math.min(w * sx, h * sy) / 2;
+      const curve = (r / sx).toFixed(3) + "px / " + (r / sy).toFixed(3) + "px";
+      node.style.borderRadius = curve;
+      if (node !== rim2.parentElement) rim2.style.borderRadius = curve;
+      const shrink = selector ? clamp((ratio - rail) / (restRail - rail), 0, 1) : alternate ? clamp((sy / sx - 1) / (restRatio - 1), 0, 1) : 0;
+      const crossing = kind === "segment" ? smooth(0.57, 0.98, gap / radius) : smooth(0.1, 0.72, gap / radius);
+      bend2?.(shrink, moving ? crossing : 0);
+      backdrop.gain(smooth(0, 0.38, p));
+    };
+  }
+
   // src/tab-flex.js
+  function colorInk(button, tabs, hdr) {
+    const undo = mountInk(button, false, true, hdr);
+    const plane = undo.plane;
+    if (!plane) return { undo };
+    const coat = document.createElement("span");
+    const spot = document.createElement("span");
+    coat.dataset.lgGlyph = spot.dataset.lgGlyph = "";
+    coat.style.cssText = "position:absolute;inset:0;background:currentColor;pointer-events:none";
+    spot.style.cssText = "position:absolute;left:50%;top:50%;pointer-events:none";
+    spot.style.width = tabs.w + "px";
+    spot.style.height = tabs.h + "px";
+    if (hdr) {
+      plane.style.setProperty("--lg-ink-lit", "white");
+      coat.style.mixBlendMode = "multiply";
+    } else plane.style.backgroundImage = "none";
+    coat.append(spot);
+    plane.append(coat);
+    return { undo, coat, spot };
+  }
   var TabFlex = class {
     constructor(tabs) {
       this.tabs = tabs;
@@ -6723,14 +7548,16 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.effects = [];
     }
     resize(width, height) {
+      if (this.ink.length) this.clearInk();
       this.size = { width, height };
       this.amount = 0.054 / (0.14 + 0.06 * Math.min(width, height) / Math.max(width, height));
     }
     move(event) {
       const r = this.tabs.host.getBoundingClientRect();
+      const dy = event.clientY - this.tabs.startY;
       this.pull = pullVector(
         event.clientX - clamp(event.clientX, r.left, r.right),
-        event.clientY - clamp(event.clientY, r.top, r.bottom),
+        dy - clamp(dy, -3, 3),
         r.height
       );
     }
@@ -6740,10 +7567,21 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     }
     get matrix() {
       const { width, height } = this.size;
-      const m = this.state.matrix(width, height, this.amount);
+      return this.fitSearch(this.state.matrix(width, height, this.amount), this.state.pressure.x);
+    }
+    // Keep the centres of the outer arcs together at full lift, including
+    // on a wide rail whose end travels less to avoid the Search accessory.
+    heldWidth(height, span) {
+      const { width: w, height: h } = this.size;
+      const [a, , , d] = this.fitSearch(deformation(1, 0, 0, w, h, this.amount), 1);
+      this.heldHeight = d * h;
+      return height + Math.max(0, a * (w - span) - this.heldHeight);
+    }
+    fitSearch(m, pressure) {
+      const { width, height } = this.size;
       if (!this.tabs.hasSearch) return m;
       const normal = 4.25 * height;
-      m[0] -= 0.054 * this.state.pressure.x * Math.max(0, 1 - normal / width);
+      m[0] -= 0.054 * pressure * Math.max(0, 1 - normal / width);
       const dir = this.tabs.rtl ? -1 : 1;
       const extra = (m[0] - 1) * width / 2 + dir * m[4] - 0.027 * normal;
       if (extra > 0) {
@@ -6754,17 +7592,17 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }
       return m;
     }
-    clear() {
+    clearInk() {
       for (const { undo } of this.ink) undo();
       this.ink = [];
-      this.marked = void 0;
-      if (this.color) {
-        this.tabs.backdrop.accent(null);
-        this.tabs.host.removeAttribute("data-lg-lens-ink");
-        this.color = null;
-      }
-      for (const effect of this.effects) effect.cancel();
+      this.inkIndex = void 0;
+      this.tabs.host.removeAttribute("data-lg-lens-ink");
+    }
+    clear() {
+      this.clearInk();
+      for (const { animation } of this.effects) animation.cancel();
       this.effects = [];
+      if (this.last) this.tabs.host.style.removeProperty("--lg-rail-transform");
       this.last = "";
       if (this.plate) this.plate.style.transform = "";
       this.plate = null;
@@ -6775,70 +7613,171 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.clear();
         return [relative, 0];
       }
-      const [a, , , d, x, y] = this.matrix;
+      const [a, , , d, x, y] = tabs.segment ? [1, 0, 0, 1, 0, 0] : this.matrix;
+      this.scaleY = d;
       const matrix = "matrix(" + [a, 0, 0, d, x, y].join(",") + ")";
       const plate = tabs.underlay || tabs.plate?.root;
       const n = tabs.buttons.length;
-      if (matrix !== this.last || plate !== this.plate) {
+      if (!tabs.segment && (matrix !== this.last || plate !== this.plate)) {
         this.plate = plate;
         if (plate) plate.style.transform = matrix;
+        tabs.host.style.setProperty("--lg-rail-transform", matrix);
         this.last = matrix;
-        tabs.buttons.forEach((button, i) => {
-          const lane = (i + 0.5 - n / 2) * tabs.pitch * (tabs.rtl ? -1 : 1);
-          const frame2 = { transform: "matrix(" + [a, 0, 0, d, x + (a - 1) * lane, y].join(",") + ")" };
-          if (!this.effects[i]) {
-            const effect = button.animate([frame2, frame2], { duration: 1, fill: "both", composite: "add" });
-            effect.pause();
-            this.effects[i] = effect;
-          } else this.effects[i].effect.setKeyframes([frame2, frame2]);
-        });
       }
-      if (tabs.bar && !this.color && !tabs.contrast.matches) {
-        const sample2 = (el) => {
-          const c = el && getComputedStyle(el).color;
-          return c?.startsWith("rgb") ? c.match(/[\d.]+/g)?.map(Number) : null;
-        };
-        const foreground = sample2(tabs.buttons.find((_, i) => i !== tabs.marked));
-        const selected = sample2(tabs.buttons[tabs.marked]);
-        if (selected && foreground && Math.min(...foreground.slice(0, 3)) > 166 && Math.max(...selected.slice(0, 3)) - Math.min(...selected.slice(0, 3)) > 70) {
-          this.color = selected;
-          tabs.backdrop.accent(selected);
-          tabs.host.toggleAttribute("data-lg-lens-ink", true);
+      tabs.buttons.forEach((button, i) => {
+        const lane = (i + 0.5 - n / 2) * tabs.pitch * (tabs.rtl ? -1 : 1);
+        const scale = selectorScale(a * (lane - relative), tabs.w, level, tabs.segment);
+        const sx = a * scale, sy = d * scale;
+        const tx = x + (a - 1) * lane;
+        const transform = "matrix(" + [sx, 0, 0, sy, tx, y].join(",") + ")";
+        const current2 = this.effects[i];
+        const laneX = a * lane + x;
+        if (current2?.transform === transform) {
+          current2.laneX = laneX;
+          return;
         }
-      }
-      if (tabs.bar && tabs.media.matches && tabs.peak > 1 && !tabs.contrast.matches) {
-        if (!this.ink.length) {
-          this.ink = tabs.buttons.filter((b2) => !b2.querySelector("img,canvas,video,input")).flatMap((b2) => [b2, ...b2.querySelectorAll(":scope > span:not([data-lg-glyph])")]).map((el) => ({ el, undo: mountInk(el, false, true) }));
+        const frame2 = { transform };
+        if (current2) {
+          current2.animation.effect.setKeyframes([frame2, frame2]);
+          Object.assign(current2, { transform, laneX, sx, sy });
+        } else {
+          const animation = button.animate([frame2, frame2], {
+            duration: 1,
+            fill: "both",
+            composite: "add"
+          });
+          animation.pause();
+          this.effects[i] = { animation, transform, laneX, sx, sy };
         }
-        if (this.marked !== tabs.marked) {
-          this.marked = tabs.marked;
-          for (const { el } of this.ink) el.style.setProperty("--lg-ink-lit", getComputedStyle(el).color);
-        }
-        const opacity = clamp(
-          (Math.pow(1 + (tabs.peak - 1) * level, 0.41667) - 1) / (Math.pow(8, 0.41667) - 1),
-          0,
-          1
-        );
-        const b = tabs.host.getBoundingClientRect();
-        const field = {
-          cx: b.left + b.width / 2 + a * relative + x,
-          cy: b.top + b.height / 2 + y,
-          r: 214
-        };
-        const spots = this.ink.map(({ undo }) => undo.plane && localPosition(field, undo.plane));
-        this.ink.forEach(({ el }, i) => {
-          if (spots[i]) el.style.setProperty("--lg-ink-field", radial(spots[i], opacity, true));
-        });
-      } else if (this.ink.length) {
-        for (const { undo } of this.ink) undo();
-        this.ink = [];
-        this.marked = void 0;
-      }
+      });
       return [a * relative + x, y];
+    }
+    syncInkColors() {
+      const { host, buttons: buttons2, marked } = this.tabs;
+      const active3 = buttons2[marked];
+      const idle = buttons2.find((b) => b !== active3 && !disabled(b));
+      const selected = getComputedStyle(active3).color;
+      const normal = getComputedStyle(idle || host).color;
+      this.ink.forEach(({ coat, spot }, index) => {
+        if (!spot) return;
+        coat.style.backgroundColor = index === marked ? normal : "currentColor";
+        spot.style.backgroundColor = selected;
+      });
+      this.inkIndex = marked;
+    }
+    paintInk(level, sx, sy, offset, dy) {
+      const tabs = this.tabs;
+      if (!level && tabs.pointer === void 0 || tabs.contrast.matches || tabs.motion.matches) {
+        if (this.ink.length) this.clearInk();
+        return;
+      }
+      const hdr = !tabs.segment && tabs.media.matches && tabs.peak > 1;
+      if (this.ink.length && this.hdr !== hdr) this.clearInk();
+      if (!this.ink.length) {
+        this.hdr = hdr;
+        tabs.host.setAttribute("data-lg-lens-ink", "");
+        this.ink = tabs.buttons.map((button) => colorInk(button, tabs, hdr));
+        if (document.fonts?.status === "loading") {
+          const initial = this.ink;
+          document.fonts.ready.then(() => {
+            if (this.ink !== initial || tabs.dead) return;
+            this.clearInk();
+            tabs.paint();
+          });
+        }
+      }
+      if (this.inkIndex !== tabs.marked) this.syncInkColors();
+      const gain2 = hdr ? clamp((Math.pow(1 + (tabs.peak - 1) * level, 1 / 2.4) - 1) / (Math.pow(8, 1 / 2.4) - 1), 0, 1) : 0;
+      const folding = tabs.bar && parseFloat(tabs.lens.style.translate);
+      this.ink.forEach(({ undo, spot }, i) => {
+        const plane = undo.plane;
+        if (!plane) return;
+        const label = this.effects[i];
+        const ax = label?.sx ?? 1, ay = label?.sy ?? 1;
+        const lane = (i + 0.5 - tabs.buttons.length / 2) * (tabs.rtl ? -1 : 1);
+        let x = offset - (label?.laneX ?? lane * tabs.pitch);
+        let y = dy;
+        if (folding) {
+          const [tx, ty] = tabs.buttons[i].style.translate.split(" ").map(parseFloat);
+          x += folding - tx + lane * (tabs.pitch - tabs.slot);
+          y -= ty || 0;
+        }
+        spot.style.transform = "translate(-50%, -50%) translate(" + x / ax + "px," + y / ay + "px) scale(" + sx / ax + "," + sy / ay + ")";
+        spot.style.borderRadius = tabs.lens.style.borderRadius;
+        if (tabs.segment) spot.style.opacity = clamp(1.5 * level, 0, 1);
+        if (hdr) {
+          const cx = parseFloat(plane.style.width) / 2 + x / ax;
+          const cy = parseFloat(plane.style.height) / 2 + y / ay;
+          plane.style.setProperty(
+            "--lg-ink-field",
+            radial(lightPosition(214, cx, cy, ax, ay), gain2, true)
+          );
+        }
+      });
     }
   };
 
   // src/droplet.js
+  var liftTimeScale = 1.5;
+  function sliderFill(position, travel, cap2) {
+    const t = clamp(position, 0, 1);
+    const span = Math.min(travel / 2, 3 * cap2);
+    if (!span || t === 0 || t === 1) return t;
+    const edge = Math.max(0, 1 - Math.min(t, 1 - t) * travel / span);
+    const shift = Math.sign(t - 0.5) * cap2 * edge ** 2;
+    return (cap2 + t * travel + shift) / (travel + 2 * cap2);
+  }
+  var SliderPull = class {
+    spring = new Spring();
+    target = 0;
+    start(clientX, shell, travel, position, direction) {
+      this.clear();
+      this.node = shell.parentElement?.matches(".lg-slider-row") ? shell.parentElement : shell;
+      const r = shell.getBoundingClientRect();
+      this.width = this.node.offsetWidth || 1;
+      this.height = shell.offsetHeight || 1;
+      this.scale = r.width / shell.offsetWidth || 1;
+      const half = (r.width - travel * this.scale) / 2;
+      const center2 = r.left + r.width / 2 + (position - 0.5) * travel * direction * this.scale;
+      const grab = Math.abs(clientX - center2) <= half ? clientX - center2 : 0;
+      this.left = Math.min(clientX, r.left + half + grab);
+      this.right = Math.max(clientX, r.right - half + grab);
+    }
+    move(clientX) {
+      const dx = (clientX - clamp(clientX, this.left, this.right)) / this.scale;
+      this.target = 0.29 * this.height * pullVector(dx, 0, this.height)[0];
+    }
+    step(held, dt) {
+      if (!held) this.target = 0;
+      if (!this.target && !this.animation) return false;
+      const extra = this.spring.step(this.target, dt, ...held ? contactTiming.follow : [19, 0.68]);
+      if (!this.target && extra === 0 && !this.spring.v) {
+        this.clear();
+        return false;
+      }
+      const side = Math.sign(this.target ? extra || this.target : this.side || extra);
+      this.side = side;
+      const stretch = extra * side;
+      const sx = 1 + stretch / this.width;
+      const sy = 1 - 0.12 * Math.tanh(stretch / this.height);
+      const frame2 = { transform: "matrix(" + [sx, 0, 0, sy, extra / 2, 0].join(",") + ")" };
+      if (!this.animation) {
+        this.animation = this.node.animate([frame2, frame2], {
+          duration: 1,
+          fill: "both",
+          composite: "add"
+        });
+        this.animation.pause();
+      } else this.animation.effect.setKeyframes([frame2, frame2]);
+      return extra !== this.target || !!this.spring.v;
+    }
+    clear() {
+      this.animation?.cancel();
+      this.animation = null;
+      this.target = this.side = 0;
+      this.spring.reset();
+    }
+  };
   var Droplet = class {
     constructor(wide = false, gain2 = 1) {
       this.gain = gain2;
@@ -6846,16 +7785,19 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.slow = new Spring();
       this.wide = wide;
     }
-    reset(strain = 0) {
+    reset(strain = 0, velocity = 0) {
       this.fast.reset(strain);
+      this.fast.v = velocity;
       this.slow.reset();
     }
     move(delta, dt, held) {
       if (dt <= 0) return;
       const speed = delta / dt;
       if (!held) {
-        this.fast.step(0, dt, 25, 0.76);
-        this.slow.step(0, dt, 25, 0.76);
+        const omega = this.wide ? 17.5 : 25;
+        const damping = this.wide ? 0.41 : 0.76;
+        this.fast.step(this.wide ? 45e-6 * speed : 0, dt, omega, damping);
+        this.slow.step(0, dt, omega, damping);
       } else if (this.wide) {
         this.fast.step(259e-6 * speed, dt, 12.45, 0.405);
         this.slow.step(-283e-6 * speed, dt, 5.68, 0.755);
@@ -6867,13 +7809,19 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     get x() {
       return this.fast.x + this.slow.x;
     }
+    get velocity() {
+      return this.fast.v + this.slow.v;
+    }
     get moving() {
       return !!(this.fast.x || this.fast.v || this.slow.x || this.slow.v);
     }
     get strain() {
-      const r = Math.abs(this.x) * this.gain;
-      if (r <= 0.05) return this.x * this.gain;
-      return Math.sign(this.x) * (0.05 + 0.072 * Math.tanh((r - 0.05) / 0.072));
+      const x = this.x * this.gain;
+      const speed = this.velocity * this.gain;
+      const amplitude = Math.hypot(x, speed / (this.wide ? 12.45 : 12.78));
+      const extra = amplitude - 0.05;
+      if (extra <= 0) return x;
+      return x / amplitude * (0.05 + extra / (1 + extra / 0.072));
     }
   };
   var SwitchTint = class extends Spring {
@@ -6895,83 +7843,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     }
   };
 
-  // src/droplet-optics.js
-  var drops = {
-    segment: { shrink: 0.055, bend: 1.65, split: 0.32 },
-    slider: { shrink: 0.11, bend: 1.12, split: 0.27 },
-    switch: { shrink: 0.095, bend: 1.58, split: 0.31 }
-  };
-  function controlRay(kind, w, h, channel) {
-    const { shrink, bend: bend2, split: split2 } = drops[kind];
-    const r = Math.min(w, h) / 2;
-    const amount = 0.5 * r, slope = 127.5 / amount;
-    const phase = 1 - channel;
-    const power = bend2 * (1 + split2 * phase);
-    const reach = 0.24 * r;
-    const ray = (out, x, y, d, nx, ny) => {
-      const u = Math.max(0, Math.min(1, d / r));
-      const q = 1 - u;
-      const taper = Math.min(1, u / 0.4);
-      const edge = r * u * -Math.expm1(-power * q ** 3);
-      const center2 = shrink * taper * (2 - taper);
-      out.dx = -slope * (reach * Math.tanh((x - w / 2) * center2 / reach) + nx * edge);
-      out.dy = -slope * ((y - h / 2) * center2 + ny * edge);
-    };
-    return { ray, amount };
-  }
-  function dropletRay(kind, w, h, channel) {
-    if (kind !== "tab") return controlRay(kind, w, h, channel);
-    const zoom = 0.151, bend2 = 0.344, split2 = 0.19;
-    const r = Math.min(w, h) / 2;
-    const zx = Math.min(zoom, r * 0.35 / (w * 0.5));
-    const zy = Math.min(zoom, r * 0.35 / (h * 0.5));
-    const phase = 1 - channel;
-    const strength = bend2 * (1 + split2 * phase) * r;
-    const amount = 0.5 * r;
-    const slope = 127.5 / amount;
-    const ray = (out, x, y, d, nx, ny) => {
-      const u = d / r;
-      const edge = u > 0.5 ? 0 : strength * Math.exp(-(((u - 0.14) / (u < 0.14 ? 0.069 : 0.096)) ** 2));
-      const side = 1 - 0.94 * nx * nx;
-      const spread = u < 0.42 ? phase * 0.078 * r * (1 - u / 0.42) ** 2 : 0;
-      out.dx = slope * ((x - w * 0.5) * zx - nx * (side * edge + spread));
-      out.dy = slope * ((y - h * 0.5) * zy - ny * (edge + spread));
-    };
-    return { ray, amount };
-  }
-  function dropletLens(backdrop, w, h, kind, unit = 1) {
-    const radius = Math.min(w, h) / 2;
-    const maps = [];
-    let scale;
-    for (let channel = 0; channel < 3; channel++) {
-      const { ray, amount } = dropletRay(kind, w, h, channel);
-      scale = amount;
-      maps.push(
-        makeMaps(w, h, radius, radius, devicePixelRatio, true, 2, false, {
-          ...rimMetrics(unit),
-          ray,
-          droplet: kind !== "tab",
-          key: kind + "-" + channel
-        })
-      );
-    }
-    const lens = autoLens();
-    backdrop(
-      lens,
-      maps.map((map) => map.vector),
-      scale,
-      0,
-      1.06,
-      w,
-      h
-    );
-    if (lens === "svg" && devicePixelRatio > 1)
-      backdrop.pane.style.backdropFilter += " blur(" + (0.54 / devicePixelRatio).toFixed(3) + "px)";
-    return maps[1].mask;
-  }
-
   // src/tabs.js
-  var selectorGeometry = Object.freeze({ bar: 64, rest: 56, held: 73, extra: 16 });
+  var selectorGeometry = Object.freeze({ bar: 64, rest: 56, held: 78 });
   function tabGeometry(w, h, count, bar = false) {
     const slot = w / count;
     const inset = bar ? Math.min(10 * h / 62, 0.04 * w) : 0;
@@ -6993,6 +7866,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         throw TypeError("Use equally spaced button children");
       if (!Number.isInteger(selected) || !buttons2[selected]) throw RangeError("Invalid selection");
       this.host = host;
+      this.clock = clockFor(host);
       this.panes = buttons2.map((b) => {
         const id2 = b.getAttribute("aria-controls");
         return id2 ? host.getRootNode().getElementById?.(id2) : null;
@@ -7008,9 +7882,11 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.flex = new TabFlex(this);
       this.contrast = matchMedia("(prefers-contrast: more), (forced-colors: active)");
       this.holdUntil = 0;
+      this.sliding = false;
       this.events = new AbortController();
       const { signal } = this.events;
-      bindControlLight(host, signal, host, peak);
+      this.segment = host.classList.contains("lg-segment");
+      if (!this.segment) bindControlLight(host, signal, host, peak);
       this.media = matchMedia("(dynamic-range: high)");
       this.motion = matchMedia("(prefers-reduced-motion: reduce)");
       this.restore = [];
@@ -7055,12 +7931,28 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       };
       this.inset = make("z-index:-1;background:#0508129e;");
       this.inset.dataset.glassInset = "";
-      this.lens = make("z-index:3;overflow:hidden;opacity:0;box-shadow:0 4px 12px #05051130;");
+      this.lens = make("z-index:3;opacity:0;box-shadow:0 4px 12px #05051130;");
       this.lens.dataset.glassSelector = "";
       this.backdrop = makeBackdrop(this.lens, true);
       this.backdrop.pane.style.background = "linear-gradient(#ffffff26,#ffffff0b,#ffffff20)";
       this.rim = make("z-index:4;opacity:0;mask-size:100% 100%");
-      this.light = illumination(this.lens);
+      if (!this.segment) this.light = illumination(this.lens);
+      const lift = (index) => {
+        this.holdUntil = this.clock.now() + 76;
+        this.needsLift = true;
+        this.sliding = !this.position.settled(index);
+      };
+      let forwarded;
+      const activate = (index) => {
+        this.select(index);
+        if (!activateOnSelect || disabled(buttons2[index])) return;
+        forwarded = buttons2[index];
+        try {
+          forwarded.click();
+        } finally {
+          forwarded = void 0;
+        }
+      };
       buttons2.forEach((button, i) => {
         const old = button.getAttribute("aria-pressed");
         this.restore.push(
@@ -7069,9 +7961,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         button.addEventListener(
           "click",
           (e) => {
-            if (e.detail === 0 && !disabled(button)) {
-              this.holdUntil = performance.now() + 76;
-              this.needsLift = true;
+            if (e.detail === 0 && button !== forwarded && !disabled(button)) {
+              lift(i);
               this.select(i);
             }
           },
@@ -7085,7 +7976,17 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         const r = host.getBoundingClientRect();
         const [a, , , , x] = this.segment || !this.flex.size ? [1, 0, 0, 1, 0] : this.flex.matrix;
         const local = ((e.clientX - r.left) / r.width - 0.5) * host.clientWidth;
-        const raw = (buttons2.length - 1) * 0.5 + (this.rtl ? -1 : 1) * (local - x) / (a * this.pitch);
+        const sign = this.rtl ? -1 : 1;
+        let raw = (buttons2.length - 1) * 0.5 + sign * (local - x) / (a * this.pitch);
+        if (this.pointer !== void 0) {
+          const dx = e.clientX - this.startX;
+          if (Math.abs(dx) <= 3) return this.startIndex;
+          const travel = dx - Math.sign(dx) * 3;
+          const offset = sign * travel * host.clientWidth / (r.width * a * this.pitch);
+          const t = Math.min(1, 2 * Math.abs(offset));
+          const origin = this.startIndex + offset;
+          raw = origin + (raw - origin) * t * t * (3 - 2 * t);
+        }
         const goal = clamp(raw, 0, buttons2.length - 1);
         if ((this.segment || this.bar) && elastic && !this.motion.matches) {
           const extra = Math.min(0.25, (this.bar ? 5.5 : 10) / Math.max(1, this.pitch));
@@ -7097,15 +7998,20 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         "pointerdown",
         (e) => {
           if (e.button !== 0 || !e.isPrimary || this.pointer !== void 0) return;
-          if (disabled(buttons2[Math.round(nearest(e))])) return;
+          const hit = buttons2.indexOf(e.target.closest("button"));
+          const index = this.anchorIndex?.(e) ?? (hit < 0 ? Math.round(nearest(e)) : hit);
+          if (disabled(buttons2[index])) return;
           host.setPointerCapture(e.pointerId);
           this.pointer = e.pointerId;
           this.flex.pull = [0, 0];
+          this.startX = e.clientX;
           this.startY = e.clientY;
-          this.holdUntil = performance.now() + 76;
-          this.needsLift = true;
-          this.dragTo = nearest(e);
-          this.mark(Math.round(this.dragTo));
+          this.startIndex = index;
+          this.pullY = 0;
+          lift(index);
+          this.dragTo = index;
+          this.mark(index);
+          this.paint();
           this.wake();
         },
         { signal }
@@ -7114,6 +8020,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         "pointermove",
         (e) => {
           if (e.pointerId !== this.pointer) return;
+          if (Math.abs(e.clientX - this.startX) > 3) this.sliding = false;
           this.dragTo = nearest(e, true);
           if (!this.segment) this.flex.move(e);
           if (this.segment) this.pullY = Math.tanh((e.clientY - this.startY) / 72);
@@ -7126,10 +8033,10 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         "pointerup",
         (e) => {
           if (e.pointerId !== this.pointer) return;
-          this.pointer = void 0;
           const next = Math.round(nearest(e));
-          this.select(next);
-          if (activateOnSelect && !disabled(buttons2[next])) buttons2[next].click();
+          this.pointer = void 0;
+          if (next !== this.startIndex) this.sliding = false;
+          activate(next);
         },
         { signal }
       );
@@ -7138,6 +8045,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           return;
         this.pointer = void 0;
         this.holdUntil = 0;
+        this.sliding = false;
         this.needsLift = false;
         this.mark(this.selected);
         this.wake();
@@ -7166,8 +8074,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           while (buttons2[index] && disabled(buttons2[index])) index += step;
           if (!buttons2[index]) return;
           buttons2[index].focus();
-          this.select(index);
-          if (activateOnSelect) buttons2[index].click();
+          lift(index);
+          activate(index);
         },
         { signal }
       );
@@ -7207,8 +8115,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const css = getComputedStyle(this.host);
       const w = pressLength(clientWidth, parseFloat(css.width));
       const h = pressLength(clientHeight, parseFloat(css.height));
-      const segment = this.host.classList.contains("lg-segment");
-      this.segment = segment;
+      const { segment } = this;
       const u = h / selectorGeometry.bar;
       this.rtl = css.direction === "rtl";
       this.slot = w / this.buttons.length;
@@ -7226,26 +8133,42 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const segmentUnit = h / 32;
       this.segmentUnit = segmentUnit;
       this.h = segment ? 48 * segmentUnit : this.bar ? 221 / 3 * unit : selectorGeometry.held * u;
-      this.w = Math.round(
-        this.slot + (segment ? Math.min(24 * segmentUnit, this.slot * 0.48) : this.bar ? Math.min(28 * unit, this.slot * 0.34) : selectorGeometry.extra * u)
-      );
+      this.w = segment ? Math.round(this.slot + Math.min(24 * segmentUnit, this.slot * 0.48)) : this.flex.heldWidth(this.h, (this.buttons.length - 1) * this.pitch);
       this.restW = segment ? Math.max(1, this.slot - 4 * segmentUnit) : caps.width;
       this.restH = segment ? Math.max(1, h - 4 * segmentUnit) : caps.height;
       this.backdrop.pane.style.background = "transparent";
       this.rim.dataset.glassRim = "";
-      const mask = dropletLens(
-        this.backdrop,
+      const mapKey = [
+        segment,
         this.w,
         this.h,
-        segment ? "segment" : "tab",
-        segment ? segmentUnit : u
-      );
+        this.restW,
+        this.restH,
+        h,
+        this.flex.heldHeight,
+        devicePixelRatio
+      ].join("/");
+      if (this.mapKey !== mapKey) {
+        this.refract = dropletLens(
+          this.backdrop,
+          this.lens,
+          this.rim,
+          segment ? "segment" : "tab",
+          this.w,
+          this.h,
+          this.restW,
+          this.restH,
+          segment ? segmentUnit : u,
+          segment ? h : this.flex.heldHeight,
+          h
+        );
+        this.mapKey = mapKey;
+      }
       for (const el of [this.lens, this.rim]) {
         el.style.width = this.w + "px";
         el.style.height = this.h + "px";
       }
       this.rim.style.background = !segment && this.media.matches ? 'url("' + white4x + '") center/cover' : "white";
-      this.rim.style.maskImage = 'url("' + mask + '")';
       this.inset.style.width = this.restW + "px";
       this.inset.style.height = this.restH + "px";
       this.paint();
@@ -7258,28 +8181,34 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.needsLift || this.pressure.x || this.pressure.v
       );
       const p = clamp(this.pressure.x, 0, 1);
+      const coverage = p * smooth(0.16, 0.45, p);
       const half = this.flex.size.width * 0.5;
       const relative = (this.position.x + 0.5 - this.buttons.length / 2) * this.pitch * (this.rtl ? -1 : 1);
-      const [offset, shift] = this.segment ? [relative, 0] : this.flex.paint(p, relative);
+      const [offset, shift] = this.flex.paint(p, relative);
       const x = half + offset;
-      const stretch = this.motion.matches ? 0 : this.droplet.strain * p;
+      const stretch = this.motion.matches ? 0 : this.droplet.strain;
       const dy = this.segment ? this.vertical.x * p : 0;
-      const sx = (1 + 0.82 * stretch - 0.077 * Math.abs(dy)) * (1 - (1 - p) * (1 - this.restW / this.w));
-      const sy = (1 - stretch + 0.16 * Math.abs(dy)) * (1 - (1 - p) * (1 - this.restH / this.h));
-      this.inset.style.transform = "translate(" + (x - this.restW / 2) + "px,-50%)";
-      this.inset.style.opacity = this.segment ? clamp(1 - 1.3 * p, 0, 1) : 1 - p;
-      this.lens.style.transform = this.rim.style.transform = "translate(" + (x - this.w / 2) + "px,calc(-50% + " + (dy * 4 + shift) + "px)) scale(" + sx + "," + sy + ")";
-      this.lens.style.opacity = p > 0 ? 1 : 0;
-      this.backdrop.pane.style.opacity = p;
-      this.lens.style.boxShadow = "0 4px 12px rgb(5 5 17 / " + 0.19 * p + ")";
-      this.backdrop.gain(p);
-      this.rim.style.opacity = p * (this.segment ? 0.51 : this.media.matches ? this.peak / 4 : 1);
-      this.light.paint(this.segment ? 0 : 0.055 * p, false, 1);
+      const wide = 1 + 0.82 * stretch - 0.077 * Math.abs(dy);
+      const tall = 1 - stretch + 0.16 * Math.abs(dy);
+      const sx = wide * (1 - (1 - p) * (1 - this.restW / this.w));
+      const sy = tall * (1 - (1 - p) * (1 - this.restH / this.h));
+      const y = "px,calc(-50% + " + (dy * 4 + shift) + "px))";
+      this.inset.style.transform = "translate(" + (x - this.restW / 2) + y + (wide === 1 && tall === 1 ? "" : " scale(" + wide + "," + tall + ")");
+      this.inset.style.opacity = this.segment ? clamp(1 - 1.3 * coverage, 0, 1) : 1 - coverage;
+      this.lens.style.transform = this.rim.style.transform = "translate(" + (x - this.w / 2) + y + " scale(" + sx + "," + sy + ")";
+      this.lens.style.opacity = coverage > 0 ? 1 : 0;
+      this.backdrop.pane.style.opacity = coverage;
+      this.lens.style.boxShadow = "0 4px 12px rgb(5 5 17 / " + 0.19 * coverage + ")";
+      const gap = (this.buttons.length - 1) * this.pitch / 2 - Math.abs(relative);
+      this.refract(p, gap, this.flex.size.height * (this.flex.scaleY ?? 1) / (this.h * sy));
+      this.rim.style.opacity = coverage * (this.segment ? 0.51 : this.media.matches ? this.peak / 4 : 1);
+      this.light?.paint(0.055 * coverage, false, 1);
       this.onPaint?.(x, p);
+      this.flex.paintInk(coverage, sx, sy, offset, dy * 4);
     }
     wake() {
       if (this.dead) return;
-      if (this.motion.matches) {
+      if (!this.w || this.motion.matches) {
         cancelAnimationFrame(this.frame);
         this.frame = 0;
         this.vertical.reset(0);
@@ -7288,20 +8217,24 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.position.reset(this.pointer === void 0 ? this.selected : this.dragTo);
         this.pressure.reset(this.pointer === void 0 ? 0 : 1);
         this.needsLift = false;
+        this.sliding = false;
         this.holdUntil = 0;
         this.paint();
         return;
       }
       if (!this.frame) {
-        this.time = performance.now();
-        this.frame = requestAnimationFrame((t) => this.tick(t));
+        this.time = this.clock.now();
+        this.frame = this.clock.frame((t) => this.tick(t));
       }
     }
     tick(t) {
       this.frame = 0;
-      const dt = Math.max(0, t - this.time) / 1e3 * clamp(this.rate, 0.1, 2);
+      const elapsed = Math.max(0, t - this.time) / 1e3 * clamp(this.rate, 0.1, 2);
+      const sliding = this.sliding;
+      const dt = sliding ? Math.min(elapsed, 1 / 30) : elapsed;
       this.time = t;
-      const held = this.pointer !== void 0 || t < this.holdUntil || !!this.needsLift;
+      const tracking = this.pointer !== void 0 || sliding;
+      const held = tracking || t < this.holdUntil || !!this.needsLift;
       const goal = this.pointer !== void 0 ? this.dragTo : this.selected;
       const flexing = !this.segment && this.flex.step(held, dt);
       if (this.pointer === void 0) this.pullY = 0;
@@ -7309,18 +8242,25 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (this.segment) this.vertical.step(pull, dt, held ? 42 : 22, 0.83);
       this.pressure.step(
         +held,
-        dt,
+        dt / liftTimeScale,
         this.segment ? held ? 47 : 38 : held ? 102 : 18,
         this.segment ? 0.82 : 1
       );
       if (this.pressure.x > 0.9) this.needsLift = false;
       const previous = this.position.x;
-      this.position.step(goal, dt, held ? 51 : 25, held ? 0.9 : 0.73);
-      const dx = (this.position.x - previous) * (this.slot || 0) * (this.rtl ? -1 : 1);
-      this.droplet.move(this.segment ? dx / this.segmentUnit : dx, dt, this.pointer !== void 0);
+      if (sliding) {
+        this.position.step(goal, dt, 30, 0.91);
+        if (Math.abs(this.position.x - goal) < 3e-3 && Math.abs(this.position.v) < 0.45) {
+          this.position.reset(goal);
+          this.sliding = false;
+        }
+      } else this.position.step(goal, dt, held ? 51 : 25, held ? 0.9 : 0.73);
+      const pitch = this.slot / (this.segment ? this.segmentUnit : 1);
+      const dx = (this.position.x - previous) * pitch * (this.rtl ? -1 : 1);
+      this.droplet.move(tracking ? dx : dx * clamp(this.pressure.x, 0, 1), dt, tracking);
       this.paint();
       if (flexing || this.droplet.moving || this.position.x !== goal || this.position.v || this.segment && (this.vertical.v || this.vertical.x !== pull) || this.pressure.x !== +held || this.pressure.v || held && this.pointer === void 0)
-        this.frame = requestAnimationFrame((now) => this.tick(now));
+        this.frame = this.clock.frame((now) => this.tick(now));
     }
     destroy() {
       if (this.dead) return;
@@ -7424,15 +8364,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
   };
 
   // src/tab-bar.js
-  function glyph(path) {
-    const ns2 = "http://www.w3.org/2000/svg", svg2 = document.createElementNS(ns2, "svg");
-    svg2.setAttribute("viewBox", "0 0 24 24");
-    svg2.setAttribute("aria-hidden", "true");
-    const shape = document.createElementNS(ns2, "path");
-    shape.setAttribute("d", path);
-    svg2.append(shape);
-    return svg2;
-  }
   var surface = {
     interactive: false,
     variant: "regular",
@@ -7575,7 +8506,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       icon.append(glyph("M16 16l5 5M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"));
       icon.setAttribute("aria-label", "搜索");
       icon.setAttribute("aria-expanded", "false");
-      done.append(glyph("M5 5l14 14M5 19 19 5"));
+      done.append(glyph(symbols.close));
       done.setAttribute("aria-label", "关闭搜索");
       input.before(wrap2);
       searchContent(wrap2, icon, input);
@@ -7721,16 +8652,16 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         return;
       }
       if (this.raf) return;
-      let time = performance.now();
+      let time = this.clock.now();
       const tick = (t) => {
         const dt = clamp((t - time) / 1e3, 0, 0.065);
         time = t;
         const a = this.fold.step(+this.compact, dt, 24, 0.85);
         const b = this.searchLevel.step(+this.searching, dt, 23, 0.86);
         this.paint();
-        this.raf = a !== +this.compact || b !== +this.searching || this.fold.v || this.searchLevel.v ? requestAnimationFrame(tick) : 0;
+        this.raf = a !== +this.compact || b !== +this.searching || this.fold.v || this.searchLevel.v ? this.clock.frame(tick) : 0;
       };
-      this.raf = requestAnimationFrame(tick);
+      this.raf = this.clock.frame(tick);
     }
     destroy() {
       if (this.dead) return;
@@ -7742,11 +8673,26 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
   };
 
   // src/edge.js
+  function validateGradient(blur, dim) {
+    if (blur != null && (!Number.isFinite(blur) || blur < 0))
+      throw RangeError("Expected a non-negative blur radius in CSS pixels");
+    if (dim != null && (!Number.isFinite(dim) || dim < 0 || dim > 1))
+      throw RangeError("Expected a dimming amount between 0 and 1");
+  }
   var GlassScrollEdge = class extends Enhancement {
-    constructor(host, { scrollTarget, side = "top", style = "soft", distance = 42, adaptive = true } = {}) {
+    constructor(host, {
+      scrollTarget,
+      side = "top",
+      style = host.dataset.lgEdge || "soft",
+      distance = 42,
+      adaptive = false,
+      blur,
+      dim
+    } = {}) {
       super(host);
       if (!["top", "bottom"].includes(side)) throw TypeError("Invalid scroll edge");
-      if (!["soft", "hard"].includes(style)) throw TypeError("Invalid edge style");
+      if (!["soft", "hard", "gradient"].includes(style)) throw TypeError("Invalid edge style");
+      validateGradient(blur, dim);
       if (!Number.isFinite(distance) || distance <= 0) throw RangeError("Invalid edge distance");
       const root = host.getRootNode();
       const scroll = this.scroll = scrollTarget || host.dataset.lgScroll && root.getElementById?.(host.dataset.lgScroll) || host.closest("[data-lg-scroll-root]") || document.scrollingElement;
@@ -7787,17 +8733,49 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         if (!this.environment || !veil.dataset.tone) veil.dataset.tone = tone;
         this.environment?.refresh();
       });
-      this.paint();
+      if (style === "gradient") this.setGradient({ blur, dim });
+      else this.paint();
+    }
+    // Only the decoration changes. Keep the scroll source and its listeners.
+    setGradient({ blur, dim } = {}) {
+      if (this.dead) return;
+      validateGradient(blur, dim);
+      const veil = this.veil;
+      if (veil.dataset.style !== "gradient") {
+        veil.dataset.style = "gradient";
+        veil.style.removeProperty("opacity");
+      }
+      if (blur != null) {
+        this.blur = blur;
+        veil.style.setProperty("--lg-edge-blur", blur + "px");
+      }
+      if (dim != null) {
+        this.dim = dim;
+        veil.style.setProperty("--lg-edge-dim", String(dim));
+      }
+      if (this.blur === 0) {
+        if (veil.childElementCount) veil.replaceChildren();
+      } else if (!veil.childElementCount) {
+        veil.append(element("span"), element("span"), element("span"));
+      }
+      if (this.progress == null) this.paint();
+      else this.render(this.progress);
     }
     paint() {
       if (this.dead) return;
       const el = this.scroll;
-      const distance = this.side === "top" ? el.scrollTop : el.scrollHeight - el.clientHeight - el.scrollTop;
+      const distance = this.previewDistance ?? (this.side === "top" ? el.scrollTop : el.scrollHeight - el.clientHeight - el.scrollTop);
       const progress = clamp(distance / this.distance, 0, 1);
       if (progress === this.progress) return;
       this.progress = progress;
-      this.veil.hidden = !progress;
-      this.veil.style.opacity = progress * progress * (3 - 2 * progress);
+      this.render(progress);
+    }
+    render(progress) {
+      this.veil.hidden = !progress || this.blur === 0 && this.dim === 0;
+      const alpha = progress * progress * (3 - 2 * progress);
+      if (this.veil.dataset.style === "gradient")
+        this.veil.style.setProperty("--lg-edge-progress", String(alpha));
+      else this.veil.style.opacity = alpha;
     }
     refresh() {
       this.paint();
@@ -7811,6 +8789,19 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       super.destroy();
     }
   };
+  function headerEdge(owner, header, port, options) {
+    const enabled = options ?? owner.host.dataset.lgEdge === "gradient";
+    if (!header || !enabled) return;
+    const edge = new GlassScrollEdge(header, {
+      ...typeof options === "object" ? options : {},
+      side: "top",
+      style: "gradient",
+      scrollTarget: port,
+      adaptive: false
+    });
+    owner.undo.push(() => edge.destroy());
+    return edge;
+  }
 
   // src/photos.js
   function contained(width, height, iw, ih) {
@@ -7841,21 +8832,15 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
   var lerp2 = (a, b, t) => a + (b - a) * t;
   var reset = () => ({ x: 0, y: 0, zoom: 1 });
   var paths = {
-    close: "M5 5l14 14M5 19 19 5",
-    previous: "M15.5 4 7.5 12l8 8",
-    next: "M8.5 4l8 8-8 8",
+    close: symbols.close,
+    previous: symbols.back,
+    next: symbols.forward,
     zoom: "M16 16l5 5M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0 M7.5 10.5h6M10.5 7.5v6"
   };
   function command(kind, label) {
     const node = action("", "lg-photo-" + kind);
     node.setAttribute("aria-label", label);
-    const ns2 = "http://www.w3.org/2000/svg";
-    const svg2 = document.createElementNS(ns2, "svg"), path = document.createElementNS(ns2, "path");
-    svg2.setAttribute("viewBox", "0 0 24 24");
-    svg2.setAttribute("aria-hidden", "true");
-    path.setAttribute("d", paths[kind]);
-    svg2.append(path);
-    node.append(svg2);
+    node.append(glyph(paths[kind]));
     return node;
   }
   var GlassPhotoViewer = class extends Enhancement {
@@ -7889,7 +8874,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       dialog.append(curtain, stage, tools);
       const root = host.getRootNode();
       (root instanceof ShadowRoot ? root : document.body).append(dialog);
-      this.undo.push(() => dialog.remove());
+      this.undo.push(() => dialog.remove(), this.clock.attach(dialog));
       this.on(host, "click", (e) => {
         const trigger = e.target.closest("[data-lg-photo]");
         if (e.defaultPrevented || !trigger || !host.contains(trigger) || trigger.matches(":disabled,[aria-disabled=true]"))
@@ -8043,7 +9028,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         return;
       }
       const spring = new Spring();
-      let last = performance.now();
+      let last = this.clock.now();
       this.transition = spring;
       draw(0);
       const tick = (t) => {
@@ -8053,9 +9038,9 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         if (p === 1 && !spring.v) {
           this.stop();
           end();
-        } else this.frameId = requestAnimationFrame(tick);
+        } else this.frameId = this.clock.frame(tick);
       };
-      this.frameId = requestAnimationFrame(tick);
+      this.frameId = this.clock.frame(tick);
     }
     travel(opening, launch = null) {
       const { source, dialog } = this;
@@ -8354,6 +9339,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     if (!(image instanceof HTMLImageElement || image instanceof HTMLCanvasElement) || !(target instanceof HTMLElement))
       throw TypeError("Use an image or canvas and a target element");
     active2.get(target)?.cancel();
+    const clock = clockFor(image);
     const motion = reduceMotion();
     if (motion.matches || !target.isConnected || !container?.isConnected) return null;
     const source = bounds2(from);
@@ -8445,7 +9431,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       return done;
     };
     paint(source, 0);
-    let last = performance.now();
+    let last = clock.now();
     function tick(now) {
       if (!target.isConnected || !stage.isConnected || src !== target.getAttribute("src")) return cancel();
       const to = destination();
@@ -8453,10 +9439,10 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const done = paint(to, clamp((now - last) / 1e3, 0, 0.064));
       last = now;
       if (done && !pending3()) stop(true);
-      else raf = requestAnimationFrame(tick);
+      else raf = clock.frame(tick);
     }
-    timer = setTimeout(cancel, 900);
-    raf = requestAnimationFrame(tick);
+    timer = setTimeout(cancel, 900 / clock.rate);
+    raf = clock.frame(tick);
     return handle;
   }
 
@@ -8513,13 +9499,14 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.tint = new SwitchTint(input.checked);
         this.pulse = element("span", "lg-switch-pulse");
         this.track.append(this.pulse);
-      }
+      } else this.pull = new SliderPull();
       this.position = new Spring(this.fraction());
       this.target = this.position.x;
       this.down = false;
       this.travelling = false;
       this.on(input, "input", (event) => {
-        if (isSwitch && event.isTrusted && !this.down && this.fraction() !== this.target) {
+        const jump = isSwitch ? !this.down : this.point && !this.point.moved;
+        if (jump && event.isTrusted && this.fraction() !== (isSwitch ? this.target : this.position.x)) {
           this.travelling = true;
           this.needsLift = true;
         }
@@ -8532,18 +9519,27 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         if (e.button !== 0 || !e.isPrimary || input.matches(":disabled") || e.defaultPrevented) return;
         input.setPointerCapture(e.pointerId);
         this.down = true;
-        this.travelling = false;
+        if (isSwitch) this.travelling = false;
         this.ignoreClick = false;
-        this.holdUntil = performance.now() + 96;
+        this.holdUntil = this.clock.now() + 96;
         this.needsLift = true;
         this.point = { id: e.pointerId, x: e.clientX, initial: this.fraction(), moved: false };
+        this.pull?.start(e.clientX, this.shell, this.distance, this.point.initial, this.direction);
         this.wake();
       });
       this.on(input, "pointermove", (e) => {
         const point = this.point;
-        if (!isSwitch || e.pointerId !== point?.id) return;
+        if (e.pointerId !== point?.id) return;
         const dx = e.clientX - point.x;
         if (Math.abs(dx) > 4) point.moved = true;
+        if (!isSwitch) {
+          if (point.moved) this.travelling = false;
+          if (!this.motion.matches) {
+            this.pull.move(e.clientX);
+            if (this.pull.target || this.pull.animation) this.wake();
+          }
+          return;
+        }
         if (point.moved) {
           this.target = clamp(point.initial + dx / (this.distance || 24) * this.direction, 0, 1);
           this.tint.preview(this.target);
@@ -8556,6 +9552,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.down = false;
         this.point = null;
         if (e.type !== "pointerup") {
+          this.travelling = false;
           this.needsLift = false;
           this.holdUntil = 0;
         }
@@ -8599,8 +9596,9 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           "Home",
           "End"
         ].includes(e.key)) {
+          if (!isSwitch) this.travelling = false;
           this.needsLift = true;
-          this.holdUntil = performance.now() + 96;
+          this.holdUntil = this.clock.now() + 96;
           this.down = true;
           this.wake();
         }
@@ -8639,12 +9637,31 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.unit = scaleOf(this.shell);
       const width = pressLength(this.shell.clientWidth, parseFloat(getComputedStyle(this.shell).width));
       this.distance = Math.max(0, width - (this.isSwitch ? 42 : 36) * this.unit);
+      if (!this.isSwitch) {
+        this.cap = Math.max(0, (w - h) / 2);
+        this.shell.style.setProperty("--lg-range-cap", this.cap + "px");
+        this.track.style.direction = this.direction < 0 ? "rtl" : "ltr";
+      }
+      this.enclosedWidth = style.getPropertyValue("--lg-contain-thumb").trim() === "1" ? w : 0;
       this.restSize = 36 * this.unit / w;
       this.restY = 24 * this.unit / h;
-      const mask = dropletLens(this.lens, w, h, this.isSwitch ? "switch" : "slider", this.unit);
-      this.staticFilter = this.lens.pane.style.backdropFilter;
+      const mapKey = [w, h, this.unit, devicePixelRatio].join("/");
+      if (this.mapKey !== mapKey) {
+        this.refract = dropletLens(
+          this.lens,
+          this.thumb,
+          this.rim,
+          this.isSwitch ? "switch" : "slider",
+          w,
+          h,
+          36 * this.unit,
+          24 * this.unit,
+          this.unit
+        );
+        this.staticFilter = this.lens.pane.style.backdropFilter;
+        this.mapKey = mapKey;
+      }
       this.rim.style.background = this.isSwitch && this.media.matches ? 'url("' + white4x + '") center/cover' : "white";
-      this.rim.style.maskImage = 'url("' + mask + '")';
       this.paint();
     }
     paint() {
@@ -8652,16 +9669,17 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       liftLayer(this.shell, this.down, this.travelling || this.needsLift || this.lift.x || this.lift.v);
       const p = clamp(this.lift.x, 0, 1);
       const stretch = this.motion.matches ? 0 : this.droplet.strain * p;
-      const x = (this.position.x - 0.5) * this.distance * this.direction;
       const size = this.restSize;
       const sx = (size + (1 - size) * this.lift.x) * (1 + 0.93 * stretch);
+      const span = Math.max(0, this.distance - this.enclosedWidth * (sx - size));
+      const x = (this.position.x - 0.5) * span * this.direction;
       const restY = this.restY;
       const sy = (restY + (1 - restY) * this.lift.x) * (1 - stretch);
       this.thumb.style.transform = "translate(calc(-50% + " + x + "px),-50%) scale(" + sx + "," + sy + ")";
       this.thumb.style.boxShadow = "0 " + (2 + 4 * p) + "px " + (8 + 8 * p) + "px rgb(19 26 65 / " + (0.22 - 0.065 * p) + ")";
       this.solid.style.opacity = 1 - p;
       this.rim.style.opacity = p * (this.isSwitch ? this.media.matches ? 0.55 : 0.95 : 0.24);
-      this.lens.gain(p);
+      this.refract(p);
       const blur = 2.65 * Math.sin(Math.PI * p);
       this.lens.pane.style.backdropFilter = blur > 0.05 ? "blur(" + blur.toFixed(2) + "px) " + this.staticFilter : this.staticFilter;
       this.lens.pane.style.background = "linear-gradient(160deg,#17273e0f,transparent 48%,#ffffff0b 68%,#ffffff38)";
@@ -8674,7 +9692,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (this.isSwitch) {
         this.fill.style.opacity = clamp(this.tint.x, 0, 1);
         this.pulse.style.opacity = 0.21 * this.tint.pulse;
-      } else this.fill.style.width = 100 * clamp(this.position.x, 0, 1) + "%";
+      } else this.fill.style.width = 100 * sliderFill(this.position.x, this.distance, this.cap) + "%";
     }
     wake() {
       if (this.dead) return;
@@ -8687,13 +9705,14 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.lift.reset(+this.down);
         this.position.reset(this.target);
         this.droplet.reset();
+        this.pull?.clear();
         this.tint?.reset(this.tint.target);
         this.paint();
         return;
       }
       if (this.raf) return;
-      this.time = performance.now();
-      this.raf = requestAnimationFrame((t) => this.tick(t));
+      this.time = this.clock.now();
+      this.raf = this.clock.frame((t) => this.tick(t));
     }
     tick(t) {
       this.raf = 0;
@@ -8701,16 +9720,17 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const delta = this.travelling ? Math.min(elapsed, 1 / 30) : elapsed;
       this.time = t;
       const pressing = this.down || this.travelling || t < this.holdUntil || this.needsLift;
-      this.lift.step(+!!pressing, delta, pressing ? 65 : 25, pressing ? 0.72 : 0.67);
+      this.lift.step(+!!pressing, delta / liftTimeScale, pressing ? 65 : 25, pressing ? 0.72 : 0.67);
       if (this.lift.x > 0.92) this.needsLift = false;
       const previous = this.position.x;
       if (this.travelling) {
-        if (this.lift.x >= 0.95) {
-          this.position.step(this.target, delta, 38, 0.9);
-          if (Math.abs(this.target - this.position.x) < 3e-3 && Math.abs(this.position.v) < 0.6) {
-            this.position.reset(this.target);
+        this.position.step(this.target, delta, this.isSwitch ? 38 : 23, 0.9);
+        if (Math.abs(this.target - this.position.x) < 3e-3 && Math.abs(this.position.v) < 0.6) {
+          this.position.reset(this.target);
+          this.travelling = false;
+          if (this.isSwitch) {
             this.lift.reset(1);
-            this.travelling = false;
+            this.holdUntil = t + 100;
           }
         }
       } else {
@@ -8719,15 +9739,17 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       const travel = this.isSwitch ? 86 : (this.distance || 0) / (this.unit || 1);
       const dx = (this.position.x - previous) * travel * (this.direction || 1);
       this.droplet.move(dx, delta, this.down || this.travelling);
+      const pulling = this.pull?.step(!!this.point, delta);
       this.tint?.advance(delta);
       this.paint();
-      if (this.tint?.moving || this.droplet.moving || this.lift.x !== +this.down || this.position.x !== this.target || this.lift.v || this.position.v || pressing && !this.down)
-        this.raf = requestAnimationFrame((now) => this.tick(now));
+      if (pulling || this.tint?.moving || this.droplet.moving || this.lift.x !== +this.down || this.position.x !== this.target || this.lift.v || this.position.v || pressing && !this.down)
+        this.raf = this.clock.frame((now) => this.tick(now));
     }
     destroy() {
       if (this.dead) return;
       cancelAnimationFrame(this.raf);
       clearTimeout(this.ignoreTimer);
+      this.pull?.clear();
       this.observer.disconnect();
       super.destroy();
     }
@@ -8786,12 +9808,14 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
   };
   var GlassSegment = class extends GlassTabs {
     constructor(host, options = {}) {
-      const existing = host.classList.contains("lg-segment");
-      super(host, { glass: false, ...options });
-      if (!existing) {
-        this.restore.push(addClass(host, "lg-segment"));
-        this.refresh();
+      const restore = host.classList.contains("lg-segment") ? null : addClass(host, "lg-segment");
+      try {
+        super(host, { glass: false, ...options });
+      } catch (error) {
+        restore?.();
+        throw error;
       }
+      if (restore) this.restore.push(restore);
     }
   };
   var GlassPicker = class extends Enhancement {
@@ -8823,8 +9847,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
             return !select.multiple;
           }
         },
-        // A text trigger shares the compact menu trajectory without the
-        // ellipsis icon's text magnification or detached return lobe.
+        // Keep the compact menu's glass transition and the form's natural type size.
         { width: 220, reveal: true }
       );
       this.on(select, "change", () => this.refresh());
@@ -8975,6 +9998,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         "--lg-panel-field",
         "--lg-panel-shape",
         "--lg-panel-span",
+        "--lg-panel-radius",
         "--lg-panel-mask",
         "--lg-panel-light",
         "--lg-panel-scroll"
@@ -9016,7 +10040,9 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.field.resize(w, h);
       if (this.key === key) return;
       this.key = key;
-      const { span, power } = cssContour(w, h, Math.min(36 * scale, w / 7, h / 3));
+      const radius = Math.min(36 * scale, w / 7, h / 3);
+      const { span, power } = cssContour(w, h, radius);
+      this.set("--lg-panel-radius", radius + "px");
       this.set("--lg-panel-span", span + "px");
       this.set("--lg-panel-shape", power === 2 ? "round" : "superellipse(" + Math.log2(power) + ")");
       const ratio = Math.min(
@@ -9026,7 +10052,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       );
       const unit = this.sheet ? scale : 1;
       const maps = makeMaps(w, h, span, Math.min(24 * unit, h / 4), ratio, false, power, false, {
-        dark,
+        neutralRim: true,
         pull: dark && this.sheet,
         depth: 16.25 * unit,
         ...rimMetrics(scale)
@@ -9208,7 +10234,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }
       if (this.raf) return;
       this.owner.optics.moving = true;
-      let last = performance.now();
+      let last = this.owner.clock.now();
       const tick = (now) => {
         const dt = clamp((now - last) / 1e3, 0, 0.065);
         last = now;
@@ -9221,11 +10247,11 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           this.down.reset();
           this.raf = 0;
           this.owner.optics.moving = false;
-        } else this.raf = requestAnimationFrame(tick);
+        } else this.raf = this.owner.clock.frame(tick);
         this.paint();
         if (rest) this.owner.optics.refresh();
       };
-      this.raf = requestAnimationFrame(tick);
+      this.raf = this.owner.clock.frame(tick);
     }
   };
 
@@ -9277,7 +10303,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     const frames = alertFrames(open, pose);
     const timing = { duration: alertDuration, fill: open ? "none" : "forwards" };
     if (owner.modal) {
-      owner.veil = owner.host.animate(
+      owner.veil = owner.clock.animate(
+        owner.host,
         frames.map(({ opacity, offset }) => ({ opacity, offset })),
         {
           ...timing,
@@ -9285,7 +10312,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         }
       );
     }
-    owner.animation = owner.host.animate(frames, timing);
+    owner.animation = owner.clock.animate(owner.host, frames, timing);
   }
 
   // src/presentation.js
@@ -9300,7 +10327,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       detent = kind === "sheet" ? "large" : "medium",
       transition = "slide",
       highlightRadius,
-      dragHighlightRadius
+      dragHighlightRadius,
+      edge
     } = {}) {
       super(dialog);
       if (!(dialog instanceof HTMLDialogElement)) throw TypeError("Expected a native dialog");
@@ -9377,11 +10405,13 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }
       this.optics = new PanelOptics(this, { highlightRadius, dragHighlightRadius });
       const port = this.sheet?.content ?? dialog;
+      const heading = this.sheet && port.querySelector(".lg-sheet-header");
+      this.edge = headerEdge(this, heading, port, edge);
       overlayScrollbar(this, port, dialog, () => {
         const radius = parseFloat(getComputedStyle(dialog).borderTopRightRadius) || 0;
         if (port === dialog) return [radius, radius];
         return [
-          Math.max(radius, port.offsetTop),
+          Math.max(radius, port.offsetTop, this.edge ? heading.offsetTop + heading.offsetHeight : 0),
           Math.max(radius, dialog.clientHeight - port.offsetTop - port.offsetHeight)
         ];
       });
@@ -9425,7 +10455,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         }
         if (this.alert) animateAlert(this, true, pose);
         else
-          this.animation = d.animate(
+          this.animation = this.clock.animate(
+            d,
             sheet ? [
               { translate: belowScreen(d) },
               { translate: "0 -1.4%", offset: 0.8 },
@@ -9453,7 +10484,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         opacity: 0.48
       };
       const end = { translate: "0 0", clipPath: "inset(0px 0px round 34px)", opacity: 1 };
-      this.animation = host.animate(opening ? [start, end] : [end, start], {
+      this.animation = this.clock.animate(host, opening ? [start, end] : [end, start], {
         duration: opening ? 375 : 285,
         fill: opening ? "none" : "forwards",
         easing: opening ? "cubic-bezier(.16,.83,.24,1)" : "cubic-bezier(.42,.04,.23,1)"
@@ -9483,7 +10514,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }
       if (this.alert) animateAlert(this, false, pose);
       else
-        this.animation = d.animate(
+        this.animation = this.clock.animate(
+          d,
           this.grip ? [{ translate: from }, { translate: belowScreen(d) }] : [
             { scale: 1, opacity: 1 },
             { scale: 0.91, opacity: 0 }
@@ -9506,186 +10538,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (this.dead) return;
       if (this.host.open) this.close("cancel", true);
       interruptDialog(this);
-      super.destroy();
-    }
-  };
-  var GlassPages = class extends Enhancement {
-    constructor(host, { selected = 0 } = {}) {
-      super(host);
-      this.pages = Array.from(host.children);
-      if (!this.pages.length) throw TypeError("Pages require at least one child");
-      this.initialInert = this.pages.map((p) => p.inert);
-      this.cls(host, "lg-scroll-pages");
-      this.ctrl = element("div", "lg-page-control");
-      this.ctrl.setAttribute("role", "group");
-      this.ctrl.setAttribute("aria-label", "页码");
-      host.after(this.ctrl);
-      bindControlLight(this.ctrl, this.events.signal);
-      this.undo.push(() => this.ctrl.remove());
-      this.pages.forEach((page, i) => {
-        this.undo.push(restoreAttr(page, "inert"));
-        const b = action("");
-        b.setAttribute("aria-label", "第 " + (i + 1) + " 页");
-        this.on(b, "click", () => this.select(i));
-        this.ctrl.append(b);
-      });
-      this.on(this.ctrl, "keydown", (e) => {
-        const dx = getComputedStyle(host).direction === "rtl" ? -1 : 1;
-        const index = {
-          ArrowLeft: this.selected - dx,
-          ArrowRight: this.selected + dx,
-          Home: 0,
-          End: this.pages.length - 1
-        }[e.key];
-        if (index === void 0) return;
-        e.preventDefault();
-        this.select(index);
-        this.ctrl.children[this.selected]?.focus();
-      });
-      this.on(host, "scrollend", () => {
-        if (host.clientWidth) this.mark(Math.round(Math.abs(host.scrollLeft) / host.clientWidth));
-      });
-      this.select(selected, true);
-      this.observer = new ResizeObserver(() => this.select(this.selected, true));
-      this.observer.observe(host);
-    }
-    mark(n) {
-      const index = clamp(n, 0, this.pages.length - 1);
-      const changed = this.selected !== index;
-      this.selected = index;
-      Array.from(this.ctrl.children).forEach((b, i) => {
-        b.setAttribute("aria-pressed", String(i === index));
-        b.tabIndex = i === index ? 0 : -1;
-      });
-      this.pages.forEach((p, i) => {
-        p.inert = i !== index || this.initialInert[i];
-      });
-      if (changed) emit(this.host, "glasspage", { index });
-    }
-    select(n, immediate = false) {
-      this.mark(n);
-      const direction = getComputedStyle(this.host).direction === "rtl" ? -1 : 1;
-      this.host.scrollTo({
-        left: this.selected * this.host.clientWidth * direction,
-        behavior: immediate || reduceMotion().matches ? "instant" : "smooth"
-      });
-    }
-    destroy() {
-      this.observer.disconnect();
-      super.destroy();
-    }
-  };
-  var GlassRefresh = class extends Enhancement {
-    constructor(host, load) {
-      super(host);
-      this.load = load;
-      const label = this.indicator = element("div", "lg-refresh");
-      label.setAttribute("role", "status");
-      host.prepend(label);
-      this.undo.push(() => label.remove());
-      const start = (y) => {
-        if (!this.busy && host.scrollTop <= 0) this.y = y;
-      };
-      const move = (y, event) => {
-        if (this.y === void 0) return;
-        const delta = y - this.y;
-        if (delta < 0) {
-          this.y = void 0;
-          this.reset();
-          return;
-        }
-        if (event.cancelable) event.preventDefault();
-        this.distance = 80 * Math.tanh(delta / 120);
-        label.style.height = this.distance + "px";
-        label.textContent = this.distance > 48 ? "松开刷新" : "下拉刷新";
-      };
-      const end = () => {
-        if (this.y === void 0) return;
-        this.y = void 0;
-        if (this.distance > 48) this.run();
-        else this.reset();
-      };
-      const cancel = () => {
-        this.y = void 0;
-        if (!this.busy) this.reset();
-      };
-      this.on(
-        host,
-        "touchstart",
-        (e) => {
-          if (e.touches.length === 1) start(e.touches[0].clientY);
-          else cancel();
-        },
-        { passive: true }
-      );
-      this.on(
-        host,
-        "touchmove",
-        (e) => {
-          if (e.touches.length === 1) move(e.touches[0].clientY, e);
-        },
-        { passive: false }
-      );
-      this.on(host, "touchend", end);
-      this.on(host, "touchcancel", cancel);
-      this.on(host, "pointerdown", (e) => {
-        if (e.pointerType === "mouse" && e.button === 0 && !e.target.closest("button,input,a"))
-          start(e.clientY);
-      });
-      this.on(window, "pointermove", (e) => {
-        if (e.pointerType === "mouse" && this.y !== void 0) move(e.clientY, e);
-      });
-      this.on(window, "pointerup", (e) => {
-        if (e.pointerType === "mouse") end();
-      });
-      this.on(window, "blur", cancel);
-    }
-    reset() {
-      this.distance = 0;
-      this.indicator.style.height = "0px";
-      this.indicator.textContent = "";
-    }
-    async run() {
-      if (this.dead || this.busy) return;
-      this.busy = true;
-      this.indicator.textContent = "正在刷新…";
-      this.indicator.style.height = "42px";
-      try {
-        await this.load(this.events.signal);
-        if (!this.dead) emit(this.host, "glassrefresh", {});
-      } catch (error) {
-        if (!this.dead) emit(this.host, "glasserror", { error });
-      } finally {
-        this.busy = false;
-        this.reset();
-      }
-    }
-  };
-  var GlassNotice = class extends Enhancement {
-    constructor(host) {
-      super(host);
-      this.attr(host, "role", "status");
-      this.cls(host, "lg-banner");
-      bindControlLight(host, this.events.signal);
-      this.attr(host, "hidden", "");
-      this.on(host, "click", (e) => {
-        if (e.target.closest("[data-lg-dismiss]")) this.hide();
-      });
-    }
-    show(message, delay = 3500) {
-      if (this.dead) return;
-      const text = this.host.querySelector("[data-lg-message]") || this.host;
-      if (message !== void 0) text.textContent = message;
-      this.host.hidden = false;
-      clearTimeout(this.timer);
-      if (delay > 0) this.timer = setTimeout(() => this.hide(), delay);
-    }
-    hide() {
-      clearTimeout(this.timer);
-      this.host.hidden = true;
-    }
-    destroy() {
-      clearTimeout(this.timer);
       super.destroy();
     }
   };
@@ -9762,12 +10614,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.on(now, "click", () => this.choose(isoDate(today())));
       footer.append(reset2, now);
       panel.append(header, week, this.days, footer);
-      this.menu = new GlassMenu(
-        this.button,
-        panel,
-        { ...options, mode: "popover" },
-        { width: 348, reveal: true }
-      );
+      this.menu = new GlassMenu(this.button, panel, { ...options, mode: "popover" }, { width: 348 });
       this.on(this.button, "glassbeforeopen", () => this.refresh());
       this.on(this.days, "click", (e) => {
         const button = e.target.closest("button");
@@ -9911,6 +10758,12 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
   // src/color-well.js
   var colors = colorGrid();
   var names = ["红色", "绿色", "蓝色", "不透明度"];
+  function iconButton(name, label, d) {
+    const button = action("", "lg-color-" + name);
+    button.setAttribute("aria-label", label);
+    if (d) button.append(glyph(d));
+    return button;
+  }
   var swatch = (hex) => {
     const b = action("", "lg-color-tile");
     b.value = hex;
@@ -9919,7 +10772,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     return b;
   };
   var GlassColorWell = class extends Enhancement {
-    constructor(input, { opacity, eyedropper = true, ...options } = {}) {
+    constructor(input, { opacity, eyedropper = true, edge, ...options } = {}) {
       super(input);
       if (!input.matches("input[type=color]") || !parseHex(input.value) || input.hasAttribute("alpha") || input.getAttribute("colorspace") === "display-p3")
         throw TypeError("Use a six-digit sRGB color input");
@@ -9945,25 +10798,17 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.sliders = [];
       this.entries = [];
       const bar = element("div", "lg-color-heading");
-      const done = action("✓", "lg-color-done");
-      done.setAttribute("aria-label", "完成");
+      const done = iconButton("done", "完成");
       done.dataset.lgDismiss = "";
-      const drop = action("", "lg-color-drop");
-      drop.setAttribute("aria-label", "吸取屏幕颜色");
+      done.dataset.primary = "";
+      const drop = iconButton(
+        "drop",
+        "吸取屏幕颜色",
+        "M13 7 17 3Q19 1 21 3Q23 5 21 7L17 11ZM11 6 18 13M13 8 4 17 3 21 7 20 16 11"
+      );
       drop.disabled = !eyedropper || !window.EyeDropper || !window.isSecureContext;
       if (drop.disabled) drop.style.visibility = "hidden";
-      else {
-        const svg2 = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        svg2.setAttribute("viewBox", "0 0 24 24");
-        const path = document.createElementNS(svg2.namespaceURI, "path");
-        path.setAttribute(
-          "d",
-          "M13 7 17 3Q19 1 21 3Q23 5 21 7L17 11ZM11 6 18 13M13 8 4 17 3 21 7 20 16 11"
-        );
-        svg2.append(path);
-        drop.append(svg2);
-        this.on(drop, "click", () => this.pick());
-      }
+      else this.on(drop, "click", () => this.pick());
       bar.append(drop, element("strong", "", "颜色"), done);
       const modes3 = element("div", "lg-color-modes");
       const namesOfModes = ["网格", "光谱", "滑块"];
@@ -9979,7 +10824,14 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         panes.append(view);
         return view;
       });
-      p.append(bar, modes3, panes);
+      const body = element("div", "lg-color-body");
+      body.append(modes3, panes);
+      p.append(bar, body);
+      for (const button of [drop, done]) {
+        button.dataset.lgIcon = button === done ? "done" : "";
+        const control = new GlassButton(button);
+        this.undo.push(() => control.destroy());
+      }
       this.segment = new GlassSegment(modes3);
       this.grid();
       this.spectrum();
@@ -10006,12 +10858,11 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           e.target.blur();
         }
       });
-      if (opacity) this.channel(3, p);
+      if (opacity) this.channel(3, body);
       this.preview = element("div", "lg-color-chip");
       const bottom = element("div", "lg-color-bottom");
       this.saved = element("div", "lg-color-saved");
-      const add = action("+", "lg-color-add");
-      add.setAttribute("aria-label", "存入当前色板");
+      const add = iconButton("add", "存入当前色板", "M5 12h14M12 5v14");
       this.on(add, "click", () => {
         const list = [...this.saved.children];
         const alpha = this.alpha?.value ?? "100";
@@ -10035,14 +10886,15 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         this.apply(parseHex(e.target.value), true);
       });
       bottom.append(this.preview, this.saved, add);
-      p.append(bottom);
+      body.append(bottom);
       for (const type of ["input", "change"]) this.on(p, type, (e) => e.stopPropagation());
       this.menu = new GlassMenu(
         this.button,
         p,
         { ...options, mode: "popover" },
-        { width: 358, radius: 34 }
+        { width: 358, radius: 34, scrollport: body }
       );
+      this.edge = headerEdge(this, bar, body, edge);
       this.on(this.button, "glassbeforeopen", () => this.refresh());
       this.on(this.button, "glassclose", () => {
         this.request?.abort();
@@ -10319,7 +11171,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
 
   // src/nav-stack.js
   var GlassNavigation = class extends Enhancement {
-    constructor(host, { initial, swipe = true } = {}) {
+    constructor(host, { initial, swipe = true, edge } = {}) {
       super(host);
       this.scenes = Array.from(host.querySelectorAll(":scope > [data-lg-scene]"));
       if (!this.scenes.length) throw TypeError("Add at least one [data-lg-scene] child");
@@ -10329,7 +11181,13 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.slide = new Spring(1);
       this.hadStyle = host.hasAttribute("style");
       this.undo.push(restoreAttr(host, "data-lg-moving"), restoreAttr(host, "data-lg-swipe"));
-      this.cssKeys = ["--lg-nav-front", "--lg-nav-back", "--lg-nav-shade"];
+      this.cssKeys = [
+        "--lg-nav-front",
+        "--lg-nav-back",
+        "--lg-nav-shade",
+        "--lg-nav-front-top",
+        "--lg-nav-back-top"
+      ];
       for (const key of this.cssKeys) {
         const value = host.style.getPropertyValue(key);
         this.undo.push(
@@ -10339,19 +11197,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.cls(host, "lg-navigation");
       this.back = action("", "lg-back");
       this.back.setAttribute("aria-label", "返回");
-      const ns2 = "http://www.w3.org/2000/svg";
-      const icon = document.createElementNS(ns2, "svg");
-      icon.setAttribute("viewBox", "0 0 24 24");
-      icon.setAttribute("aria-hidden", "true");
-      icon.setAttribute("fill", "none");
-      icon.setAttribute("stroke", "currentColor");
-      icon.setAttribute("stroke-width", "2.5");
-      icon.setAttribute("stroke-linecap", "round");
-      icon.setAttribute("stroke-linejoin", "round");
-      const path = document.createElementNS(ns2, "path");
-      path.setAttribute("d", "M16 3.5 7.5 12 16 20.5");
-      icon.append(path);
-      this.back.append(icon);
+      this.back.dataset.lgIcon = "back";
       this.bar = element("div", "lg-nav-bar");
       this.title = element("strong");
       this.title.setAttribute("aria-live", "polite");
@@ -10411,6 +11257,11 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           this.on(host, type, (e) => this.end(e));
         this.on(window, "blur", () => this.end());
       }
+      this.edge = headerEdge(this, this.bar, host, edge);
+      if (this.edge) {
+        if (getComputedStyle(host).position === "static") this.cls(host, "lg-edge-position");
+        this.layoutScroll = overlayScrollbar(this, host, host, () => [this.bar.offsetHeight, 8]);
+      }
       this.on(this.motion, "change", () => this.finish());
       this.push(
         this.scenes.some((s) => s.dataset.lgScene === initial) ? initial : this.scenes[0].dataset.lgScene
@@ -10437,7 +11288,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
           ];
           this.back.hidden = false;
           this.back.inert = !visible;
-          this.backAnim = this.back.animate(visible ? frames : frames.reverse(), {
+          this.backAnim = this.clock.animate(this.back, visible ? frames : frames.reverse(), {
             duration: visible ? 380 : 185,
             easing: "ease-out",
             fill: "both"
@@ -10459,6 +11310,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         el.inert = el !== scene;
         el.hidden = el !== scene && el !== this.front && el !== this.behind;
       }
+      if (this.edge && !this.front && source !== void 0) this.restoreScroll();
       if (source !== void 0) {
         (source?.isConnected && scene.contains(source) ? source : scene).focus({ preventScroll: true });
       }
@@ -10470,7 +11322,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       if (!scene || scene === this.current) return;
       const old = this.current;
       this.finish();
-      this.stack.push({ scene, source });
+      if (old && this.edge) this.stack.at(-1).top = this.host.scrollTop;
+      this.stack.push({ scene, source, top: 0 });
       if (old && !this.motion.matches) this.prepare(old, scene, 0);
       this.activate(old ? null : void 0);
       if (this.front === scene) this.settle(1, true);
@@ -10493,6 +11346,14 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       this.dir = getComputedStyle(this.host).direction === "rtl" ? -1 : 1;
       this.front = front;
       this.behind = behind;
+      if (this.edge) {
+        if (amount) this.stack.at(-1).top = this.host.scrollTop;
+        const a = this.stack.at(-2).top, b = this.stack.at(-1).top;
+        this.host.style.setProperty("--lg-nav-back-top", -a + "px");
+        this.host.style.setProperty("--lg-nav-front-top", -b + "px");
+        this.backDistance = Math.min(a, this.edge.distance);
+        this.frontDistance = Math.min(b, this.edge.distance);
+      }
       this.host.toggleAttribute("data-lg-moving", true);
       front.dataset.lgLayer = "front";
       behind.dataset.lgLayer = "behind";
@@ -10506,6 +11367,10 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       css.setProperty("--lg-nav-front", this.dir * (1 - t) * 100 + "%");
       css.setProperty("--lg-nav-back", -this.dir * t * 28 + "%");
       css.setProperty("--lg-nav-shade", 0.16 * t);
+      if (this.edge) {
+        this.edge.previewDistance = this.backDistance * (1 - t) + this.frontDistance * t;
+        this.edge.paint();
+      }
       if (this.toolbar && this.contact?.started) {
         this.followToolbar(this.contact, 1 - t);
         this.back.style.scale = String(1 - 0.136 * (1 - t));
@@ -10539,7 +11404,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         return;
       }
       if (push) this.slide.v = pushMotion.velocity;
-      let prev = performance.now();
+      let prev = this.clock.now();
       const draw = (now) => {
         const p = this.slide.step(
           target,
@@ -10550,9 +11415,9 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
         prev = now;
         this.paint();
         if (p === target && !this.slide.v) this.finish();
-        else this.frame = requestAnimationFrame(draw);
+        else this.frame = this.clock.frame(draw);
       };
-      this.frame = requestAnimationFrame(draw);
+      this.frame = this.clock.frame(draw);
     }
     release() {
       const c = this.contact;
@@ -10576,12 +11441,19 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       }
       this.host.removeAttribute("data-lg-moving");
       for (const prop of this.cssKeys) this.host.style.removeProperty(prop);
+      if (this.edge) this.restoreScroll();
+    }
+    restoreScroll() {
+      this.host.scrollTop = this.stack.at(-1).top;
+      this.edge.previewDistance = void 0;
+      this.edge.refresh();
+      this.layoutScroll();
     }
     begin(e) {
       if (this.contact || this.depth < 2 || e.button !== 0 || !e.isPrimary || e.defaultPrevented || !this.current.contains(e.target))
         return;
       if (e.target.closest(".lg-navigation") !== this.host || e.target.closest(
-        "button,a,input,textarea,select,[contenteditable],[role=slider],[data-lg-no-swipe],.lg-control,.lg-scroll-pages,.lg-tabs,.lg-segment"
+        "button,a,input,textarea,select,[contenteditable],[role=slider],[data-lg-no-swipe],.lg-control,.lg-tabs,.lg-segment"
       ))
         return;
       for (let el = e.target; el && el !== this.host; el = el.parentElement) {
@@ -11041,43 +11913,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       emit(this.host, "glassselect", { index, indices: Array.from(this.values), item: this.items[index] });
     }
   };
-  var GlassRating = class extends Enhancement {
-    constructor(input) {
-      super(input);
-      if (!input.matches("input[type=range]")) throw TypeError("Use a range from 0 to the star count");
-      this.count = clamp(Math.floor(+input.max || 5), 1, 10);
-      this.attr(input, "min", "0");
-      this.attr(input, "max", this.count);
-      this.attr(input, "step", 1);
-      this.shell = wrap(this, "lg-rating");
-      bindControlLight(this.shell, this.events.signal);
-      this.stars = element("span", "lg-stars");
-      this.stars.setAttribute("aria-hidden", "true");
-      this.shell.prepend(this.stars);
-      for (let i = 0; i < this.count; i++) this.stars.append(element("span", "", "★"));
-      this.on(input, "input", () => this.refresh());
-      this.on(input, "change", () => this.refresh());
-      this.on(input, "click", (e) => {
-        if (!e.detail || disabled(input)) return;
-        const bounds3 = input.getBoundingClientRect();
-        const f = getComputedStyle(input).direction === "rtl" ? bounds3.right - e.clientX : e.clientX - bounds3.left;
-        const n = clamp(Math.ceil(this.count * f / bounds3.width), 1, this.count);
-        if (input.valueAsNumber !== n) {
-          input.valueAsNumber = n;
-          updateInput(input);
-        }
-      });
-      this.undo.push(restoreAttr(input, "aria-valuetext"));
-      this.refresh();
-    }
-    refresh() {
-      const value = this.host.valueAsNumber;
-      this.host.setAttribute("aria-valuetext", value + " 星，共 " + this.count + " 星");
-      Array.from(this.stars.children, (star, i) => {
-        star.toggleAttribute("data-active", i < value);
-      });
-    }
-  };
 
   // src/kit.js
   var registry = /* @__PURE__ */ new WeakMap();
@@ -11101,11 +11936,8 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
     segment: GlassSegment,
     picker: GlassPicker,
     search: GlassSearch,
-    pages: GlassPages,
-    notice: GlassNotice,
     wheel: GlassWheel,
     list: GlassList,
-    rating: GlassRating,
     date: GlassCalendar,
     color: GlassColorWell,
     navigation: GlassNavigation,
@@ -11118,8 +11950,6 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
       return GlassGroup.connect(el, { contactOnly: true, ...options });
     if (Object.hasOwn(constructors, type)) return new constructors[type](el, options);
     if (type === "tokens") return new GlassSearch(el, { tokens: true, ...options });
-    if (type === "refresh") return new GlassRefresh(el, options.load || (() => {
-    }));
     if (["sheet", "alert", "actions", "confirmation", "activity", "window", "panel"].includes(type))
       return new GlassDialog(el, { kind: type, ...options });
     if (["context", "menu", "popover"].includes(type)) {
@@ -11198,8 +12028,7 @@ struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
               const target = controlFor(panel);
               if (!target?.show || e.defaultPrevented) return;
               e.preventDefault();
-              if (target instanceof GlassNotice) target.show();
-              else target.show(el);
+              target.show(el);
             };
             el.addEventListener("click", open);
             openers.set(el, open);

@@ -10,8 +10,8 @@
 <link rel="icon" href="/favicon.svg?v=7" type="image/svg+xml" sizes="any">
 <link rel="stylesheet" href="style.css?v=103">
 <link rel="stylesheet" href="novel-reader.css?v=6">
-<link rel="stylesheet" href="liquid-glass.css?v=18">
-<link rel="stylesheet" href="glass-ui.css?v=14">
+<link rel="stylesheet" href="liquid-glass.css?v=20">
+<link rel="stylesheet" href="glass-ui.css?v=18">
 </head>
 <body>
 
@@ -297,6 +297,18 @@
     </div>
   </div>
 
+  <div class="pop-field" id="glassScaleField" hidden>
+    <div class="pop-label">
+      <label for="glassScale">控件缩放</label>
+      <output for="glassScale" id="glassScaleValue">137.5%</output>
+      <button id="glassScaleReset" type="button" aria-label="恢复默认控件缩放">默认</button>
+    </div>
+    <div class="glass-tint-scale lg-slider-row">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6.5 19 5.5-13 5.5 13M8 15h8"/></svg>
+      <input type="range" id="glassScale" min="100" max="150" step="2.5" value="137.5">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3.5 21 8.5-19 8.5 19M6.2 15h11.6"/></svg>
+    </div>
+  </div>
   <div class="pop-field glass-transparency" id="glassTintField" hidden>
     <div class="pop-label">
       <label for="glassTint">液态玻璃通透度</label>
@@ -311,7 +323,7 @@
         <svg viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="4"/><circle cx="9" cy="9" r="1.5"/><path d="m5 18 4-4 3 2 4-5 4 4"/></svg>
       </span>
     </div>
-    <div class="glass-tint-scale">
+    <div class="glass-tint-scale lg-slider-row">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M6.7 12A5.3 5.3 0 0 1 12 6.7"/></svg>
       <input type="range" id="glassTint" min="0" max="100" step="1" value="50" aria-describedby="glassTintHint">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="currentColor"/><path d="M6.7 12A5.3 5.3 0 0 1 12 6.7" stroke="var(--panel)"/></svg>
@@ -323,12 +335,22 @@
       <label for="glassBlur">背景模糊</label>
       <button id="glassBlurReset" type="button" aria-label="恢复默认模糊程度">默认</button>
     </div>
-    <div class="glass-tint-scale">
+    <div class="glass-tint-scale lg-slider-row">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>
       <input type="range" id="glassBlur" min="0" max="100" step="1" value="50" aria-describedby="glassBlurHint">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6" stroke="none" fill="currentColor" style="filter:blur(2px)"/></svg>
     </div>
     <span id="glassBlurHint" class="glass-tint-hint">向左更清晰，向右更模糊</span>
+  </div>
+
+  <div class="pop-field" id="glassEdgeField" hidden>
+    <span class="pop-label">顶栏背景</span>
+    <div id="glassEdge" role="group" aria-label="顶栏背景">
+      <button type="button">关闭</button>
+      <button type="button">变暗</button>
+      <button type="button">模糊</button>
+      <button type="button">叠加</button>
+    </div>
   </div>
 
   <div class="pop-field">
@@ -849,9 +871,9 @@
 <script src="novel-curl.js?v=2"></script>
 <script src="novel-pages.js?v=3"></script>
 <script src="novel-reader.js?v=5"></script>
-<script src="liquid-glass.js?v=23"></script>
-<script src="glass-ui.js?v=12"></script>
-<script src="app.js?v=157"></script>
-<script src="edge-scroll.js?v=6"></script>
+<script src="liquid-glass.js?v=26"></script>
+<script src="glass-ui.js?v=16"></script>
+<script src="app.js?v=158"></script>
+<script src="edge-scroll.js?v=7"></script>
 </body>
 </html>

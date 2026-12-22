@@ -38,26 +38,87 @@ function createGlassAppearance(lib, root, scheme) {
   });
 }
 
-// The two preferences have separate storage, defaults and preview paths.
-// Only the background is filtered. Never blur the grid or the control label.
+// The toolbar and the controls on it have separate blur settings. Keep
+// the default inexpensive: a low-opacity shade with no backdrop passes.
+function createGlassEdge(lib, toolbar, grid, field, resetView) {
+  const key = 'perview.liquid-glass.edge.v1';
+  const choices = ['off', 'dim', 'blur', 'both'];
+  const normal = 'dim';
+  const settings = (mode) => ({
+    blur: mode === 'blur' || mode === 'both' ? 12 : 0,
+    dim: mode === 'dim' || mode === 'both' ? 0.1 : 0,
+  });
+  let initial = normal;
+  try {
+    const saved = localStorage.getItem(key);
+    if (choices.includes(saved)) initial = saved;
+  } catch {
+    // Optional per-browser preference.
+  }
+  const edge = new lib.GlassScrollEdge(toolbar, {
+    scrollTarget: grid, distance: 46, adaptive: false, style: 'gradient', ...settings(initial),
+  });
+  field.parentElement.hidden = false;
+  const control = new lib.GlassSegment(field, { selected: choices.indexOf(initial) });
+  const apply = (mode) => {
+    if (!mode) return;
+    edge.setGradient(settings(mode));
+    try {
+      localStorage.setItem(key, mode);
+    } catch {
+      // Keep this session usable with site storage disabled.
+    }
+  };
+  field.addEventListener('glassselect', (e) => apply(choices[e.detail.index]));
+  resetView.addEventListener('click', () => {
+    control.select(choices.indexOf(normal), { silent: true });
+    apply(normal);
+  });
+}
+
+// Local appearance controls share the slider, reset and persistence paths.
+// Keep sizing independent of the system's transparency preference.
 function createGlassLevel(lib, root, field, resetView, kind) {
   const isBlur = kind === 'Blur';
-  const key = isBlur ? 'perview.liquid-glass.blur.v1' : 'perview.liquid-glass.tint.v1';
+  const isScale = kind === 'Scale';
+  const key = 'perview.liquid-glass.' + kind.toLowerCase() + '.v1';
   const id = '#glass' + kind;
   const slider = field.querySelector(id);
   const reset = field.querySelector(id + 'Reset');
-  const hint = field.querySelector(id + 'Hint');
+  const hint = field.querySelector(id + (isScale ? 'Value' : 'Hint'));
   const guidance = hint.textContent;
-  const system = matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)');
+  const system = isScale ? null : matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)');
   const normal = Number(slider.defaultValue);
   let choice = normal;
   try {
     const stored = localStorage.getItem(key);
-    if (/^(?:100|[1-9]?\d)$/.test(stored)) choice = Number(stored);
+    if (isScale) {
+      const percent = Number(stored);
+      if (percent >= Number(slider.min) && percent <= Number(slider.max) &&
+          Number.isInteger((percent - Number(slider.min)) / Number(slider.step))) choice = percent;
+    } else if (/^(?:100|[1-9]?\d)$/.test(stored)) choice = Number(stored);
   } catch {
     // The slider must also work when storage is disabled.
   }
-  const apply = () => {
+  let frame = 0;
+  const scale = () => {
+    frame = 0;
+    root.style.setProperty('--lg-scale', String(choice / 100));
+  };
+  const apply = (previewing = false) => {
+    if (isScale) {
+      // Coalesce input events. Do not resize a control for every hardware
+      // pointer sample, or change browser zoom and artwork geometry.
+      if (!previewing) {
+        if (frame) cancelAnimationFrame(frame);
+        scale();
+      } else if (!frame) frame = requestAnimationFrame(scale);
+      if (slider.valueAsNumber !== choice) slider.value = String(choice);
+      slider.setAttribute('aria-valuetext', choice + '%');
+      hint.textContent = choice + '%';
+      reset.disabled = choice === normal;
+      return;
+    }
     const level = system.matches ? (isBlur ? 0 : 100) : choice;
     if (isBlur) root.style.setProperty('--lg-blur-scale', String(level / normal));
     else root.style.setProperty('--lg-tint', String(level / 100));
@@ -86,23 +147,34 @@ function createGlassLevel(lib, root, field, resetView, kind) {
       // Continue with the session value.
     }
   }
-  const preview = () => {
-    if (system.matches) return;
+  if (isScale) {
+    // Freeze just the open panel's layout during the native pointer drag.
+    // The toolbar previews each change. Release lets the panel catch up.
+    const panel = field.closest('#viewPopover');
+    slider.addEventListener('pointerdown', (e) => {
+      if (e.isPrimary && e.button === 0) panel.style.setProperty('--lg-scale', getComputedStyle(panel).getPropertyValue('--lg-scale'));
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur']) {
+      slider.addEventListener(type, () => panel.style.removeProperty('--lg-scale'));
+    }
+  }
+  const preview = (live) => {
+    if (system?.matches) return;
     choice = slider.valueAsNumber;
-    apply();
+    apply(live);
   };
-  slider.addEventListener('input', preview);
+  slider.addEventListener('input', () => preview(true));
   slider.addEventListener('change', () => {
-    if (system.matches) return;
+    if (system?.matches) return;
     preview();
     save();
   });
-  system.addEventListener('change', () => {
+  if (system) system.addEventListener('change', () => {
     apply();
     control.refresh();
   });
   const restore = () => {
-    if (system.matches) return;
+    if (system?.matches) return;
     choice = normal;
     apply();
     control.refresh();
@@ -342,6 +414,105 @@ function preserveWorkSelection(event) {
   event.stopPropagation();
 }
 
+// Sample the narrow strip behind a row's labels, including wrapped lines.
+// Read actual text boxes after layout. Align each moving card to the row
+// origin so a hover translation never becomes part of the cached mask.
+function glassTagStrip(row) {
+  const { left, width } = row.getBoundingClientRect();
+  const rects = [];
+  let radius;
+  for (const card of row.children) {
+    const tags = card.querySelectorAll('.card-tag');
+    if (!tags.length) continue;
+    const bounds = card.getBoundingClientRect();
+    for (const tag of tags) {
+      const box = tag.getBoundingClientRect();
+      if (!box.width || !box.height) continue;
+      // Very short covers can clip a line. Let the real card clip the
+      // individual filters in that case rather than spill onto the next row.
+      if (box.top < bounds.top || box.bottom > bounds.bottom ||
+          box.left < bounds.left || box.right > bounds.right) return null;
+      radius ??= parseFloat(getComputedStyle(tag).borderTopLeftRadius);
+      rects.push({ x: box.left - left, y: box.top - bounds.top, w: box.width, h: box.height });
+    }
+  }
+  if (!width || !rects.length) return null;
+  const y = Math.floor(Math.min(...rects.map((box) => box.y)));
+  const end = Math.ceil(Math.max(...rects.map((box) => box.y + box.h)));
+  const height = end - y;
+  // In Chromium a long CSS clip-path on a backdrop can paint across
+  // the gaps between cards at fractional DPI. An alpha mask stays with
+  // the filter's backing layer. Only numeric geometry enters the SVG.
+  const shapes = rects.map((box) =>
+    `<rect x="${box.x}" y="${box.y - y}" width="${box.w}" height="${box.h}" rx="${radius}"/>`,
+  ).join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">${shapes}</svg>`;
+  return { y, height, mask: `url("data:image/svg+xml,${encodeURIComponent(svg)}")` };
+}
+
+function bindGlassTagBlur(grid) {
+  if (!CSS.supports('mask-image', 'url("data:image/svg+xml,")')) return;
+  let enabled = false;
+
+  // Read all geometry after layout and before writing any masks. A scroll
+  // changes none of these relative coordinates. Pool only the mounted rows.
+  const sizes = new ResizeObserver((entries) => {
+    const rows = new Set();
+    for (const { target } of entries) {
+      if (!target.isConnected) sizes.unobserve(target);
+      else rows.add(target.closest('.grid-row'));
+    }
+    const batch = [...rows].filter(Boolean).map((row) => [row, glassTagStrip(row)]);
+    for (const [row, strip] of batch) {
+      row.toggleAttribute('data-tag-fallback', !strip);
+      if (!strip) continue;
+      row.style.setProperty('--tag-y', strip.y + 'px');
+      row.style.setProperty('--tag-height', strip.height + 'px');
+      row.style.setProperty('--tag-mask', strip.mask);
+    }
+  });
+  const watch = (row) => {
+    // A new page may replace the last placeholder without changing row height.
+    sizes.unobserve(row);
+    sizes.observe(row);
+    for (const el of row.querySelectorAll('.card, .card-tag')) sizes.observe(el);
+  };
+  const content = new MutationObserver((changes) => {
+    const changed = new Set();
+    for (const { target, addedNodes } of changes) {
+      if (target === grid) {
+        for (const node of addedNodes) {
+          if (!node.matches?.('.grid-row')) continue;
+          // A transition can be interrupted when the row goes into the pool.
+          for (const card of node.querySelectorAll('[data-card-lift]')) card.removeAttribute('data-card-lift');
+          changed.add(node);
+        }
+      } else if (target.matches('.card,.grid-row')) changed.add(target.closest('.grid-row'));
+    }
+    for (const row of changed) if (row?.isConnected) watch(row);
+  });
+
+  // Track transform transitions that outlive :hover, including interruption.
+  const motion = (event) => {
+    if (!enabled || event.propertyName !== 'transform' || !event.target.matches('.card')) return;
+    event.target.toggleAttribute('data-card-lift', event.type === 'transitionrun');
+  };
+  for (const type of ['transitionrun', 'transitioncancel', 'transitionend']) grid.addEventListener(type, motion);
+  return (on) => {
+    if (enabled === on) return;
+    enabled = on;
+    grid.toggleAttribute('data-tag-blur', on);
+    content.disconnect();
+    sizes.disconnect();
+    if (!on) {
+      for (const el of grid.querySelectorAll('[data-card-lift]')) el.removeAttribute('data-card-lift');
+      return;
+    }
+    content.observe(grid, { childList: true, subtree: true });
+    for (const row of grid.querySelectorAll('.grid-row')) watch(row);
+  };
+}
+
 // The original page owns filters, account state and viewer preferences. Keep
 // all input elements and event listeners attached to their original nodes.
 function createGlassUI(els) {
@@ -362,12 +533,12 @@ function createGlassUI(els) {
   els.accountAvatar.classList.add('lg-avatar');
   els.filterPill.classList.add('lg-tool');
   els.optReset.classList.add('lg-action');
-  for (const btn of document.querySelectorAll('#glassTintReset, #glassBlurReset')) {
+  for (const btn of document.querySelectorAll('#glassScaleReset, #glassTintReset, #glassBlurReset')) {
     btn.classList.add('lg-action');
     btn.setAttribute('data-lg-inline', '');
   }
   createGlassAppearance(lib, root, document.getElementById('glassTheme'));
-  for (const kind of ['Tint', 'Blur']) {
+  for (const kind of ['Scale', 'Tint', 'Blur']) {
     createGlassLevel(lib, root, document.getElementById('glass' + kind + 'Field'), els.optReset, kind);
   }
 
@@ -379,9 +550,7 @@ function createGlassUI(els) {
     root.style.setProperty('--glass-overlap', height + 'px');
   };
   const onScroll = () => toolbar.toggleAttribute('data-over-art', grid.scrollTop > 10);
-  // The scrolling edge only darkens the image slightly. Individual controls
-  // sample the unblurred grid underneath, using their own blur preference.
-  new lib.GlassScrollEdge(toolbar, { scrollTarget: grid, distance: 46, adaptive: false });
+  createGlassEdge(lib, toolbar, grid, document.getElementById('glassEdge'), els.optReset);
   new ResizeObserver(updateOverlap).observe(toolbar);
   grid.addEventListener('scroll', onScroll, { passive: true });
   updateOverlap();
@@ -456,6 +625,7 @@ function createGlassUI(els) {
   }
   return {
     ...mountGlassForms(lib, els),
+    tagBlur: bindGlassTagBlur(els.grid),
     account,
     compactViewer,
     viewer: createGlassViewer(lib, els),

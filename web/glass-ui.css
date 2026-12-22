@@ -11,6 +11,7 @@
   --ui-font: var(--lg-system-font);
   --radius: 15px;
   --pv-ui:var(--lg-scale, var(--lg-base-scale));
+  --pv-compact:calc(var(--pv-ui) / 1.375);
   --pv-control:round(down,44px * var(--pv-ui),1px);
   --pv-gap:round(nearest,10px * var(--pv-ui),1px);
   --pv-body-type:round(nearest,13px * var(--pv-ui),1px);
@@ -84,10 +85,12 @@
   /* Reserve the second row for the search field, even with a long alias
      and a live queue count. The actions always retain their full hit areas. */
   @media (width > 970px) {
+    .toolbar.lg-toolbar {container:pv-toolbar / inline-size}
     .toolbar .meta {
+      container:pv-meta / inline-size;
       flex:1 1 0;
       display:grid;
-      grid-template-columns:minmax(7.6em,max-content) minmax(5.5em,max-content) repeat(2,var(--lg-tool-height));
+      grid-template-columns:minmax(var(--lg-tool-height),max-content) minmax(min(5.5em,max(0px,100% - 3 * var(--lg-tool-height) - 3 * var(--lg-tool-gap))),max-content) repeat(2,var(--lg-tool-height));
       font-size:calc(11px * var(--lg-scale));
       grid-template-rows:auto auto;
       row-gap:0;
@@ -100,13 +103,29 @@
     .toolbar .queue-state:empty + #counter {grid-row:1/-1}
     .toolbar .account-menu {min-width:0;max-width:clamp(180px,14vw,260px)}
     .toolbar .account-btn {max-width:100%}
+    /* Query actual space at the chosen font size. Leave the account name
+       accessible when only its avatar fits beside the counter. */
+    @container pv-meta (width < 23.8em) {
+      #btnAccount:has(.lg-avatar:not([hidden])) {width:var(--lg-tool-height);padding:0}
+      #btnAccount:has(.lg-avatar:not([hidden])) #accountName {
+        position:absolute;
+        width:1px;
+        height:1px;
+        clip-path:inset(50%);
+      }
+    }
+    @container pv-toolbar (width < 68em) {
+      .toolbar .scope-bar {
+        --lg-tool-inset:round(nearest,12px * var(--lg-scale),1px);
+        --lg-tool-gap:round(nearest,9px * var(--lg-scale),1px);
+      }
+    }
   }
   @media (970px < width < 1270px) {
-    .toolbar.lg-toolbar {--lg-scale:1.25;--lg-tool-inset:calc(14px * var(--lg-scale));padding-inline:14px;column-gap:12px}
+    .toolbar.lg-toolbar {--lg-scale:calc(1.25 * var(--pv-compact));--lg-tool-inset:calc(14px * var(--lg-scale));padding-inline:14px;column-gap:12px}
   }
   @media (970px < width < 1110px) {
-    .toolbar.lg-toolbar {--lg-scale:1.125}
-    .toolbar .meta {grid-template-columns:minmax(7.6em,max-content) minmax(0,max-content) repeat(2,var(--lg-tool-height))}
+    .toolbar.lg-toolbar {--lg-scale:calc(1.125 * var(--pv-compact))}
   }
   .toolbar .scope-bar {gap:var(--lg-tool-gap)}
   .toolbar .sc-group {display:contents}
@@ -157,13 +176,13 @@
     box-shadow:var(--surface-shadow);
   }
   .side-left {padding-top:6px}
-  /* Small form controls use the kit's 1x metric inside fixed-width sidebars. */
-  .side .lg-toolbar, .side .side-toggle, .side-right.lg-ui, .bm-dialog.lg-ui, .side .auto-fetch, .side > .lg-action {--lg-scale:1}
+  /* The fixed-width sidebars and viewer start at 1x and scale proportionally. */
+  .side .lg-toolbar, .side .side-toggle, .side-right.lg-ui, .bm-dialog.lg-ui, .side .auto-fetch, .side > .lg-action {--lg-scale:var(--pv-compact)}
   .side-tabs.lg-segment {margin:5px 10px}
   .side .author-filter, .side .side-query-row, .side .side-toggle {justify-content:space-between}
   .side .side-query-row .lg-search {flex:auto}
   .side .side-toggle .switch-text {min-width:0;font-size:15px}
-  .side :is(.rating-filter,.special-filter) {--lg-scale:1;gap:6px}
+  .side :is(.rating-filter,.special-filter) {--lg-scale:var(--pv-compact);gap:6px}
   .side .rating-filter:not([hidden]) {display:grid;grid-template-columns:repeat(5,1fr)}
   .side :is(.rating-chip,.special-chip) {height:auto}
   .side .rating-chip.on {background:var(--rc);color:#141417}
@@ -178,6 +197,36 @@
   .side .side-item .cnt {font-size:12px}
   .side-right {padding:17px 15px;gap:19px}
   .grid-wrap {border-radius:16px}
+  /* Keep the mounted rows reusable as they pass under the live toolbar
+     filters. The whole virtual spacer can be millions of pixels tall. */
+  .grid-row {will-change:transform}
+  @media (hover:hover) {
+    /* Drop a hidden copy button's backdrop only after its fade completes.
+       On hover or keyboard focus the original filter returns immediately. */
+    .grid .card:not(:hover) .card-copy:not(:focus-visible) {
+      backdrop-filter:none;
+      transition:opacity .15s,transform .15s,background .15s,backdrop-filter 0s .15s;
+    }
+  }
+  /* Keep the actual label text and bookmarks above the strip. The card
+     keeps its own backdrop during its lift, including the return motion. */
+  .grid[data-tag-blur] .grid-row:not([data-tag-fallback]) {
+    &::before {
+      content:"";
+      position:absolute;
+      inset:var(--tag-y,0px) 0 auto;
+      height:var(--tag-height,0px);
+      z-index:1;
+      pointer-events:none;
+      mask:var(--tag-mask, linear-gradient(transparent,transparent)) 0 0 / 100% 100% no-repeat;
+      backdrop-filter:blur(3px);
+    }
+    & .card-tag {position:relative;z-index:2;backdrop-filter:none}
+  }
+  .grid-wrap:not(.is-scrolling) .grid[data-tag-blur] .grid-row:is(:hover,:has(> [data-card-lift])) {
+    &::before {display:none}
+    & .card-tag {backdrop-filter:blur(3px)}
+  }
   .grid .card {
     border-color:var(--panel-edge);
     border-radius:24px;
@@ -204,7 +253,14 @@
   #accountPop .acct-name {font-size:var(--pv-body-type)}
   #accountPop .acct-hint {font-size:var(--pv-caption)}
   #accountPop .acct-ops {font-size:var(--pv-caption)}
-  #viewPopover.lg-menu {padding:21px 22px 17px;gap:12px}
+  #viewPopover.lg-menu {
+    --pv-body-type:round(nearest,13px * var(--lg-scale),1px);
+    --pv-caption:round(nearest,11px * var(--lg-scale),1px);
+    --pv-title:round(nearest,16px * var(--lg-scale),1px);
+    padding:21px 22px 17px;
+    gap:12px;
+  }
+  #glassScaleValue {margin-inline:0.55em auto;color:var(--accent);font-variant-numeric:tabular-nums}
   #viewPopover .pop-label {color:var(--muted);font-size:var(--pv-body-type)}
   #viewPopover .pop-label b {color:var(--accent)}
   #viewPopover .switch {min-height:44px;line-height:1.3;font-size:var(--pv-body-type);color:var(--text);flex-direction:row-reverse}
@@ -291,7 +347,7 @@
   }
   .glass-card-preview [hidden] {display:none}
   .lightbox :is(.media-seg,.media-actions).lg-toolbar {
-    --lg-scale:1;
+    --lg-scale:var(--pv-compact);
     color-scheme:dark;
     padding:0;
     background:transparent;
@@ -406,14 +462,7 @@
   }
 }
 @scope (:root[data-glass-appearance]) {
-  .toolbar > .lg-scroll-edge {
-    /* Only a faint shade behind the row. Optical blur belongs to the glass. */
-    --lg-edge-paper:black;
-    --lg-edge-night:black;
-    --lg-edge-extra:14px;
-    --lg-edge-opacity:10%;
-    backdrop-filter:none;
-  }
+  .toolbar > .lg-scroll-edge {--lg-edge-extra:14px}
   .toolbar[data-over-art] :is(#counter,.queue-state:not(:empty)) {
     border-radius:20px;
     background:var(--wash);
@@ -428,13 +477,13 @@
     scroll-padding-top:var(--overlap);
   }
   .app-body .grid-wrap {padding-inline:0}
-  body:has(:is(.filter-row,.guard-banner,.pacer-banner):not([hidden])) .grid-wrap {--overlap:0px}
+  body:has(> :is(.filter-row,.guard-banner,.pacer-banner):not([hidden])) .grid-wrap {--overlap:0px}
   @media (max-width:570px) {
     .app-body .grid-wrap {padding-top:var(--overlap);padding-bottom:0}
     .toolbar .scope-bar {mask-image:linear-gradient(to right,black calc(100% - 12px),transparent)}
     .toolbar .sc-save {margin-right:12px}
   }
-  body:has(:is(.filter-row,.guard-banner,.pacer-banner):not([hidden])) .toolbar > .lg-scroll-edge {
+  body:has(> :is(.filter-row,.guard-banner,.pacer-banner):not([hidden])) .toolbar > .lg-scroll-edge {
     display:none;
   }
 }
@@ -450,7 +499,7 @@
   #viewPopover :is(.pop-label,.glass-tint-scale,.glass-tint-hint) {
     color:color-mix(in srgb,var(--muted),var(--text) calc(85% * var(--lg-clear)));
   }
-  :is(#glassTintField,#glassBlurField) {gap:4px;flex:none}
+  :is(#glassScaleField,#glassTintField,#glassBlurField) {gap:4px;flex:none}
   .glass-tint-preview {
     position:relative;
     display:flex;

@@ -103,6 +103,54 @@ test('不允许访问浏览器存储时可以临时切换外观', () => {
 });
 
 
+test('顶栏默认只压暗，恢复默认和切换模式不改变控件模糊设置', () => {
+  const name = 'perview.liquid-glass.edge.v1';
+  const stored = new Map([[name, 'invalid'], ['perview.liquid-glass.blur.v1', '81']]);
+  function setup(block = false) {
+    const localStorage = {
+      getItem(key) { if (block) throw new Error(); return stored.get(key); },
+      setItem(key, value) { if (block) throw new Error(); stored.set(key, value); },
+    };
+    const context = browser({ localStorage });
+    const reset = new EventTarget();
+    const field = Object.assign(new EventTarget(), { parentElement: { hidden: true } });
+    const seen = [];
+    context.createGlassEdge({
+      GlassScrollEdge: class {
+        constructor(_host, config) {
+          assert.equal(config.style, 'gradient');
+          this.setGradient(config);
+        }
+        setGradient({ blur, dim }) { seen.push([blur, dim]); }
+      },
+      GlassSegment: class {
+        constructor(host, { selected }) { field.selected = selected; }
+        select(index, { silent }) { assert.equal(silent, true); field.selected = index; }
+      },
+    }, {}, {}, field, reset);
+    assert.equal(field.parentElement.hidden, false);
+    return { seen, field, reset, choose(index) {
+      field.dispatchEvent(new CustomEvent('glassselect', { detail: { index } }));
+    } };
+  }
+  const first = setup();
+  assert.equal(first.field.selected, 1);
+  for (const i of [0, 2, 3]) first.choose(i);
+  assert.deepEqual(first.seen, [[0, 0.1], [0, 0], [12, 0], [12, 0.1]]);
+  assert.equal(stored.get(name), 'both');
+  const next = setup();
+  assert.equal(next.field.selected, 3);
+  next.reset.dispatchEvent(new Event('click'));
+  assert.equal(next.field.selected, 1);
+  assert.deepEqual(next.seen.at(-1), [0, 0.1]);
+  assert.equal(stored.get(name), 'dim');
+  const temporary = setup(true);
+  temporary.choose(2);
+  assert.deepEqual(temporary.seen.at(-1), [12, 0]);
+  assert.equal(stored.get(name), 'dim');
+  assert.equal(stored.get('perview.liquid-glass.blur.v1'), '81');
+});
+
 test('长按只借用卡片像素，松手不执行命令，列表复用后不能操作旧作品', () => {
   class Element extends EventTarget {
     constructor(tag) {
@@ -187,7 +235,8 @@ function tint(localStorage, reduced = false, kind = 'Tint') {
   const media = new EventTarget();
   media.matches = reduced;
   const slider = Object.assign(new EventTarget(), {
-    defaultValue: '50',
+    defaultValue: kind === 'Scale' ? '137.5' : '50',
+    min: '100', max: '150', step: '2.5',
     setAttribute(k, v) { this[k] = v; },
   });
   Object.defineProperty(slider, 'valueAsNumber', { get: () => Number(slider.value) });
@@ -196,17 +245,27 @@ function tint(localStorage, reduced = false, kind = 'Tint') {
   const hint = { textContent: '提示' };
   const field = {
     hidden: true,
-    querySelector: (s) => ({ ['#glass'+kind]: slider, ['#glass'+kind+'Reset']: reset, ['#glass'+kind+'Hint']: hint })[s],
+    querySelector: (s) => ({
+      ['#glass'+kind]: slider, ['#glass'+kind+'Reset']: reset,
+      ['#glass'+kind+'Hint']: hint, ['#glass'+kind+'Value']: hint,
+    })[s],
+    closest: () => ({ style: { removeProperty() {} } }),
     querySelectorAll: () => [],
   };
   const root = { style: { setProperty(k, value) {
-    assert.equal(k, kind === 'Blur' ? '--lg-blur-scale' : '--lg-tint');
+    assert.equal(k, { Blur: '--lg-blur-scale', Tint: '--lg-tint', Scale: '--lg-scale' }[kind]);
     root.level = Number(value);
   } } };
-  const context = browser({ localStorage, matchMedia: () => media });
+  let pending;
+  const context = browser({
+    localStorage, matchMedia: () => media,
+    requestAnimationFrame(fn) { pending = fn; return 1; },
+    cancelAnimationFrame() { pending = undefined; },
+  });
   context.createGlassLevel({ GlassSlider: class { refresh() {} } }, root, field, restore, kind);
   assert.equal(field.hidden, false);
   return { root, slider, reset, restore, hint,
+    frame() { const callback = pending; pending = undefined; callback?.(); },
     preview(value) {
       slider.value = String(value);
       slider.dispatchEvent(new Event('input'));
@@ -299,4 +358,77 @@ test('模糊和通透度独立保存，清晰端关闭模糊，增强对比度�
   blur.reset.dispatchEvent(new Event('click'));
   assert.equal(blur.root.level, 1);
   assert.equal(tint(storage).root.level, .19);
+});
+
+test('控件缩放按帧预览，松手才写入，重置取消待处理帧，不与通透度和网格设置混用', () => {
+  const key = 'perview.liquid-glass.scale.v1';
+  const saved = new Map([['cardWidth', 210]]);
+  const storage = { getItem: (k) => saved.get(k), setItem: (k, v) => saved.set(k, v) };
+  const control = tint(storage, true, 'Scale');
+  assert.equal(control.root.level, 1.375);
+  control.preview(105);
+  control.preview(112.5);
+  assert.equal(control.root.level, 1.375);
+  assert.equal(control.hint.textContent, '112.5%');
+  control.frame();
+  assert.equal(control.root.level, 1.125);
+  assert.equal(saved.size, 1);
+  control.commit();
+  assert.equal(saved.get(key), '112.5');
+  assert.equal(tint(storage, false, 'Scale').root.level, 1.125);
+  for (const [value, button] of [[100, control.reset], [150, control.restore]]) {
+    control.preview(value);
+    button.dispatchEvent(new Event('click'));
+    control.frame();
+    assert.equal(control.root.level, 1.375);
+    assert.equal(control.slider['aria-valuetext'], '137.5%');
+    assert.equal(saved.get(key), '137.5');
+  }
+  for (const bad of ['-1', '99', '104', '152.5', 'NaN', 'Infinity', '']) {
+    saved.set(key, bad);
+    assert.equal(tint(storage, false, 'Scale').root.level, 1.375);
+  }
+  const blocked = tint({}, false, 'Scale');
+  blocked.preview(150);
+  blocked.commit();
+  assert.equal(blocked.root.level, 1.5);
+  assert.equal(saved.get('cardWidth'), 210);
+});
+
+test('封面标签共用窄带，换行和单张卡片上浮不改变相对坐标', () => {
+  const { glassTagStrip } = browser({ getComputedStyle: () => ({ borderTopLeftRadius: '6px' }) });
+  const box = (left, top, width, height) => ({
+    getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }),
+  });
+  const card = (x, y, labels) => ({
+    ...box(x, y, 150, 120),
+    querySelectorAll: () => labels.map(([dx, dy, w]) => box(x + dx, y + dy, w, 19)),
+  });
+  const row = (y, lift = 0) => ({
+    ...box(14, y, 312, 120),
+    children: [
+      card(14, y, [[10, 70.5, 42], [10, 92, 61]]),
+      card(176, y - lift, [[12, 92, 43]]),
+    ],
+  });
+  const strip = glassTagStrip(row(42));
+  assert.deepEqual({ ...glassTagStrip(row(-713, 2)) }, { ...strip });
+  assert.equal(strip.y, 70);
+  assert.equal(strip.height, 41);
+  const svg = decodeURIComponent(strip.mask);
+  assert.match(svg, /viewBox="0 0 312 41"/);
+  assert.equal(svg.match(/<rect /g).length, 3);
+  assert.match(svg, /<rect x="10" y="0\.5" width="42" height="19" rx="6"/);
+  assert.match(svg, /<rect x="174" y="22" width="43" height="19" rx="6"/);
+
+  // 标签溢出短封面时，不把这一行以外的内容纳入模糊范围。
+  const clipped = row(0);
+  clipped.children[0] = card(14, 0, [[10, -1, 80]]);
+  assert.equal(glassTagStrip(clipped), null);
+  assert.equal(glassTagStrip({ ...row(0), children: [] }), null);
+});
+
+test('不支持遮罩时沿用逐个标签的 CSS，不建立尺寸监听', () => {
+  const { bindGlassTagBlur } = browser({ CSS: { supports: () => false } });
+  assert.equal(bindGlassTagBlur({}), undefined);
 });

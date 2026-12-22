@@ -1027,7 +1027,10 @@ function applySettings({ rerender = true } = {}) {
   els.optOverlayInfo.checked = settings.overlayInfo;
   glassUI?.refreshOptions();
   // 信息叠在图上时，卡片高度只由图片决定，CSS 那边靠这个 class 切换
+  const overlayChanged = document.body.classList.contains('overlay-info') !== !!settings.overlayInfo;
+  if (overlayChanged && !rerender) remeasureGrid();
   document.body.classList.toggle('overlay-info', settings.overlayInfo);
+  glassUI?.tagBlur?.(settings.overlayInfo && (settings.showOwnTags || settings.showTags));
 
   document.getElementById('sideLeft')?.classList.toggle('collapsed', !settings.leftOpen);
   document.getElementById('sideRight')?.classList.toggle('collapsed', !settings.rightOpen);
@@ -1524,17 +1527,16 @@ function reprobeAvatars() {
   for (const img of document.querySelectorAll('img[src^="/api/avatar/"]')) probePendingAvatar(img);
 }
 
-/** 找到高度区间包含 value 的项下标（prefix 长度 = 项数 + 1）。 */
-function findSlot(prefix, value) {
-  if (value <= 0) return 0;
+/** 找到起点不超过 value 的最后一项。侧栏查数组，网格按需查询偏移。 */
+function findSlot(count, offset, value) {
   let lo = 0;
-  let hi = prefix.length - 2;
+  let hi = count - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (prefix[mid] <= value) lo = mid;
+    if (offset(mid) <= value) lo = mid;
     else hi = mid - 1;
   }
-  return Math.max(0, Math.min(lo, prefix.length - 2));
+  return lo;
 }
 
 function updateSidebarSpacers(topHeight, bottomHeight) {
@@ -1563,8 +1565,9 @@ function paintSidebar(force = false) {
 
   const top = box.scrollTop;
   const bottom = top + box.clientHeight;
-  const first = findSlot(prefix, top);
-  const last = findSlot(prefix, bottom);
+  const offset = (i) => prefix[i];
+  const first = findSlot(items.length, offset, top);
+  const last = findSlot(items.length, offset, bottom);
   const start = Math.max(0, first - 4);
   const end = Math.min(items.length, last + 5);
 
@@ -2958,9 +2961,41 @@ function reloadAll() {
  * 避免反复重建 DOM 和重新解码缩略图。
  */
 
+// 稀疏树状数组，只记录实测过的行。每段分别累计高度和行数，
+// 未加载行的估值变了也不用重建索引，滚动帧不再遍历整个列表。
+function createGridHeights(count, previous) {
+  const measured = new Map();
+  const sums = new Map();
+  function measure(row, height) {
+    if (row < 0 || row >= count || measured.has(row)) return;
+    measured.set(row, height);
+    for (let i = row + 1; i <= count; i += i & -i) {
+      if (!sums.has(i)) sums.set(i, { pixels: 0, rows: 0 });
+      const part = sums.get(i);
+      part.pixels += height;
+      part.rows += 1;
+    }
+  }
+  function offset(row, estimate, gap) {
+    let pixels = row * gap;
+    let unknown = row;
+    for (let i = row; i > 0; i -= i & -i) {
+      const part = sums.get(i);
+      if (!part) continue;
+      pixels += part.pixels;
+      unknown -= part.rows;
+    }
+    return pixels + unknown * estimate;
+  }
+  // 同一筛选在后台继续载入时，后续页返回的总行数可能改变。
+  if (previous) for (const [row, height] of previous.measured) measure(row, height);
+  return { count, measured, measure, offset };
+}
+
 const gridView = {
   rows: new Map(), // 行号 -> 行元素（含已摘下的池）
-  heights: new Map(), // 行号 -> 实测高度
+  heights: null,
+  anchor: null, // 切换封面信息布局时保留的首行及其屏幕位置
   sample: 0, // 已测行高的滑动均值，用来估未加载的行
   layout: null,
   lastRange: '',
@@ -3030,9 +3065,29 @@ function clearGridRows() {
  */
 function resetGridRender() {
   clearGridRows();
-  gridView.heights.clear();
+  gridView.heights = null;
+  gridView.anchor = null;
   gridView.sample = 0;
   gridView.layout = null;
+}
+
+// 切换封面叠加时保留卡片和已解码的图片，只让行高失效。
+// 在 CSS 切换前记下顶栏下方第一行的位置，重排后让同一行留在原处。
+function remeasureGrid() {
+  if (!gridView.layout) return;
+  const origin = els.grid.getBoundingClientRect().top + gridWrap.scrollTop;
+  let anchor = null;
+  for (const [index, row] of gridView.rows) {
+    if (!row.isConnected || (anchor && index >= anchor.index)) continue;
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom > origin) anchor = { index, y: rect.top - origin };
+  }
+  gridView.anchor = anchor;
+  gridView.heights = null;
+  gridView.sample = 0;
+  gridView.heldRatio = null;
+  gridView.skipAnchor = 0;
+  scheduleGridPaint(true);
 }
 
 function makeGridRow(index) {
@@ -3127,7 +3182,8 @@ function paintGrid(force = false) {
     gridView.heldRatioUntil = Date.now() + 800; // 兜底：行高一直没稳定也别锁太久
 
     clearGridRows();
-    gridView.heights.clear();
+    gridView.heights = null;
+    gridView.anchor = null;
     gridView.sample = 0;
     gridView.layout = layout;
     gridView.skipAnchor = 3; // 含视口上方两行的实测轮次，一起跳过
@@ -3144,38 +3200,38 @@ function paintGrid(force = false) {
 
   // 上一次可能是空结果，占位提示要清掉
   els.grid.querySelector('.empty')?.remove();
-  const estimate = gridRowEstimate();
-
-  const prefix = new Array(rowCount + 1);
-  prefix[0] = 0;
-  // 行与行之间也要留 gap：前缀里把「行高 + 间距」一起累加，
-  // 最后再把末尾多算的那一个间距减掉
-  for (let i = 0; i < rowCount; i += 1) {
-    prefix[i + 1] = prefix[i] + (gridView.heights.get(i) ?? estimate) + gap;
+  if (gridView.heights?.count !== rowCount) {
+    gridView.heights = createGridHeights(rowCount, gridView.heights);
   }
+  const heights = gridView.heights;
+  let estimate = gridRowEstimate();
+  const offset = (i) => heights.offset(i, estimate, gap);
+  const anchor = gridView.anchor?.index < rowCount ? gridView.anchor : null;
+  gridView.anchor = null;
 
   // 按记下的百分比还原滚动位置：先把新总高度撑起来，否则 scrollTop 会被夹在旧范围里。
   // 这一次用的是估算行高，只是先把位置放个大概，避免画到第一行去。
   if (gridView.heldRatio !== null && !gridView.ratioApplied) {
-    const total = pad * 2 + prefix[rowCount] - gap;
+    const total = pad * 2 + offset(rowCount) - gap;
     els.grid.style.height = `${total}px`;
     const range = wrap.scrollHeight - wrap.clientHeight;
     wrap.scrollTop = range > 0 ? gridView.heldRatio * range : 0;
     gridView.ratioApplied = true;
   }
 
-  const scrollTop = wrap.scrollTop;
+  const scrollTop = anchor ? Math.max(0, pad + offset(anchor.index) - anchor.y) : wrap.scrollTop;
   const inset = glassUI ? els.grid.offsetTop : 0;
   const viewTop = Math.max(0, scrollTop - pad - inset);
   const viewBottom = scrollTop + wrap.clientHeight - inset;
-  const first = findSlot(prefix, viewTop);
-  const last = findSlot(prefix, Math.min(viewBottom, prefix[rowCount]));
+  const first = findSlot(rowCount, offset, viewTop);
+  const last = findSlot(rowCount, offset, viewBottom);
   const start = Math.max(0, first - 2);
   const end = Math.min(rowCount, last + 3);
 
   const sig = `${start}:${end}:${rowCount}`;
 
   if (!force && sig === gridView.lastRange) return;
+  const firstTop = offset(first);
   gridView.lastRange = sig;
 
   // 视口覆盖到的页就地拉，前后各一页缓冲；不用等前面的页全部搬完
@@ -3211,50 +3267,42 @@ function paintGrid(force = false) {
   //    还挂着占位卡的行先不量，免得把估值带歪。
   let measured = false;
   for (let i = start; i < end; i += 1) {
-    if (gridView.heights.has(i)) continue;
+    if (heights.measured.has(i)) continue;
     const el = gridView.rows.get(i);
     if (!el || el.querySelector('.card-skel')) continue;
     const height = el.offsetHeight;
     if (height > 0) {
-      gridView.heights.set(i, height);
+      heights.measure(i, height);
       gridView.sample = gridView.sample ? gridView.sample * 0.7 + height * 0.3 : height;
       measured = true;
     }
   }
 
-  // ③ 行高有更新才重算前缀；然后用同一份前缀一次性写位置 + 总高度，不再派发 scroll。
-  //    以前是靠 dispatchEvent('scroll') 让监听器自己再排一帧，等于每帧画两遍。
-  let finalPrefix = prefix;
-  if (measured) {
-    finalPrefix = new Array(rowCount + 1);
-    finalPrefix[0] = 0;
-    for (let i = 0; i < rowCount; i += 1) {
-      finalPrefix[i + 1] = finalPrefix[i] + (gridView.heights.get(i) ?? estimate) + gap;
-    }
-  }
-
+  // ③ 位置和总高度使用相同的估值。先统一写入，再补偿视口上方行高的变化。
+  if (measured) estimate = gridRowEstimate();
   for (let i = start; i < end; i += 1) {
     const el = gridView.rows.get(i);
-    if (el) el.style.transform = `translateY(${pad + finalPrefix[i]}px)`;
+    if (el) el.style.transform = `translateY(${pad + offset(i)}px)`;
   }
-  els.grid.style.height = `${pad * 2 + finalPrefix[rowCount] - gap}px`;
+  els.grid.style.height = `${pad * 2 + offset(rowCount) - gap}px`;
 
-  if (measured) {
+  if (anchor) {
+    wrap.scrollTop = pad + offset(anchor.index) - anchor.y;
+    gridView.lastRange = '';
+    scheduleGridPaint();
+  } else if (measured) {
     if (gridView.skipAnchor > 0) {
-      // 刚换过布局：行都是新建的，别再按「行高差」去推 scrollTop
       gridView.skipAnchor -= 1;
     } else {
-      // 平时滚动时，视口上方行高变准了就把锚点行拉回原来的屏幕位置
-      const delta = finalPrefix[first] - prefix[first];
+      const delta = offset(first) - firstTop;
       if (first > 0 && Math.abs(delta) > 0.5) {
         wrap.scrollTop = scrollTop + delta;
-        // 只有真的动了 scrollTop 才需要补一帧：可见范围整体位移了，得按新位置重排。
-        // 没动就说明位置已经是准的，直接省掉这一帧。
         gridView.lastRange = '';
         scheduleGridPaint();
       }
     }
   }
+
 
   if (hoveredRecord) {
     const card = state.cardMap.get(String(hoveredRecord.pid));
@@ -8190,7 +8238,7 @@ els.optWidth.addEventListener('input', () => {
 els.optOverlayInfo.addEventListener('change', () => {
   settings.overlayInfo = els.optOverlayInfo.checked;
   saveSettings();
-  // 纯 CSS 切换，不用重建卡片（重建会让所有缩略图闪一下）
+  // 只重测行高，不重建卡片（重建会让所有缩略图闪一下）。
   applySettings({ rerender: false });
 });
 
