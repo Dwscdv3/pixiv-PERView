@@ -128,12 +128,59 @@
     .toolbar.lg-toolbar {--lg-scale:calc(1.125 * var(--pv-compact))}
   }
   .toolbar .scope-bar {gap:var(--lg-tool-gap)}
-  .toolbar .sc-group {display:contents}
   .toolbar .account-btn.invalid {color:var(--danger)}
   .toolbar .queue-state:empty {display:none}
   .toolbar :is(.queue-state,#counter,#accountName) {min-width:0;text-overflow:ellipsis;overflow:hidden}
   .switch:has(.lg-switch) > .track {display:none}
   .toolbar .search-box {z-index:12}
+  .glass-search-pair {
+    display:grid;
+    grid-template-columns:0% minmax(0,1fr);
+    align-items:center;
+    flex:1 1 200px;
+    min-width:0;
+    --editor-time:330ms;
+    --editor-ease:cubic-bezier(.25,.42,.21,1);
+    transition:grid-template-columns var(--editor-time) var(--editor-ease),
+      column-gap var(--editor-time) var(--editor-ease);
+    column-gap:0;
+  }
+  .glass-search-pair:has(> .filter-row:not([hidden])) {
+    grid-template-columns:46% minmax(0,1fr);
+    column-gap:var(--lg-tool-gap);
+  }
+  .glass-search-pair > .search-box {grid-column:2;grid-row:1;min-width:0}
+  .glass-search-pair > .filter-row {
+    grid-area:1 / 1;
+    min-width:0;
+    padding:0;
+    z-index:12;
+    /* Fading an ancestor isolates the backdrop while the field expands. */
+    transition:display var(--editor-time) allow-discrete;
+  }
+  .glass-search-pair > .filter-row[hidden] {pointer-events:none}
+  .glass-search-pair > .filter-row .lg-search-content {
+    overflow:clip;
+    border-radius:inherit;
+    transition:opacity 125ms ease-out;
+  }
+  .glass-search-pair > .filter-row[hidden] .lg-search-content {
+    opacity:0;
+    transition:opacity 145ms ease-in 42ms;
+  }
+  @starting-style {
+    .glass-search-pair > .filter-row:not([hidden]) .lg-search-content {opacity:0}
+  }
+  .glass-search-pair .filter-row-inner > .lg-search {min-width:0}
+  .glass-search-pair .lg-search-content input[type=search] {text-overflow:ellipsis;background:transparent}
+  .glass-search-pair .filter-row input[type=search]:focus {background:transparent;color:inherit}
+  .glass-search-pair .filter-row input::placeholder {color:var(--muted)}
+  .glass-search-pair > .filter-row:has(.search-suggest:not([hidden])) {z-index:17}
+  @media (prefers-reduced-motion:reduce) {
+    .glass-search-pair,.glass-search-pair > .filter-row,
+    .glass-search-pair > .filter-row .lg-search-content,
+    .glass-search-pair > .filter-row[hidden] .lg-search-content {transition:none}
+  }
   /* A nested trigger can be under the search box even at a high z-index.
      Raise its stacking ancestors for the full return as well. */
   .toolbar :is(.scope-bar,.sc-group,.meta,.account-menu,.filters,.search-box,.lg-picker,.filter-pill):has([data-lg-lifted]) {
@@ -260,7 +307,7 @@
     padding:21px 22px 17px;
     gap:12px;
   }
-  #glassScaleValue {margin-inline:0.55em auto;color:var(--accent);font-variant-numeric:tabular-nums}
+  #viewPopover .pop-label output {margin-inline:0.55em auto;color:var(--accent);font-variant-numeric:tabular-nums}
   #viewPopover .pop-label {color:var(--muted);font-size:var(--pv-body-type)}
   #viewPopover .pop-label b {color:var(--accent)}
   #viewPopover .switch {min-height:44px;line-height:1.3;font-size:var(--pv-body-type);color:var(--text);flex-direction:row-reverse}
@@ -422,9 +469,13 @@
     .toolbar .meta {grid-area:1 / 2 / 2 / -1}
     .toolbar .scope-bar {grid-area:2 / 1 / 3 / -1}
     .toolbar .filters {display:contents}
-    .toolbar .filter-pill {grid-area:3 / 1 / 4 / 3;min-width:0;padding-inline:4px}
+    .toolbar .filter-pill {grid-area:3 / 1 / 4 / 3;min-width:0;margin-inline-end:-14px}
+    .toolbar .filter-pill.lg-tool > button:first-child {width:36px}
     .toolbar .filter-switch .lg-switch {--lg-scale:.875}
-    .toolbar .search-box {grid-area:3 / 3 / 4 / -1}
+    .toolbar .glass-search-pair {grid-area:3 / 3 / 4 / -1;margin-inline-start:8px}
+    .glass-search-pair:has(> .filter-row:not([hidden])) {grid-template-columns:100% minmax(0,1fr);column-gap:0}
+    .glass-search-pair:has(> .filter-row:not([hidden])) > .search-box {visibility:hidden}
+    .glass-search-pair .filter-row .search-suggest {left:auto;right:0;width:min(430px,calc(100vw - 20px))}
     .toolbar .search-box .search-suggest {
       left:auto;
       right:0;
@@ -454,7 +505,6 @@
   }
   @media (max-width: 359px) {
     .toolbar {gap:5px;padding-inline:6px}
-    .toolbar .filter-pill {padding-inline:3px}
     .toolbar .meta {gap:4px}
     .toolbar .meta .account-btn {padding-right:6px}
     .toolbar .lg-picker .lg-picker-button {padding-inline:6px;font-size:11px}
@@ -469,7 +519,24 @@
     box-shadow:0 0 0 5px var(--wash);
     color:var(--text);
   }
-  .filter-row {position:relative;z-index:40}
+  .filter-row {position:relative}
+  :scope[data-glass-appearance=dark] .toolbar .meta :is(#counter,.queue-state:not(:empty)) {
+    justify-self:center;
+    padding-inline:.68em;
+    line-height:1.8;
+    border-radius:999px;
+    font-weight:500;
+    font-variant-numeric:tabular-nums;
+    transition:background-color 160ms ease,color 160ms ease;
+  }
+  :scope[data-glass-appearance=dark] .toolbar .meta #counter {
+    color:color-mix(in srgb,var(--text) 65%,var(--muted));
+  }
+  :scope[data-glass-appearance=dark] .toolbar[data-over-art] .meta :is(#counter,.queue-state:not(:empty)) {
+    background-color:color-mix(in srgb,var(--bg) calc(74% - 12% * var(--lg-clear) + 24% * var(--lg-dense)),transparent);
+    box-shadow:none;
+    color:var(--text);
+  }
   .grid-wrap {
     --overlap:var(--glass-overlap,0px);
     margin-top:calc(-1 * var(--overlap));
@@ -477,13 +544,13 @@
     scroll-padding-top:var(--overlap);
   }
   .app-body .grid-wrap {padding-inline:0}
-  body:has(> :is(.filter-row,.guard-banner,.pacer-banner):not([hidden])) .grid-wrap {--overlap:0px}
+  body:has(> :is(.guard-banner,.pacer-banner):not([hidden])) .grid-wrap {--overlap:0px}
   @media (max-width:570px) {
     .app-body .grid-wrap {padding-top:var(--overlap);padding-bottom:0}
     .toolbar .scope-bar {mask-image:linear-gradient(to right,black calc(100% - 12px),transparent)}
     .toolbar .sc-save {margin-right:12px}
   }
-  body:has(> :is(.filter-row,.guard-banner,.pacer-banner):not([hidden])) .toolbar > .lg-scroll-edge {
+  body:has(> :is(.guard-banner,.pacer-banner):not([hidden])) .toolbar > .lg-scroll-edge {
     display:none;
   }
 }
@@ -499,7 +566,8 @@
   #viewPopover :is(.pop-label,.glass-tint-scale,.glass-tint-hint) {
     color:color-mix(in srgb,var(--muted),var(--text) calc(85% * var(--lg-clear)));
   }
-  :is(#glassScaleField,#glassTintField,#glassBlurField) {gap:4px;flex:none}
+  :is(#glassScaleField,#glassTintField,#glassBlurField,#glassEdgeField) {gap:4px;flex:none}
+  #glassEdgeField .pop-label:not(:first-child) {margin-top:6px}
   .glass-tint-preview {
     position:relative;
     display:flex;

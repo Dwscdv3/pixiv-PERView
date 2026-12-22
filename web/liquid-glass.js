@@ -563,21 +563,18 @@ var LiquidGlassJS = (() => {
   function lightPosition(r, x, y, sx = 1, sy = 1) {
     return "ellipse " + (r / sx).toFixed(2) + "px " + (r / sy).toFixed(2) + "px at " + x.toFixed(2) + "px " + y.toFixed(2) + "px";
   }
-  function buttonField(contact, spread, fx, fy, width, height, face, contour) {
+  function controlRelease(radius, elapsed, spread = 0, halfWidth = 0.4625) {
+    const t = clamp(elapsed / releaseTime, 0, 1);
+    const travel = 0.3 * releaseTime * (t + 0.6 * (1 - (1 - t) ** 3));
+    return releaseProfile(radius, radius + travel / halfWidth, t, mix(0.2, 0.12, spread));
+  }
+  function buttonField(contact, spread, fx, fy, width, height, face) {
     const [sx, , , sy, tx, ty] = face || [1, 0, 0, 1, 0, 0];
     const focused = contact.diameter * (contact.direct ? 3 : 1.5);
     const initial = focused * (1 + spread);
     let r = initial, strength = mix(1, 0.59, spread);
     if (contact.elapsed) {
-      const reach = lightReach(
-        width,
-        height,
-        clamp(fx, 0, 1) * width,
-        clamp(fy, 0, 1) * height,
-        contour?.span ?? Math.min(width, height) / 2,
-        contour?.power
-      );
-      const wave = releaseField(initial, Math.max(initial * 1.5, reach / 0.375), contact.elapsed, spread);
+      const wave = controlRelease(initial, contact.elapsed, spread);
       r = wave.width;
       strength *= wave.fade * wave.density;
     }
@@ -621,14 +618,16 @@ var LiquidGlassJS = (() => {
     return Math.sqrt(maximum);
   }
   var releaseTime = 300;
-  var minimumSpreadSpeed = 0.1;
   function releaseField(initial, reach, elapsed, spread = 0) {
     const t = clamp(elapsed / releaseTime, 0, 1);
-    const minimum = reach > 0 ? minimumSpreadSpeed * releaseTime : 0;
+    const minimum = reach > 0 ? 0.1 * releaseTime : 0;
     const extra = Math.max(0, reach - initial - minimum);
     const travel = 1 - (1 - t) ** 3 * (1 + 2 * t);
     const width = initial + minimum * t + extra * travel;
-    const core = 1 - mix(0.26, 0.12, spread) * smooth(0, 80, elapsed);
+    return releaseProfile(initial, width, t, mix(0.26, 0.12, spread));
+  }
+  function releaseProfile(initial, width, t, loss) {
+    const core = 1 - loss * smooth(0, 80, t * releaseTime);
     const fade2 = (1 - smooth(0, 1, t)) * core;
     return { width, fade: fade2, density: 0.64 + 0.36 * Math.sqrt(initial / width) };
   }
@@ -1402,18 +1401,14 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
   var stops2 = [0, 0.18, 0.36, 0.55, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.3, 2.65, 3.1, 3.6, 4.2];
   var gaussian = (x) => Math.exp(-0.5 * x * x);
   var valid = (v, fallback) => Number.isFinite(v) && v > 0 ? v : fallback;
-  function panelProfile(radius, spreadRadius, spread, release = 0, opacity = 1, reach = 0) {
-    const { width, fade: fade2, density } = releaseField(
-      mix(radius, spreadRadius, spread),
-      reach,
-      release,
-      spread
-    );
+  function panelProfile(radius, spreadRadius, spread, release = 0, opacity = 1, reach = 0, control = false) {
+    const initial = mix(radius, spreadRadius, spread);
+    const soft = mix(1.09, 1.25, spread);
+    const { width, fade: fade2, density } = control ? controlRelease(initial, release, spread, Math.sqrt(2 * Math.LN2) * soft) : releaseField(initial, reach, release, spread);
     const energy = opacity * fade2 * density;
     const strength = mix(1, 0.59, spread) * energy;
     const inkStrength = mix(3.4, 1.7, spread) * energy;
     const inkSoft = mix(1.09, 1.36, spread);
-    const soft = mix(1.09, 1.25, spread);
     function envelope(distance, softness) {
       const d = distance / width;
       return gaussian(d / softness) * (1 - smooth(3.1, 4.2, d));
@@ -1533,10 +1528,16 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
       if (!rect.width || !rect.height) return this.resetPaint();
       const sx = node.offsetWidth / rect.width, sy = node.offsetHeight / rect.height;
       const px2 = (x - rect.left) * sx - node.clientLeft, py = (y - rect.top) * sy - node.clientTop;
-      let reach = elapsed ? reachOf(node, node.offsetWidth, node.offsetHeight, px2, py) : 0;
-      if (elapsed && this.control)
-        reach = Math.max(reach, 1.5 * mix(this.radius, this.spreadRadius, spread));
-      const profile = panelProfile(this.radius, this.spreadRadius, spread, elapsed, opacity, reach);
+      const reach = elapsed && !this.control ? reachOf(node, node.offsetWidth, node.offsetHeight, px2, py) : 0;
+      const profile = panelProfile(
+        this.radius,
+        this.spreadRadius,
+        spread,
+        elapsed,
+        opacity,
+        reach,
+        this.control
+      );
       if (profile.strength < 5e-4) return this.resetPaint();
       const dark = node.closest("[data-theme]")?.dataset.theme === "dark";
       const hdr = this.wide && this.hdr.matches;
@@ -2173,7 +2174,7 @@ fn contour(pos:vec2f,size:vec2f,r:f32,n:f32)->vec3f{
           content.style.setProperty("--lg-caret-x", -origin * w * lift / glass.face[0] + "px");
         } else content.style.removeProperty("--lg-caret-x");
       }
-      const field = beam && size ? buttonField(beam, beam.mix, fx, fy, w, h, glass.face, glass.contour) : null;
+      const field = beam && size ? buttonField(beam, beam.mix, fx, fy, w, h, glass.face) : null;
       const intensity = shine * (field?.strength ?? 1);
       const darkSymbol = flash(field || motion.matches || accent ? 0 : state.symbol.x * shine);
       light.el.style.transform = transform;

@@ -493,8 +493,12 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   height: calc(24px * var(--lg-scale, var(--lg-base-scale)));
 }
 .lg-switch {
-  width: calc(64px * var(--lg-scale, var(--lg-base-scale)));
-  height: round(nearest, 38px * var(--lg-scale, var(--lg-base-scale)), 1px);
+  --lg-switch-unit: var(--lg-scale, var(--lg-base-scale));
+  --lg-switch-height: round(nearest, 38px * var(--lg-switch-unit), 1px);
+  --lg-switch-inset-x: calc(1px * var(--lg-switch-unit));
+  --lg-switch-inset-y: calc(5px * var(--lg-switch-unit));
+  width: calc(64px * var(--lg-switch-unit));
+  height: var(--lg-switch-height);
   flex: none;
 }
 .lg-range {
@@ -544,8 +548,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   background: var(--lg-accent, #007aff);
 }
 .lg-switch .lg-track {
-  inset: calc(5px * var(--lg-scale, var(--lg-base-scale)))
-    calc(1px * var(--lg-scale, var(--lg-base-scale)));
+  inset: var(--lg-switch-inset-y) var(--lg-switch-inset-x);
   background: #90909858;
 }
 .lg-switch .lg-track-fill {
@@ -2986,6 +2989,72 @@ dialog.lg-photo-view::backdrop {
 .lg-ui.lg-toolbar .lg-tool > button svg {
   width: round(nearest, 17px * var(--lg-scale, var(--lg-base-scale)), 1px);
   height: round(nearest, 17px * var(--lg-scale, var(--lg-base-scale)), 1px);
+}
+/* One lens around several native actions. Only the shared content plane
+   follows the glass. Each button keeps its full-height hit area. */
+.lg-ui.lg-toolbar .lg-tool[data-glass-control] {
+  padding: 0;
+}
+.lg-ui.lg-toolbar .lg-tool[data-glass-control] > [data-glass-content] {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  --lg-tool-pad: round(nearest, var(--lg-tool-height) / 12, 1px);
+}
+.lg-ui.lg-toolbar .lg-tool > [data-glass-content] > button {
+  position: relative;
+  isolation: isolate;
+  display: inline-grid;
+  place-items: center;
+  min-width: var(--lg-tool-height);
+  height: 100%;
+  padding: 0 var(--lg-tool-inset);
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  outline-offset: calc(-1 * var(--lg-tool-pad));
+}
+.lg-ui.lg-toolbar .lg-tool > [data-glass-content] > button::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: var(--lg-tool-pad) 1px;
+  border-radius: 999px;
+}
+.lg-ui.lg-toolbar .lg-tool > [data-glass-content] > button:first-child::before {
+  inset-inline-start: var(--lg-tool-pad);
+}
+.lg-ui.lg-toolbar .lg-tool > [data-glass-content] > button:last-child::before {
+  inset-inline-end: var(--lg-tool-pad);
+}
+.lg-ui.lg-toolbar .lg-tool > [data-glass-content] > button[aria-pressed='true'] {
+  color: var(--lg-accent);
+}
+.lg-ui.lg-toolbar .lg-tool > [data-glass-content] > button[aria-pressed='true']::before {
+  background: color-mix(in srgb, currentColor 17%, transparent);
+}
+.lg-ui.lg-toolbar .lg-tool > [data-glass-content] > button:enabled:active::before {
+  background: color-mix(in srgb, currentColor 25%, transparent);
+}
+.lg-ui.lg-toolbar .lg-tool > [data-glass-content] > button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+/* Align the visible track, not its larger native input, with the rounded end. */
+.lg-ui.lg-toolbar .lg-tool:has(> label > .lg-switch) {
+  padding: 0;
+}
+.lg-ui.lg-toolbar .lg-tool:has(> label > .lg-switch) > button:first-child {
+  width: var(--lg-tool-height);
+}
+.lg-ui.lg-toolbar .lg-tool > label > .lg-switch {
+  margin-inline-end: calc(
+    (var(--lg-tool-height) - var(--lg-switch-height)) / 2 + var(--lg-switch-inset-y) -
+      var(--lg-switch-inset-x)
+  );
 }
 /* Compact groups use the same shapes and typeface as full-size actions. */
 .lg-ui .lg-action[data-lg-icon] {

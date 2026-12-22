@@ -10,8 +10,8 @@
 <link rel="icon" href="/favicon.svg?v=7" type="image/svg+xml" sizes="any">
 <link rel="stylesheet" href="style.css?v=103">
 <link rel="stylesheet" href="novel-reader.css?v=6">
-<link rel="stylesheet" href="liquid-glass.css?v=20">
-<link rel="stylesheet" href="glass-ui.css?v=18">
+<link rel="stylesheet" href="liquid-glass.css?v=21">
+<link rel="stylesheet" href="glass-ui.css?v=22">
 </head>
 <body>
 
@@ -344,13 +344,27 @@
   </div>
 
   <div class="pop-field" id="glassEdgeField" hidden>
-    <span class="pop-label">顶栏背景</span>
-    <div id="glassEdge" role="group" aria-label="顶栏背景">
-      <button type="button">关闭</button>
-      <button type="button">变暗</button>
-      <button type="button">模糊</button>
-      <button type="button">叠加</button>
+    <div class="pop-label">
+      <label for="glassEdgeBlur">顶栏模糊</label>
+      <output for="glassEdgeBlur" id="glassEdgeBlurValue">4 px</output>
+      <button id="glassEdgeBlurReset" type="button" aria-label="恢复默认顶栏模糊">默认</button>
     </div>
+    <div class="glass-tint-scale lg-slider-row">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>
+      <input type="range" id="glassEdgeBlur" min="0" max="48" step="1" value="4" aria-describedby="glassEdgeHint">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6" stroke="none" fill="currentColor" style="filter:blur(2px)"/></svg>
+    </div>
+    <div class="pop-label">
+      <label for="glassEdgeDim">顶栏变暗</label>
+      <output for="glassEdgeDim" id="glassEdgeDimValue">40%</output>
+      <button id="glassEdgeDimReset" type="button" aria-label="恢复默认顶栏变暗">默认</button>
+    </div>
+    <div class="glass-tint-scale lg-slider-row">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+      <input type="range" id="glassEdgeDim" min="0" max="100" step="1" value="40" aria-describedby="glassEdgeHint">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.8 13.5A9 9 0 0 1 10.5 3.2a9 9 0 1 0 10.3 10.3Z"/></svg>
+    </div>
+    <span class="glass-tint-hint" id="glassEdgeHint">向下滚动作品列表，查看顶栏背后的渐变</span>
   </div>
 
   <div class="pop-field">
@@ -871,8 +885,8 @@
 <script src="novel-curl.js?v=2"></script>
 <script src="novel-pages.js?v=3"></script>
 <script src="novel-reader.js?v=5"></script>
-<script src="liquid-glass.js?v=26"></script>
-<script src="glass-ui.js?v=16"></script>
+<script src="liquid-glass.js?v=28"></script>
+<script src="glass-ui.js?v=19"></script>
 <script src="app.js?v=158"></script>
 <script src="edge-scroll.js?v=7"></script>
 </body>

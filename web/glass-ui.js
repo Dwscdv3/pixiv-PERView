@@ -39,40 +39,64 @@ function createGlassAppearance(lib, root, scheme) {
 }
 
 // The toolbar and the controls on it have separate blur settings. Keep
-// the default inexpensive: a low-opacity shade with no backdrop passes.
+// the default subtle and respect existing mode choices on upgrade.
 function createGlassEdge(lib, toolbar, grid, field, resetView) {
-  const key = 'perview.liquid-glass.edge.v1';
-  const choices = ['off', 'dim', 'blur', 'both'];
-  const normal = 'dim';
-  const settings = (mode) => ({
-    blur: mode === 'blur' || mode === 'both' ? 12 : 0,
-    dim: mode === 'dim' || mode === 'both' ? 0.1 : 0,
-  });
-  let initial = normal;
-  try {
-    const saved = localStorage.getItem(key);
-    if (choices.includes(saved)) initial = saved;
-  } catch {
-    // Optional per-browser preference.
+  function read(key) {
+    try { return localStorage.getItem('perview.liquid-glass.' + key); } catch { return null; }
   }
-  const edge = new lib.GlassScrollEdge(toolbar, {
-    scrollTarget: grid, distance: 46, adaptive: false, style: 'gradient', ...settings(initial),
-  });
-  field.parentElement.hidden = false;
-  const control = new lib.GlassSegment(field, { selected: choices.indexOf(initial) });
-  const apply = (mode) => {
-    if (!mode) return;
-    edge.setGradient(settings(mode));
-    try {
-      localStorage.setItem(key, mode);
-    } catch {
-      // Keep this session usable with site storage disabled.
+  const mode = read('edge.v1');
+  function level(name, unit, legacyPeak) {
+    const id = '#glassEdge' + name;
+    const input = field.querySelector(id);
+    const output = field.querySelector(id + 'Value');
+    const reset = field.querySelector(id + 'Reset');
+    const key = 'edge.' + name.toLowerCase();
+    const normal = Number(input.defaultValue);
+    const valid = (v) => /^\d+$/.test(v) && Number(v) <= Number(input.max);
+    const saved = read(key + '.v2');
+    if (valid(saved)) input.value = saved;
+    else if (['off', 'dim', 'blur', 'both'].includes(mode)) {
+      // Migrate each effect independently. Old sliders remembered a nonzero
+      // strength even when the corresponding mode was disabled.
+      const last = read(key + '.v1');
+      const enabled = mode === 'both' || mode === name.toLowerCase();
+      input.value = enabled ? (valid(last) ? last : String(legacyPeak)) : '0';
     }
-  };
-  field.addEventListener('glassselect', (e) => apply(choices[e.detail.index]));
-  resetView.addEventListener('click', () => {
-    control.select(choices.indexOf(normal), { silent: true });
-    apply(normal);
+    const value = () => input.valueAsNumber;
+    const slider = new lib.GlassSlider(input);
+    function label() {
+      output.textContent = value() + unit;
+      input.setAttribute('aria-valuetext', value() ? output.textContent : '关闭');
+      reset.disabled = value() === normal;
+    }
+    function save() {
+      try { localStorage.setItem('perview.liquid-glass.' + key + '.v2', input.value); } catch {
+        // This session still works when storage is blocked.
+      }
+    }
+    function update() {
+      label();
+      edge.setGradient(settings());
+    }
+    function restore() {
+      input.value = input.defaultValue;
+      slider.refresh();
+      update();
+      save();
+    }
+    label();
+    input.addEventListener('input', update);
+    input.addEventListener('change', save);
+    reset.addEventListener('click', restore);
+    resetView.addEventListener('click', restore);
+    return value;
+  }
+  field.hidden = false;
+  const blur = level('Blur', ' px', 12);
+  const dim = level('Dim', '%', 10);
+  const settings = () => ({ blur: blur(), dim: dim() / 100 });
+  const edge = new lib.GlassScrollEdge(toolbar, {
+    scrollTarget: grid, distance: 46, adaptive: false, style: 'gradient', ...settings(),
   });
 }
 
@@ -339,7 +363,7 @@ function applyGlassForm(root) {
 function mountGlassForms(lib, els) {
   const fields = new Map();
   const search = (node) => fields.set(node, new lib.GlassSearch(node));
-  const tools = [els.authorFilter, els.sideQuery.parentElement, els.tagMinWorkWrap, els.defaultFilter.parentElement];
+  const tools = [els.authorFilter, els.sideQuery.parentElement, els.tagMinWorkWrap];
   for (const row of tools) {
     row.classList.add('lg-toolbar', 'lg-ui');
     lib.GlassGroup.connect(row, { contactOnly: true });
@@ -533,7 +557,7 @@ function createGlassUI(els) {
   els.accountAvatar.classList.add('lg-avatar');
   els.filterPill.classList.add('lg-tool');
   els.optReset.classList.add('lg-action');
-  for (const btn of document.querySelectorAll('#glassScaleReset, #glassTintReset, #glassBlurReset')) {
+  for (const btn of document.querySelectorAll('#glassScaleReset, #glassTintReset, #glassBlurReset, #glassEdgeBlurReset, #glassEdgeDimReset')) {
     btn.classList.add('lg-action');
     btn.setAttribute('data-lg-inline', '');
   }
@@ -550,7 +574,7 @@ function createGlassUI(els) {
     root.style.setProperty('--glass-overlap', height + 'px');
   };
   const onScroll = () => toolbar.toggleAttribute('data-over-art', grid.scrollTop > 10);
-  createGlassEdge(lib, toolbar, grid, document.getElementById('glassEdge'), els.optReset);
+  createGlassEdge(lib, toolbar, grid, document.getElementById('glassEdgeField'), els.optReset);
   new ResizeObserver(updateOverlap).observe(toolbar);
   grid.addEventListener('scroll', onScroll, { passive: true });
   updateOverlap();
@@ -573,6 +597,14 @@ function createGlassUI(els) {
   for (const [node, side] of [[els.btnLeft, 'left'], [els.btnRight, 'right']]) {
     node.addEventListener('click', () => { root.dataset.topPanel = side; });
   }
+  // Keep both editors and their suggestion lists in the original search slot.
+  // The application still owns visibility, focus, selection and persistence.
+  const pair = document.createElement('div');
+  pair.className = 'glass-search-pair';
+  const searchBox = els.search.closest('.search-box');
+  searchBox.before(pair);
+  pair.append(els.filterBox, searchBox);
+  els.defaultFilter.setAttribute('aria-label', '默认过滤条件');
   // Keep suggestions outside the deforming input so their hit area is stable.
   const search = new lib.GlassSearch(els.search);
   const example = els.search.placeholder;
@@ -620,7 +652,18 @@ function createGlassUI(els) {
   });
 
   function mountScopes() {
-    for (const node of els.scopeBar.querySelectorAll('button')) button(node);
+    for (const group of els.scopeBar.querySelectorAll('.sc-group')) {
+      const actions = document.createElement('div');
+      actions.setAttribute('data-glass-content', '');
+      actions.append(...group.childNodes);
+      group.append(actions);
+      group.classList.add('lg-tool');
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', actions.firstElementChild.dataset.dim === 'sources' ? '收藏来源' : '作品类型');
+      group.setAttribute('data-glass-control', '');
+      new lib.LiquidGlass(group, lib.buttonMaterial);
+    }
+    for (const node of els.scopeBar.querySelectorAll(':scope > button')) button(node);
     toolbarGlass.refresh();
   }
   return {

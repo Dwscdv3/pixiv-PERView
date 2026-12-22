@@ -103,7 +103,7 @@ test('不允许访问浏览器存储时可以临时切换外观', () => {
 });
 
 
-test('顶栏默认只压暗，恢复默认和切换模式不改变控件模糊设置', () => {
+test('顶栏渐变独立调节、保存和复位，兼容旧的顶栏模式', () => {
   const name = 'perview.liquid-glass.edge.v1';
   const stored = new Map([[name, 'invalid'], ['perview.liquid-glass.blur.v1', '81']]);
   function setup(block = false) {
@@ -113,7 +113,17 @@ test('顶栏默认只压暗，恢复默认和切换模式不改变控件模糊�
     };
     const context = browser({ localStorage });
     const reset = new EventTarget();
-    const field = Object.assign(new EventTarget(), { parentElement: { hidden: true } });
+    const elements = {};
+    for (const [kind, initial, max] of [['Blur', 4, 48], ['Dim', 40, 100]]) {
+      const id = '#glassEdge' + kind;
+      const input = elements[id] = Object.assign(new EventTarget(), {
+        max, defaultValue: String(initial), value: String(initial), setAttribute(k, v) { this[k] = v; },
+      });
+      Object.defineProperty(input, 'valueAsNumber', { get() { return Number(input.value); } });
+      elements[id + 'Reset'] = new EventTarget();
+      elements[id + 'Value'] = { textContent: '' };
+    }
+    const panel = { hidden: true, querySelector: (selector) => elements[selector] };
     const seen = [];
     context.createGlassEdge({
       GlassScrollEdge: class {
@@ -123,31 +133,44 @@ test('顶栏默认只压暗，恢复默认和切换模式不改变控件模糊�
         }
         setGradient({ blur, dim }) { seen.push([blur, dim]); }
       },
-      GlassSegment: class {
-        constructor(host, { selected }) { field.selected = selected; }
-        select(index, { silent }) { assert.equal(silent, true); field.selected = index; }
-      },
-    }, {}, {}, field, reset);
-    assert.equal(field.parentElement.hidden, false);
-    return { seen, field, reset, choose(index) {
-      field.dispatchEvent(new CustomEvent('glassselect', { detail: { index } }));
+      GlassSlider: class { refresh() {} },
+    }, {}, {}, panel, reset);
+    assert.equal(panel.hidden, false);
+    return { seen, reset, elements, move(kind, value) {
+      const input = elements['#glassEdge' + kind];
+      input.value = String(value);
+      input.dispatchEvent(new Event('input'));
+      input.dispatchEvent(new Event('change'));
     } };
   }
   const first = setup();
-  assert.equal(first.field.selected, 1);
-  for (const i of [0, 2, 3]) first.choose(i);
-  assert.deepEqual(first.seen, [[0, 0.1], [0, 0], [12, 0], [12, 0.1]]);
-  assert.equal(stored.get(name), 'both');
+  assert.deepEqual(first.seen[0], [4, 0.4]);
+  first.move('Blur', 48);
+  first.move('Dim', 100);
+  assert.deepEqual(first.seen.at(-1), [48, 1]);
+  first.move('Blur', 0);
+  first.move('Dim', 37);
   const next = setup();
-  assert.equal(next.field.selected, 3);
+  assert.deepEqual(next.seen[0], [0, 0.37]);
+  next.move('Blur', 16);
+  assert.equal(next.elements['#glassEdgeBlurValue'].textContent, '16 px');
+  next.elements['#glassEdgeDimReset'].dispatchEvent(new Event('click'));
+  assert.deepEqual(next.seen.at(-1), [16, 0.4]);
   next.reset.dispatchEvent(new Event('click'));
-  assert.equal(next.field.selected, 1);
-  assert.deepEqual(next.seen.at(-1), [0, 0.1]);
-  assert.equal(stored.get(name), 'dim');
+  assert.deepEqual(setup().seen[0], [4, 0.4]);
+  stored.delete('perview.liquid-glass.edge.blur.v2');
+  stored.delete('perview.liquid-glass.edge.dim.v2');
+  stored.set(name, 'blur');
+  assert.deepEqual(setup().seen[0], [12, 0]);
+  stored.set(name, 'off');
+  assert.deepEqual(setup().seen[0], [0, 0]);
+  stored.set(name, 'both');
+  stored.set('perview.liquid-glass.edge.dim.v1', '32');
+  assert.deepEqual(setup().seen[0], [12, 0.32]);
   const temporary = setup(true);
-  temporary.choose(2);
-  assert.deepEqual(temporary.seen.at(-1), [12, 0]);
-  assert.equal(stored.get(name), 'dim');
+  temporary.move('Dim', 0);
+  assert.deepEqual(temporary.seen.at(-1), [4, 0]);
+  assert.equal(stored.get(name), 'both');
   assert.equal(stored.get('perview.liquid-glass.blur.v1'), '81');
 });
 
