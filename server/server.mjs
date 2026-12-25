@@ -8600,7 +8600,7 @@ function serveStatic(req, res, url) {
   sendFile(res, filePath, CONTENT_TYPES[ext] ?? 'application/octet-stream');
 }
 
-const session = createSessionGate(accountSwitchBlocked);
+const session = createSessionGate(accountSwitchBlocked, () => state.uid);
 const server = http.createServer(async (req, res) => {
   try {
     const url = req.url ?? '/';
@@ -8618,8 +8618,14 @@ const server = http.createServer(async (req, res) => {
       const route = url.split('?')[0];
       const change = /^\/api\/accounts\/(?:switch|\d+\/cookie)\/?$/.test(route) && req.method !== 'GET';
       const config = route === '/api/config' && req.method === 'POST';
-      return await session.run({ change, config }, () => handleApi(req, res, url),
-        (error) => sendJson(res, 409, { error }));
+      let expectedUid = req.headers['x-perview-account'];
+      // <img> 不能加请求头。头像缺失时 GET 会补抓资料，连同 HEAD 重试一起校验。
+      if (expectedUid === undefined && route.startsWith('/api/avatar/')) {
+        const uid = searchParams(url).get('uid');
+        if (uid !== null) expectedUid = uid || '-';
+      }
+      return await session.run({ change, config, expectedUid }, () => handleApi(req, res, url),
+        (error, code) => sendJson(res, 409, { error, code }));
     }
 
     return serveStatic(req, res, url);

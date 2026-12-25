@@ -55,6 +55,8 @@
 
   const items = [];
   let scheduled = false;
+  let geometryDirty = false;
+  const scrolled = new Set();
 
   function clamp(v, lo, hi) {
     return v < lo ? lo : v > hi ? hi : v;
@@ -64,9 +66,25 @@
     const el = item.el;
     const rect = el.getBoundingClientRect();
     const maxScroll = el.scrollHeight - el.clientHeight;
+    // 滚动内容可以穿过浮动顶栏下方。轨道只占可见直边，滑块、
+    // 点按定位和拖动共用这段长度，滚动范围仍取自真实容器。
+    let start = 0;
+    let end = 0;
+    let overlap = 0;
+    let inset = 0;
+    if (maxScroll > 1 && document.documentElement.hasAttribute('data-glass-appearance')) {
+      const css = getComputedStyle(el);
+      inset = 3;
+      const right = item.side === 'right';
+      const corner = (value) => Math.min(rect.height / 2, parseFloat(value) || 0);
+      overlap = parseFloat(css.scrollPaddingTop) || 0;
+      start = Math.max(overlap, corner(right ? css.borderTopRightRadius : css.borderTopLeftRadius));
+      end = corner(right ? css.borderBottomRightRadius : css.borderBottomLeftRadius);
+    }
+    const height = rect.height - start - end;
 
     // 容器被折叠、弹窗没打开、内容不够一屏时 rect 为 0 或没得滚，条收起来
-    if (rect.width <= 0 || rect.height <= 0 || maxScroll <= 1) {
+    if (el.inert || rect.width <= 0 || height <= 0 || maxScroll <= 1) {
       item.visible = false;
       item.bar.classList.remove('es-on');
       return;
@@ -75,38 +93,64 @@
     item.visible = true;
     item.bar.classList.add('es-on');
 
-    const left = item.side === 'left' ? rect.left : rect.right - item.width;
+    const left = item.side === 'left' ? rect.left + inset : rect.right - item.width - inset;
     item.bar.style.left = Math.round(left) + 'px';
-    item.bar.style.top = Math.round(rect.top) + 'px';
-    item.bar.style.height = Math.round(rect.height) + 'px';
+    item.bar.style.top = Math.round(rect.top + start) + 'px';
+    item.bar.style.height = Math.round(height) + 'px';
 
-    const trackH = Math.max(0, rect.height - item.pad * 2);
+    const trackH = Math.max(0, height - item.pad * 2);
     const thumbH = Math.min(
       trackH,
-      Math.max(MIN_THUMB, Math.round((trackH * el.clientHeight) / el.scrollHeight)),
+      Math.max(MIN_THUMB, Math.round((trackH * (el.clientHeight - overlap)) / (el.scrollHeight - overlap))),
     );
     const maxTop = Math.max(0, trackH - thumbH);
-    const top = maxScroll > 0 ? (el.scrollTop / maxScroll) * maxTop : 0;
-
     item.trackH = trackH;
     item.thumbH = thumbH;
     item.maxTop = maxTop;
     item.maxScroll = maxScroll;
-    item.thumbTop = item.pad + top;
-
     item.thumb.style.height = thumbH + 'px';
-    item.thumb.style.top = item.thumbTop + 'px';
+    moveThumb(item);
   }
 
-  function syncAll() {
+  function moveThumb(item) {
+    const top = item.pad + (item.el.scrollTop / item.maxScroll) * item.maxTop;
+    item.thumbTop = top;
+    // 保留原来的拖动精度，绘制位置对齐设备像素。移动不重新排版滑块。
+    const y = Math.round(top * devicePixelRatio) / devicePixelRatio;
+    item.thumb.style.transform = `translate3d(0,${y}px,0)`;
+  }
+
+  function flush() {
     scheduled = false;
-    for (const item of items) sync(item);
+    for (const item of items) {
+      if (geometryDirty) {
+        sync(item);
+      } else if (scrolled.has(item)) {
+        const { el } = item;
+        if (!item.visible || el.scrollHeight - el.clientHeight !== item.maxScroll) sync(item);
+        else moveThumb(item);
+      }
+    }
+    geometryDirty = false;
+    scrolled.clear();
+  }
+
+  function queueFrame() {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(flush);
   }
 
   function schedule() {
-    if (scheduled) return;
-    scheduled = true;
-    requestAnimationFrame(syncAll);
+    geometryDirty = true;
+    queueFrame();
+  }
+
+  function onScroll(item) {
+    // 嵌套滚动区（例如下载失败列表）会跟着外层移动，仍需重新定位。
+    if (item.hasNestedTrack) return schedule();
+    scrolled.add(item);
+    queueFrame();
   }
 
   function scrollToThumbTop(item, thumbTop) {
@@ -143,6 +187,7 @@
 
     const thumb = document.createElement('div');
     thumb.className = 'edge-scroll-thumb';
+    thumb.style.top = '0';
     bar.appendChild(thumb);
     document.body.appendChild(bar);
 
@@ -203,13 +248,18 @@
       e.preventDefault();
     }, { passive: false });
 
-    item.el.addEventListener('scroll', schedule, { passive: true });
+    item.el.addEventListener('scroll', () => onScroll(item), { passive: true });
 
     // 容器尺寸变化：侧栏折叠、弹窗开关、窗口缩放都会走到这里
     new ResizeObserver(schedule).observe(el);
 
-    // 内容是分页追加或每次重画的，容器尺寸不一定变，得盯着子节点
-    new MutationObserver(schedule).observe(el, { childList: true, subtree: true });
+    // 网格总高由虚拟列表的占位元素控制。换行、图片加载时无需逐一重测
+    // 所有轨道；切换封面叠加时即使原地复用全部卡片，也能同步新的滚动范围。
+    const spacer = el.querySelector(':scope > .grid');
+    if (spacer) new ResizeObserver(() => onScroll(item)).observe(spacer);
+    new MutationObserver(schedule).observe(el, {
+      childList: !spacer, subtree: !spacer, attributeFilter: ['inert'],
+    });
 
     items.push(item);
     return item;
@@ -217,6 +267,10 @@
 
   for (const cfg of TARGETS) {
     for (const el of document.querySelectorAll(cfg.sel)) buildItem(el, cfg);
+  }
+
+  for (const item of items) {
+    item.hasNestedTrack = items.some((other) => item !== other && item.el.contains(other.el));
   }
 
   // 顶部横幅出现/消失会把整个 app-body 往下推，容器尺寸可能不变但位置变了

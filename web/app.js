@@ -67,7 +67,7 @@ for (const id of [
   'artistFetchStart', 'artistFetchMeta', 'artistFetchBar', 'artistFetchFill',
   'artistProfileStart', 'artistProfileMeta', 'artistProfileBar', 'artistProfileFill',
   'artistFetchModal', 'afClose', 'afCancel', 'afGo', 'afSkip', 'afCountFiltered', 'afCountAll',
-  'reload', 'sideLeft', 'sideTabs', 'scopeBar', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
+  'reload', 'sideLeft', 'sideRight', 'sideTabs', 'scopeBar', 'sideQuery', 'sideList', 'btnLeft', 'btnRight',
   'authorFilter', 'followsRefresh', 'authorSort',
   'addAuthor', 'addAuthorDialog', 'addAuthorForm', 'addAuthorInput', 'addAuthorError',
   'addAuthorCancel', 'addAuthorSubmit',
@@ -110,6 +110,9 @@ for (const id of [
   els[id] = document.getElementById(id);
 }
 
+// 实验性外观只接管表现与手势。缺少组件脚本时仍走原有控件和定位逻辑。
+const glassUI = globalThis.createGlassUI?.(els);
+
 /* ── 慢接口诊断 ──────────────────────────────────────────────
  * 只在列表类接口上记端到端耗时（含网络 + 服务端 + 解析 JSON），用来区分
  * 「服务端慢」还是「浏览器渲染慢」。默认超过 200ms 才打，地址栏带 ?timing=1
@@ -137,17 +140,53 @@ function reportApiTiming(path, res, startedAt, data) {
   );
 }
 
+// 归属只在第一次读到状态时绑定。轮询和另一个标签页的切号都不能改绑旧卡片。
+let pageAccount;
+let accountConflict;
+
+function changedAccount() {
+  if (!accountConflict) {
+    const message = '当前账号已变更，请刷新页面后再操作';
+    accountConflict = Object.assign(new Error(message), {
+      status: 409, data: { code: 'ACCOUNT_CHANGED', error: message },
+    });
+    toast(message, 'warn', 10000);
+  }
+  return accountConflict;
+}
+
 async function api(path, options) {
+  if (accountConflict) throw accountConflict;
+  const reading = /^(GET|HEAD)$/i.test(options?.method ?? 'GET');
+  if (pageAccount !== undefined) {
+    const headers = new Headers(options?.headers);
+    headers.set('X-PERView-Account', pageAccount);
+    options = { ...options, headers };
+  } else if (!reading || (path !== '/api/state' && path !== '/api/settings')) {
+    throw new Error('正在读取账号信息，请稍后再试');
+  }
   const startedAt = performance.now();
   const res = await fetch(path, options);
   const data = await res.json().catch(() => ({}));
   reportApiTiming(path, res, startedAt, data);
+  if (res.status === 409 && data.code === 'ACCOUNT_CHANGED') throw changedAccount();
+  // 旧页不接收迟到的读取或重试提示。切号、分享、收藏等可能在旧账号下已
+  // 成功，不能因轮询的 409 先到就误报失败。下一次调用仍会在发出前拦下。
+  if (accountConflict && (reading || !res.ok)) throw accountConflict;
   if (!res.ok) {
     const error = new Error(data.error || `HTTP ${res.status}`);
     // 业务错误码要能传到调用方（例如 TAGS_FULL 需要弹「挑一个删」的窗）
     error.status = res.status;
     error.data = data;
     throw error;
+  }
+  if (path === '/api/state') {
+    const uid = data.account?.uid;
+    if (uid == null) throw new Error('未能确认账号，请刷新页面重试');
+    const owner = String(uid) || '-';
+    // 两个首次请求都可能在没有请求头时发出，后返回的不能覆盖先到的一方。
+    if (pageAccount !== undefined && pageAccount !== owner) throw changedAccount();
+    pageAccount = owner;
   }
   return data;
 }
@@ -197,6 +236,12 @@ function renderEmptyStage(record, kind) {
 
   const wrap = document.createElement('div');
   wrap.className = 'lb-empty-inner';
+
+  if (kind === 'loading') {
+    wrap.textContent = '正在载入作品…';
+    box.appendChild(wrap);
+    return;
+  }
 
   if (kind === 'ugoira') {
     // 下载和编码都由后端负责，这里只负责说清楚「在等什么」——
@@ -313,33 +358,7 @@ els.lbEmpty.addEventListener('click', (event) => {
     return;
   }
 
-  if (target.dataset.downloadRecord && lb.record) {
-    const record = lb.record;
-    target.disabled = true;
-    startPolling();
-    postJson('/api/download', { pid: record.pid, mode: 'full' })
-      .then(() => {
-        toast('已加入下载队列');
-        // 下载是异步的：轮询到这一页真的落盘了再刷新舞台
-        const timer = setInterval(async () => {
-          try {
-            const data = await api(`/api/media/${record.pid}/0`);
-            if (data.hasCompressed || data.hasOriginal) {
-              clearInterval(timer);
-              record.hasImage = true;
-              record.localPages = [...new Set([...(record.localPages ?? []), 0])];
-              if (lb.record === record) showLightboxPage();
-            }
-          } catch {
-            clearInterval(timer);
-          }
-        }, 1500);
-      })
-      .catch((err) => {
-        target.disabled = false;
-        toast(err.message, 'warn');
-      });
-  }
+  if (target.dataset.downloadRecord) void downloadEmptyPage(target);
 });
 
 /**
@@ -601,7 +620,7 @@ async function copyImage(record, page = 0) {
   }
 
   try {
-    const res = await fetch(`/api/full/${record.pid}/${page}`);
+    const res = await fetch(fullImageUrl(record, page));
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const png = await toPngBlob(await res.blob());
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
@@ -619,20 +638,21 @@ async function copyImage(record, page = 0) {
 
 const CTX_MENU_GROUPS = [
   [
-    { label: '复制 PID', run: (record) => copyPid(record) },
-    { label: '复制 pixiv 链接', run: (record) => copyLink(record) },
-    { label: '复制图片', run: (record, page) => copyImage(record, page) },
-    { label: '复制作品信息', run: (record) => copyWorkInfo(record) },
-    { label: '复制本地文件路径', run: (record, page) => copyLocalPath(record, page) },
+    { icon: 'copy', label: '复制 PID', run: (record) => copyPid(record) },
+    { icon: 'link', label: '复制 pixiv 链接', run: (record) => copyLink(record) },
+    { icon: 'photo', label: '复制图片', run: (record, page) => copyImage(record, page) },
+    { icon: 'info', label: '复制作品信息', run: (record) => copyWorkInfo(record) },
+    { icon: 'file', label: '复制本地文件路径', run: (record, page) => copyLocalPath(record, page) },
   ],
   [
-    { label: '分享到 Telegram（前 10 页）', run: (record) => shareToTelegram(record) },
-    { label: '分享指定页…', run: (record) => openSharePicker(record) },
-    { label: '在文件夹中显示', run: (record, page) => revealInFolder(record, page) },
+    { icon: 'send', label: '分享到 Telegram（前 10 页）', run: (record) => shareToTelegram(record) },
+    { icon: 'pages', label: '分享指定页…', run: (record) => openSharePicker(record) },
+    { icon: 'folder', label: '在文件夹中显示', run: (record, page) => revealInFolder(record, page) },
   ],
 ];
 
 const ctx = { record: null, page: 0 };
+glassUI?.bindCardMenu(CTX_MENU_GROUPS, openLightbox);
 
 async function copyPid(record) {
   const ok = await copyText(String(record.pid ?? ''));
@@ -658,6 +678,19 @@ async function copyWorkInfo(record) {
 /** 上传是同步等的（服务器转码 + 上传），所以先挂一条长时效提示，出结果再换掉。 */
 const SHARE_PENDING_MS = 90000;
 
+// 与阅读器一致，保留浏览器的原生 Tab 顺序。只在首尾和重建后焦点丢失时接管。
+function cycleDialogFocus(event, root) {
+  if (event.key !== 'Tab' || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+  const controls = [...root.querySelectorAll(
+    'button:enabled:not([tabindex="-1"]), input:enabled, select:enabled, textarea:enabled, a[href], video[controls], [tabindex="0"]',
+  )].filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest('[inert], [hidden]') && el.getClientRects().length);
+  const active = document.activeElement;
+  if (!controls.includes(active) || active === (event.shiftKey ? controls[0] : controls.at(-1))) {
+    event.preventDefault();
+    (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+  }
+}
+
 function dismissToastByText(text) {
   const el = [...(els.toast?.children ?? [])].find((node) => node.dataset.text === text);
   if (el) dismissToast(el);
@@ -671,13 +704,10 @@ function shareLabel(record, pages) {
   return count > 1 ? `${count} 页` : '单张';
 }
 
-/** 记着「刚被拦过一次」：这段时间内再点同一作品就带 force 直接发。 */
+/** 再次确认只属于原来那次打开和同一组页码，不能借给重开的窗口或快速分享。 */
 const SHARE_ARM_MS = 20000;
-let shareArm = { pid: '', until: 0 };
-
-function shareArmed(pid) {
-  return shareArm.pid === String(pid) && Date.now() < shareArm.until;
-}
+let shareArm;
+const sharePending = new Map();
 
 /** 分享时间说人话：刚刚 / 12 分钟前 / 3 小时前 / 12-06 23:41。 */
 function formatShareTime(ms) {
@@ -699,8 +729,15 @@ function formatShareTime(ms) {
 async function shareToTelegram(record, pages) {
   if (!record?.pid) return false;
 
-  const force = shareArmed(record.pid);
-  const pending = `正在分享到 Telegram…（${shareLabel(record, pages)}）`;
+  const pid = String(record.pid);
+  if (sharePending.has(pid)) return false;
+  const sequence = pages ? shareState.sequence : 0;
+  const selection = pages?.join(',') ?? '';
+  const force = shareArm?.pid === pid && shareArm.sequence === sequence &&
+    shareArm.selection === selection && Date.now() < shareArm.until;
+  sharePending.set(pid, sequence);
+  updateShareButtons(pid);
+  const pending = `正在分享到 Telegram…（PID ${pid} · ${shareLabel(record, pages)}）`;
   toast(pending, '', SHARE_PENDING_MS);
 
   const payload = { pid: record.pid };
@@ -712,20 +749,27 @@ async function shareToTelegram(record, pages) {
     const data = await postJson('/api/telegram/share', payload);
     dismissToastByText(pending);
     toast(data.message || '已分享到 Telegram', 'ok');
-    shareArm = { pid: '', until: 0 };
+    if (shareArm?.pid === pid) shareArm = null;
     return true;
   } catch (err) {
     dismissToastByText(pending);
 
     if (err.status === 409 && err.data?.code === 'SHARED_BEFORE') {
-      shareArm = { pid: String(record.pid), until: Date.now() + SHARE_ARM_MS };
+      if (sequence && sequence !== shareState.sequence) {
+        toast(`PID ${pid} 已分享过，本次没有重复发送`, 'warn');
+        return false;
+      }
+      shareArm = { pid, sequence, selection, until: Date.now() + SHARE_ARM_MS };
       const when = formatShareTime(err.data.lastAt);
       const where = err.data.target ? `到 ${err.data.target}` : '';
-      toast(`这个作品 ${when} 分享过${where}，再点一次确认`, 'warn');
+      toast(`PID ${pid} ${when} 分享过${where}，再点一次确认`, 'warn');
     } else {
       toast(`分享失败：${err.message}`, 'warn');
     }
     return false;
+  } finally {
+    sharePending.delete(pid);
+    updateShareButtons(pid);
   }
 }
 
@@ -733,7 +777,21 @@ async function shareToTelegram(record, pages) {
  * 页码一律 1 基（界面上「第 1 页」就是 1），跟参考项目 parsePageSelection 一致。 */
 
 const SHARE_QUICK_PAGES = 10;
-const shareState = { record: null, total: 0, selected: new Set() };
+const shareState = { record: null, total: 0, selected: new Set(), sequence: 0, returnFocus: null };
+
+function updateShareButtons(pid) {
+  if (!shareState.record || String(shareState.record.pid) !== pid) return;
+  const pending = sharePending.get(pid);
+  // 可以关闭后重开另选页码，但同一作品的上次分享结束前不能再发。
+  const locked = pending === shareState.sequence;
+  if (locked && document.activeElement === els.shareGo) els.shareCancel.focus({ preventScroll: true });
+  els.shareGrid.inert = locked;
+  els.shareInput.disabled = locked;
+  els.shareAll.disabled = els.shareFirst.disabled = els.shareClear.disabled = locked;
+  els.shareGo.disabled = pending !== undefined || shareState.selected.size === 0;
+  els.shareGo.textContent = pending !== undefined ? '分享中…' : '分享';
+  els.shareCancel.textContent = locked ? '关闭' : '取消';
+}
 
 /**
  * `1,3,5-7` → 页码集合。
@@ -781,10 +839,12 @@ function formatPageSelection(pages) {
 /** 只改勾选状态和计数，不动输入框 —— 边打字边回写会把光标弹到末尾。 */
 function paintShareSelection() {
   for (const cell of els.shareGrid.querySelectorAll('.share-cell')) {
-    cell.classList.toggle('on', shareState.selected.has(Number(cell.dataset.page)));
+    const selected = shareState.selected.has(Number(cell.dataset.page));
+    cell.classList.toggle('on', selected);
+    cell.setAttribute('aria-pressed', String(selected));
   }
   els.shareCount.textContent = `${shareState.selected.size} / ${shareState.total}`;
-  els.shareGo.disabled = shareState.selected.size === 0;
+  updateShareButtons(String(shareState.record.pid));
 }
 
 function openSharePicker(record) {
@@ -797,6 +857,8 @@ function openSharePicker(record) {
     return;
   }
 
+  if (els.shareModal.hidden) shareState.returnFocus = document.activeElement;
+  shareState.sequence++;
   shareState.record = record;
   shareState.total = total;
   shareState.selected = new Set(
@@ -808,7 +870,7 @@ function openSharePicker(record) {
   els.shareGrid.innerHTML = Array.from({ length: total }, (_, i) => {
     const page = i + 1;
     const src = `/api/thumb/${record.pid}/${i}?w=200&v=${record._thumbV ?? thumbUrlVersion}`;
-    return `<button type="button" class="share-cell" data-page="${page}" title="第 ${page} 页">` +
+    return `<button type="button" class="share-cell" data-page="${page}" title="第 ${page} 页" aria-label="第 ${page} 页">` +
       `<img loading="lazy" src="${src}" alt="">` +
       `<span>${page}</span></button>`;
   }).join('');
@@ -817,19 +879,28 @@ function openSharePicker(record) {
   els.shareInput.value = formatPageSelection(shareState.selected);
   paintShareSelection();
   els.shareModal.hidden = false;
+  els.shareInput.focus({ preventScroll: true });
+  els.shareInput.select();
 }
 
 function closeSharePicker() {
+  if (els.shareModal.hidden) return;
+  const opener = shareState.returnFocus;
+  shareState.sequence++;
   els.shareModal.hidden = true;
   shareState.record = null;
+  shareState.returnFocus = null;
+  if (opener?.isConnected && opener !== document.body && !opener.closest('[hidden], [inert]')) {
+    opener.focus({ preventScroll: true });
+  } else if (!els.lightbox.hidden) els.lbShare.focus({ preventScroll: true });
 }
 
 async function submitShare() {
-  const record = shareState.record;
+  const { record, sequence } = shareState;
   if (!record || shareState.selected.size === 0) return;
   const pages = [...shareState.selected].sort((a, b) => a - b);
   // 被「分享过」拦下来时把弹窗留着：用户不用重新挑一遍页，再点一次即可
-  if (await shareToTelegram(record, pages)) closeSharePicker();
+  if (await shareToTelegram(record, pages) && shareState.sequence === sequence) closeSharePicker();
 }
 
 els.shareGrid.addEventListener('click', (event) => {
@@ -942,11 +1013,21 @@ document.addEventListener('click', closeContextMenu);
 document.addEventListener('scroll', closeContextMenu, true);
 window.addEventListener('resize', closeContextMenu);
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape') closeContextMenu();
+  if (event.key !== 'Escape' || event.defaultPrevented) return;
+  if (!els.ctxMenu.hidden) closeContextMenu();
+  else if (!els.shareModal.hidden) closeSharePicker();
+  else if (!glassUI && accountUi.open) {
+    setAccountPop(false);
+    els.btnAccount.focus({ preventScroll: true });
+  } else return;
+  // 关闭上层后 hidden 已变化，不能让同一次 Escape 再落到查看器或阅读器。
+  event.preventDefault();
+  event.stopImmediatePropagation();
 });
 
 // 网格封面：卡片对象上挂着 _record
 els.grid.addEventListener('contextmenu', (event) => {
+  if (event.defaultPrevented) return;
   const card = event.target.closest('.card');
   if (!card?._record) return;
   event.preventDefault();
@@ -954,8 +1035,9 @@ els.grid.addEventListener('contextmenu', (event) => {
 });
 
 // 作品页：大图与右侧详情面板都能右键，页号取当前正在看的那一页
-for (const el of [els.lbImage, els.lbPanel]) {
+for (const el of [els.lbStage, els.lbPanel]) {
   el?.addEventListener('contextmenu', (event) => {
+    if (el === els.lbStage && event.target !== els.lbImage) return;
     if (!lb.record) return;
     event.preventDefault();
     openContextMenu(lb.record, Math.max(0, Number(lb.index) || 0), event.clientX, event.clientY);
@@ -970,6 +1052,7 @@ function syncFilterActive() {
   const active = settings.filterEnabled && text !== '';
 
   els.filterEnabled.checked = settings.filterEnabled;
+  glassUI?.refreshSwitch(els.filterEnabled);
   els.filterPill.classList.toggle('on', active);
   els.filterBox.classList.toggle('off', !settings.filterEnabled);
   els.btnFilter.classList.toggle('on', active);
@@ -986,6 +1069,7 @@ function syncFilterUI() {
   // 正在这个框里打字时别回写，否则 trim 会把刚敲的尾随空格吃掉、光标也会跳
   if (document.activeElement !== els.defaultFilter && els.defaultFilter.value !== text) {
     els.defaultFilter.value = text;
+    glassUI?.refreshField(els.defaultFilter);
   }
   els.filterBox.hidden = !settings.filterOpen;
   els.btnFilter.setAttribute('aria-expanded', String(Boolean(settings.filterOpen)));
@@ -1000,7 +1084,32 @@ function syncSortUI() {
   }
   const effective = effectiveSort();
   if (els.sortMode.value !== effective) els.sortMode.value = effective;
+  glassUI?.refreshSort();
   els.btnReshuffle.hidden = effective !== 'random';
+}
+
+// 桌面可以并排常驻两栏。窄屏抽屉只在本页临时展开，不能把手机的
+// 开关写回桌面偏好，也不能用桌面偏好决定是否刷新眼前的列表。
+let openDrawer = '';
+function sideOpen(side) {
+  return glassUI?.compactSides.matches ? openDrawer === side : settings[side + 'Open'];
+}
+
+function syncSidePanels() {
+  for (const [side, pane, button] of [
+    ['left', els.sideLeft, els.btnLeft], ['right', els.sideRight, els.btnRight],
+  ]) {
+    const open = sideOpen(side);
+    if (!open && side === 'left') invalidateSideActions();
+    if (!open && pane.contains(document.activeElement)) button.focus({ preventScroll: true });
+    pane.classList.toggle('collapsed', !open);
+    button.classList.toggle('on', open);
+    button.setAttribute('aria-expanded', String(open));
+  }
+  if (glassUI) {
+    gridWrap.inert = !!openDrawer;
+    document.body.toggleAttribute('data-glass-drawer', !!openDrawer);
+  }
 }
 
 function applySettings({ rerender = true } = {}) {
@@ -1017,13 +1126,14 @@ function applySettings({ rerender = true } = {}) {
   els.optShowRating.checked = settings.showRating;
   els.optAutoDownload.checked = settings.autoDownload;
   els.optOverlayInfo.checked = settings.overlayInfo;
+  glassUI?.refreshOptions();
   // 信息叠在图上时，卡片高度只由图片决定，CSS 那边靠这个 class 切换
+  const overlayChanged = document.body.classList.contains('overlay-info') !== !!settings.overlayInfo;
+  if (overlayChanged && !rerender) remeasureGrid();
   document.body.classList.toggle('overlay-info', settings.overlayInfo);
+  glassUI?.tagBlur?.(settings.overlayInfo && (settings.showOwnTags || settings.showTags));
 
-  document.getElementById('sideLeft')?.classList.toggle('collapsed', !settings.leftOpen);
-  document.getElementById('sideRight')?.classList.toggle('collapsed', !settings.rightOpen);
-  document.getElementById('btnLeft')?.classList.toggle('on', settings.leftOpen);
-  document.getElementById('btnRight')?.classList.toggle('on', settings.rightOpen);
+  syncSidePanels();
 
   syncFilterUI();
 
@@ -1140,7 +1250,7 @@ function toggleFollowedOnly() {
   syncSortUI(); // 右栏「当前筛选 / 全部收藏」与收藏顺序档位的可用性都看 isFiltered()
   reloadAll();
   // 左栏收起时不用重拉（展开时补刷，见 btnLeft 的处理）；开着才跟着收回列表并定位
-  if (settings.leftOpen) loadSidePanel({ locateAuthor: true });
+  if (sideOpen('left')) loadSidePanel({ locateAuthor: true });
 }
 
 function renderFilters() {
@@ -1158,27 +1268,40 @@ function renderFilters() {
   // 顶栏一行要省地方，按钮上的数也一直在变，看着反而吵。
   // 「只看关注」自己一枚、不进任何 .sc-group：它不是第三档筛选，
   // 而是让整块范围收窄到关注的人，所以单独一圈边。
-  els.scopeBar.innerHTML =
-    groups
-      .map(
-        (group) =>
-          `<div class="sc-group">${group.items
-            .map((item) => {
-              const on = state.filters[group.dim].has(item.v);
-              return `<button type="button" class="sc-btn${on ? ' on' : ''}"
-                data-dim="${group.dim}" data-v="${item.v}" aria-pressed="${on ? 'true' : 'false'}"
-                title="${group.hint}"
-                >${escapeHtml(item.label)}</button>`;
-            })
-            .join('')}</div>`,
-      )
-      .join('') +
-    `<button type="button" class="sc-follow${followed ? ' on' : ''}" aria-pressed="${followed}"
-       title="同时筛选作品和作者列表"
-       >只看关注</button>` +
-    `<button type="button" class="sc-save${saved ? ' on' : ''}" aria-pressed="${saved ? 'true' : 'false'}"
-       title="${pinTitle}" aria-label="${pinTitle}"
-       >${saved ? ICON_PIN : ICON_PIN_OFF}</button>`;
+  // 筛选项固定。保留按钮、键盘焦点、横向滚动位置和正在回弹的玻璃。
+  const create = !els.scopeBar.childElementCount;
+  if (create) {
+    els.scopeBar.innerHTML =
+      groups
+        .map(
+          (group) =>
+            `<div class="sc-group">${group.items
+              .map((item) =>
+                `<button type="button" class="sc-btn" data-dim="${group.dim}" data-v="${item.v}"
+                  title="${group.hint}">${escapeHtml(item.label)}</button>`,
+              )
+              .join('')}</div>`,
+        )
+        .join('') +
+      '<button type="button" class="sc-follow" title="同时筛选作品和作者列表">只看关注</button>' +
+      '<button type="button" class="sc-save"><span class="sc-pin-art" aria-hidden="true"></span></button>';
+  }
+  const mark = (button, on) => {
+    button.classList.toggle('on', on);
+    button.setAttribute('aria-pressed', String(on));
+  };
+  for (const button of els.scopeBar.querySelectorAll('.sc-btn')) {
+    mark(button, state.filters[button.dataset.dim].has(button.dataset.v));
+  }
+  mark(els.scopeBar.querySelector('.sc-follow'), followed);
+  const pin = els.scopeBar.querySelector('.sc-save');
+  if (pin.getAttribute('aria-pressed') !== String(saved)) {
+    mark(pin, saved);
+    pin.title = pinTitle;
+    pin.setAttribute('aria-label', pinTitle);
+    pin.querySelector('.sc-pin-art').innerHTML = saved ? ICON_PIN : ICON_PIN_OFF;
+  }
+  if (create) glassUI?.mountScopes();
 }
 
 /**
@@ -1206,7 +1329,7 @@ function toggleFilter(dim, value) {
   reloadAll();
   // 切来源 / 类型会让左栏整列重拉并回到顶部，把正在看的作者顶出视口 ——
   // 拉回来之后把它滚回中间（列表里没有这个人就保持不动）
-  if (settings.leftOpen) loadSidePanel({ locateAuthor: true });
+  if (sideOpen('left')) loadSidePanel({ locateAuthor: true });
 }
 
 /**
@@ -1276,7 +1399,7 @@ function renderFollowsSync(job) {
   );
   // 关注关系变了：带 follow: 条件的网格、只看关注的左栏都要重拉
   reloadAll();
-  if (settings.leftOpen && state.sidePanel === 'authors') loadSidePanel({ silent: true });
+  if (sideOpen('left') && state.sidePanel === 'authors') loadSidePanel({ silent: true });
 }
 
 els.followsRefresh.addEventListener('click', async () => {
@@ -1325,20 +1448,35 @@ els.authorSort.addEventListener('change', () => {
 // ---------- 左栏 ----------
 
 function renderSideTabs() {
-  for (const btn of els.sideTabs.children) {
+  for (const btn of els.sideTabs.querySelectorAll('button[data-panel]')) {
     btn.classList.toggle('active', btn.dataset.panel === state.sidePanel);
   }
+  glassUI?.refreshTabs();
 }
 
 // 换类别 / 换面板时可能有多个请求同时在飞，只让最后一次的结果落地
 let sidePanelSeq = 0;
 
+// 用实际请求区分列表范围。收起左栏时切换来源或从封面跳转到作者，
+// 面板种类与已显示的数据可能已经不一致，重新打开时不能沿用那份列表。
+function sidePanelUrl() {
+  const scope = scopeParams().toString();
+  if (state.sidePanel === 'authors') return `/api/authors?${scope}${settings.followedOnly ? '&followed=1' : ''}`;
+  const include = settings.tagIncludeWork ? '&include=1' : '';
+  // 冷门作品标签的门槛交给服务端过滤，避免先传输和解析整份列表。
+  return `/api/tags?${scope}${include}&minWork=${Number(settings.tagMinWork) || 0}`;
+}
+
+function sidePanelReady(panel) {
+  return state.sidePanel === panel && sidebarView.source === sidePanelUrl();
+}
+
 /**
  * 拉左栏数据（标签或作者）。成功返回 true，失败返回 false，过期请求不返回值。
  *
  * `silent` 用于「列表已经有一份、只是补刷」的场合（展开左栏时）：不清空、
- * 不跳回顶部，请求回来直接换数据重画。左栏收起期间我们不再跟着筛选去拉，
- * 所以展开时的那一次刷新用得上这个模式。
+ * 不跳回顶部，请求回来直接换数据重画。若收起期间筛选变了，或之前
+ * 加载失败，则按首次请求显示加载状态。
  *
  * `locateAuthor` 用于「切来源 / 类型」：整列重拉会回到顶部，把当前选中的作者
  * 顶出视口，所以作者列表画完后把它滚回中间。**别挂到静默刷新上** ——
@@ -1347,12 +1485,17 @@ let sidePanelSeq = 0;
 async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
   const seq = ++sidePanelSeq;
   const panel = state.sidePanel;
+  const source = sidePanelUrl();
+  const current = () => seq === sidePanelSeq && source === sidePanelUrl();
+  silent = silent && sidebarView.source === source;
+  if (!silent && panel === 'tags') state.special = null;
 
   renderSideTabs();
   // 「只看关注」是作者面板专属的，标签面板上藏起来
   els.authorFilter.hidden = panel !== 'authors';
   els.addAuthor.hidden = panel !== 'authors';
-  els.autoFetchBar.hidden = panel !== 'authors';
+  // 还未取得调度状态时不要把“暂停”单独挂在空行上。
+  els.autoFetchBar.hidden = panel !== 'authors' || !autoFetchLast;
   els.followsSyncWrap.hidden = panel !== 'authors' || !followsRunning;
   if (panel === 'authors') renderAuthorSort();
   els.tagIncludeWork.checked = settings.tagIncludeWork;
@@ -1361,6 +1504,9 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
   els.tagMinWork.value = String(Number(settings.tagMinWork) || 0);
   // 门槛只管「作品标签」；不含作品标签时整个列表都是自己打的标签，这一项没有意义
   els.tagMinWork.disabled = !settings.tagIncludeWork;
+  for (const field of [els.tagIncludeWork, els.onlyGroups, els.hidePopularTags, els.tagMinWork]) {
+    glassUI?.refreshField(field);
+  }
   renderRatingFilter();
   renderSpecialFilter();
   applyTagPanelVisibility();
@@ -1368,26 +1514,34 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
   // 换面板 / 换来源时回到顶部，旧的高度缓存保留（按 key 命中，不会串行）
   if (!silent) {
     sidebarView.items = [];
-    sidebarView.lastRange = '';
+    sidebarView.layout = null;
+    sidebarView.source = null;
     els.sideList.scrollTop = 0;
-    els.sideList.innerHTML = '<div class="side-empty">加载中…</div>';
+    els.sideList.innerHTML = '<div class="side-empty" role="status">加载中…</div>';
   }
 
   try {
+    // 连续评分之间发起的查询可能只读到中间值。只等作者列表相关的写入，
+    // 读取期间又有改分就丢弃这份快照，不能把旧响应写进同 ID 的新对象。
+    let data;
+    for (;;) {
+      if (panel === 'authors' && artistRatingWrites.size) {
+        await Promise.all([...artistRatingWrites.values()].map((entry) => entry.request));
+        if (!current()) return;
+        continue;
+      }
+      const version = artistRatingVersion;
+      data = await api(source);
+      if (!current()) return;
+      if (panel !== 'authors' || version === artistRatingVersion) break;
+    }
+    sidebarView.source = source;
     if (panel === 'authors') {
-      const followed = settings.followedOnly ? '&followed=1' : '';
-      const data = await api(`/api/authors?${scopeParams().toString()}${followed}`);
-      if (seq !== sidePanelSeq) return;
       state.authors = data.authors;
       renderAuthors();
       // 定位放在并发保护之后，免得对着过期列表滚；找不到这一行（被新范围筛掉）就不动
       if (locateAuthor && state.authorId) scrollSidebarToAuthor(state.authorId);
     } else {
-      const include = settings.tagIncludeWork ? '&include=1' : '';
-      // 冷门作品标签的门槛交给服务端过滤：传过去比自己拿回来再筛省一整段传输和解析
-      const minWork = `&minWork=${Number(settings.tagMinWork) || 0}`;
-      const data = await api(`/api/tags?${scopeParams().toString()}${include}${minWork}`);
-      if (seq !== sidePanelSeq) return;
       state.tags = data.tags;
       state.groupSummaries = data.groups ?? [];
       state.tagGroups = state.groupSummaries.map((group) => ({ id: group.id, tags: [...group.tags] }));
@@ -1400,11 +1554,17 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
     }
     return true;
   } catch (err) {
-    if (seq !== sidePanelSeq) return;
+    if (!current()) return;
     // 静默刷新失败就留着旧列表，别把能看的东西换成一句报错
     if (!silent) {
       sidebarView.items = [];
-      els.sideList.innerHTML = `<div class="side-empty">加载失败：${escapeHtml(err.message)}</div>`;
+      sidebarView.layout = null;
+      sidebarView.source = null;
+      const retry = glassUI ? 'lg-action' : 'bm-btn';
+      els.sideList.innerHTML = `<div class="side-empty">
+        <p role="status">加载失败：${escapeHtml(err.message)}</p>
+        <button type="button" class="${retry}" data-retry-side>重试</button>
+      </div>`;
     }
     return false;
   }
@@ -1412,7 +1572,7 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
 
 /* ── 侧栏虚拟列表 ──────────────────────────────────────────
  * 作者和标签都可能上千条，一次性塞进 DOM 会卡住面板。这里只渲染视口附近的一小段，
- * 用上下两个占位块把总高度撑住，滚动条长度从第一帧起就是对的。
+ * 用上下两个占位块撑起预估的总高度，滚动条从第一帧起就能跨区跳转。
  *
  * 每项高度在渲染后实测并缓存（组展开/折叠用不同的 key），所以折叠组、展开组、
  * 头像行混在一起也能算准；滚动时高度变了会同步修正占位块，必要时把 scrollTop
@@ -1422,9 +1582,10 @@ async function loadSidePanel({ silent = false, locateAuthor = false } = {}) {
 const sidebarView = {
   items: [],
   heights: new Map(),
+  source: null,
   empty: '',
   version: 0,
-  lastRange: '',
+  layout: null,
   frame: 0,
 };
 
@@ -1443,8 +1604,30 @@ function sidebarItemHtml(item) {
  */
 function authorStarsHtml(a) {
   const score = Number(a.score) || 0;
-  const stars = starsHtml(score, { small: true, clear: false, attrs: ` data-real="${score}"` });
-  return `<span class="as-stars">${stars}</span>`;
+  const stars = starsHtml(score, { small: true, clear: false, decoration: !!glassUI, attrs: ` data-real="${score}"` });
+  if (!glassUI) return `<span class="as-stars">${stars}</span>`;
+  // 半星为一步。整行只有一个评分焦点，鼠标仍可直接点星星的左右两半。
+  return `<span class="as-stars" role="slider" tabindex="0"
+    aria-label="${escapeHtml(a.name || a.author_id)} 的评分" aria-valuemin="0" aria-valuemax="10"
+    aria-valuenow="${score}" aria-valuetext="${score ? score + ' 分' : '未评分'}">${stars}</span>`;
+}
+
+// 作者 ID 决定要显示谁。缓存缺失时会用当前账号补抓头像和资料，需另带发起页的账号。
+function avatarUrl(authorId) {
+  const uid = pageAccount === '-' ? '' : encodeURIComponent(pageAccount);
+  return `/api/avatar/${encodeURIComponent(authorId)}?uid=${uid}`;
+}
+
+// 行内名称、评分和操作菜单是三个独立的操作，不能互相嵌套。
+function sideName(text, style = '', selected) {
+  const name = escapeHtml(text);
+  if (!glassUI) return `<span class="name"${style}>${name}</span>`;
+  const pressed = selected === undefined ? '' : ` aria-pressed="${selected}"`;
+  return `<button type="button" class="name"${style}${pressed}>${name}</button>`;
+}
+
+function sideMenuAttrs(label) {
+  return `aria-label="${escapeHtml(label)}" aria-haspopup="menu" aria-expanded="false"`;
 }
 
 function authorRowHtml(a) {
@@ -1453,12 +1636,12 @@ function authorRowHtml(a) {
   // 一行里再塞一个金色小数字太吵，而颜色扫一眼就能分出高低。
   const fetched = Boolean(a.last_sync);
   // 名字的颜色就是分数：直接用作品评分那套色阶，10 分再补一层辉光
-  const nameStyle = score > 0 ? ` style="color:${ratingHex(score)}${ratingGlow(score)}"` : '';
+  const nameStyle = score > 0 ? ` style="color:${ratingColor(score, 'author')}${ratingGlow(score)}"` : '';
 
-  // tooltip 分四行，用原生 title 的换行符。名字和评分不写在这 —— 名字就在行上、
-  // 评分的颜色就是分数；作品数用 works（库里全部，含未收藏、不受筛选影响），
-  // 不用 count（那是筛选后的收藏数，行内角标已经在显示）。
+  // 作品数用 works（全库，含未收藏），行内角标用筛选后的收藏数 count。
+  // 单行展开评分时长名可能省略，保留完整名称供悬停查看。
   const tip = [`${Number(a.works) || 0} 件作品`];
+  if (glassUI && a.name) tip.push(a.name);
   if (a.followPrivate) tip.push('悄悄关注（别人看不到）');
   tip.push(fetched ? `上次抓取 ${formatStamp(a.last_sync)}（${formatWhen(a.last_sync)}）` : '还没抓过全部作品');
   tip.push(a.next_check_at ? `下次计划 ${formatStamp(a.next_check_at)}` : '下次计划：未安排');
@@ -1466,16 +1649,16 @@ function authorRowHtml(a) {
   return `
     <div class="side-item${a.author_id === state.authorId ? ' active' : ''}"
          data-author="${escapeHtml(a.author_id)}" title="${escapeHtml(tip.join('\n'))}">
-      <img class="avatar" src="/api/avatar/${encodeURIComponent(a.author_id)}" loading="lazy" alt="">
+      <img class="avatar" src="${avatarUrl(a.author_id)}" loading="lazy" alt="">
       <span class="name-wrap">
-        <span class="name"${nameStyle}>${escapeHtml(a.name)}</span>
+        ${sideName(a.name, nameStyle, a.author_id === state.authorId)}
         ${fetched ? '' : '<span class="fetch-dot" aria-hidden="true"></span>'}
       </span>
       <span class="grow"></span>
       ${authorStarsHtml(a)}
       <span class="cnt" title="${a.count} 个收藏">${a.count}</span>
       <button type="button" class="author-more" data-author-more="${escapeHtml(a.author_id)}"
-              title="作者菜单" aria-label="作者菜单">⋯</button>
+              title="作者菜单" ${sideMenuAttrs(`作者菜单 · ${a.name || a.author_id}`)}>⋯</button>
     </div>`;
 }
 
@@ -1498,91 +1681,135 @@ function reprobeAvatars() {
   for (const img of document.querySelectorAll('img[src^="/api/avatar/"]')) probePendingAvatar(img);
 }
 
-/** 找到高度区间包含 value 的项下标（prefix 长度 = 项数 + 1）。 */
-function findSlot(prefix, value) {
-  if (value <= 0) return 0;
+/** 找到起点不超过 value 的最后一项。侧栏查数组，网格按需查询偏移。 */
+function findSlot(count, offset, value) {
   let lo = 0;
-  let hi = prefix.length - 2;
+  let hi = count - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (prefix[mid] <= value) lo = mid;
+    if (offset(mid) <= value) lo = mid;
     else hi = mid - 1;
   }
-  return Math.max(0, Math.min(lo, prefix.length - 2));
+  return lo;
 }
 
-function updateSidebarSpacers(topHeight, bottomHeight) {
-  const pads = els.sideList.querySelectorAll('.vpad');
-  if (pads[0]) pads[0].style.height = `${Math.max(0, topHeight)}px`;
-  if (pads[1]) pads[1].style.height = `${Math.max(0, bottomHeight)}px`;
-}
-
-function paintSidebar(force = false) {
-  const box = els.sideList;
-  const items = sidebarView.items;
-
-  // 面板收起时量不到高度，等 ResizeObserver 触发再画
-  if (!box.clientHeight) return;
-
-  if (items.length === 0) {
-    box.innerHTML = `<div class="side-empty">${escapeHtml(sidebarView.empty || '没有内容')}</div>`;
-    sidebarView.lastRange = '';
-    return;
+// 每份列表只累计一次估值。之后复用网格的稀疏索引记实测差值，
+// 即使一次拖过几万行，也只需要查找视口和测量可见的十几行。
+function createSidebarLayout(items, heights) {
+  const base = new Float64Array(items.length + 1);
+  for (let i = 0; i < items.length; i += 1) {
+    base[i + 1] = base[i] + (heights.get(items[i].key) ?? items[i].estimate);
   }
+  const corrections = createGridHeights(items.length);
+  const offset = (i) => base[i] + corrections.offset(i, 0, 0);
+  function measure(i, height) {
+    if (!height) return false;
+    const key = items[i].key;
+    const last = heights.get(key);
+    if (last !== undefined && Math.abs(last - height) <= 0.5) return false;
+    heights.set(key, height);
+    const delta = height - (base[i + 1] - base[i]);
+    if (!delta && !corrections.measured.has(i)) return false;
+    corrections.measure(i, delta);
+    return true;
+  }
+  return { offset, measure, range: null, resize: false };
+}
 
-  const heights = items.map((item) => sidebarView.heights.get(item.key) ?? item.estimate);
-  const prefix = new Array(items.length + 1);
-  prefix[0] = 0;
-  for (let i = 0; i < items.length; i += 1) prefix[i + 1] = prefix[i] + heights[i];
-
-  const top = box.scrollTop;
-  const bottom = top + box.clientHeight;
-  const first = findSlot(prefix, top);
-  const last = findSlot(prefix, bottom);
-  const start = Math.max(0, first - 4);
-  const end = Math.min(items.length, last + 5);
-
-  const sig = `${sidebarView.version}:${start}:${end}`;
-  if (!force && sig === sidebarView.lastRange) return;
-  sidebarView.lastRange = sig;
-
+function sidebarRowsHtml(items, start, end) {
   const chunks = [];
   for (let i = start; i < end; i += 1) {
     chunks.push(
       `<div class="vitem" data-vkey="${escapeHtml(items[i].key)}">${sidebarItemHtml(items[i])}</div>`,
     );
   }
+  return chunks.join('');
+}
 
-  box.innerHTML =
-    `<div class="vpad" style="height:${prefix[start]}px"></div>` +
-    chunks.join('') +
-    `<div class="vpad" style="height:${prefix[items.length] - prefix[end]}px"></div>`;
+function replaceSidebarRows(box, items, start, end) {
+  const active = glassUI && box.contains(document.activeElement) ? document.activeElement : null;
+  const row = active?.closest('.vitem');
+  const actions = 'button,[role=slider]';
+  const index = row ? [...row.querySelectorAll(actions)].indexOf(active) : -1;
+  box.innerHTML = '<div class="vpad"></div>' + sidebarRowsHtml(items, start, end) + '<div class="vpad"></div>';
+  if (index < 0) return;
+  // 折叠和展开分开缓存行高，焦点仍属于同一个展开按钮。其余操作
+  // 只在同一行的同一个目标上恢复，不能跟随虚拟位置转到别的作者或标签。
+  const toggle = active.dataset.toggleGroup;
+  const next = toggle !== undefined
+    ? box.querySelector(`[data-toggle-group="${CSS.escape(toggle)}"]`)
+    : box.querySelector(`[data-vkey="${CSS.escape(row.dataset.vkey)}"]`)?.querySelectorAll(actions)[index];
+  if (next && next.className === active.className &&
+      next.closest('[data-tag]')?.dataset.tag === active.closest('[data-tag]')?.dataset.tag) return next;
+}
 
-  let changed = false;
-  for (const node of box.querySelectorAll('.vitem')) {
-    const key = node.dataset.vkey;
-    const height = node.getBoundingClientRect().height;
-    if (!height) continue;
-    const prev = sidebarView.heights.get(key);
-    if (prev === undefined || Math.abs(prev - height) > 0.5) {
-      sidebarView.heights.set(key, height);
-      changed = true;
-    }
+// 预渲染行可能仍在 DOM 中。手动滚动和按评分重新排序都可能把评分控件
+// 移出视口，此后方向键不应继续改分。
+function focusSidebarRow(box, target) {
+  const rect = target.getBoundingClientRect();
+  const clip = box.getBoundingClientRect();
+  if (rect.bottom <= clip.top || rect.top >= clip.bottom) target = els.sideLeft;
+  if (target !== document.activeElement) target.focus({ preventScroll: true });
+}
+
+function paintSidebar() {
+  const box = els.sideList;
+  const { items, empty } = sidebarView;
+  // 面板收起时量不到高度。请求尚未完成时不能覆盖加载或失败提示。
+  if (!box.clientHeight || !sidebarView.source) return;
+  if (!items.length) {
+    box.innerHTML = `<div class="side-empty">${escapeHtml(empty || '没有内容')}</div>`;
+    return;
   }
 
+  const layout = sidebarView.layout ??= createSidebarLayout(items, sidebarView.heights);
+  const { offset, range } = layout;
+  const top = box.scrollTop;
+  if (range && glassUI && box.contains(document.activeElement)) {
+    focusSidebarRow(box, document.activeElement);
+  }
+  const first = findSlot(items.length, offset, top);
+  const last = findSlot(items.length, offset, top + box.clientHeight);
+  const start = Math.max(0, first - 4);
+  const end = Math.min(items.length, last + 5);
+  if (!layout.resize && range?.start === start && range.end === end) return;
+  layout.resize = false;
+  layout.range = { start, end };
+  const firstTop = offset(first);
+  // 首次拖到底部会把一整屏估值换成实测值。仍按首行补偿会把最后几行
+  // 推出视口。仅在同一列表已滚到底时锚定末尾，换数据或从顶部起步不跟随。
+  const atEnd = range && top > 0 && box.scrollHeight - box.clientHeight - top <= 1;
+
+  // 同一份数据的重叠行保留原节点，不重新创建头像、评分控件和焦点。
+  // 替换数据、切换筛选或跨区跳转时完整重画，不跨版本复用可操作的行。
+  let restore;
+  if (range && range.start < end && range.end > start) {
+    const head = box.firstElementChild;
+    const tail = box.lastElementChild;
+    for (let i = range.start; i < start; i += 1) head.nextElementSibling.remove();
+    for (let i = range.end; i > end; i -= 1) tail.previousElementSibling.remove();
+    if (start < range.start) head.insertAdjacentHTML('afterend', sidebarRowsHtml(items, start, range.start));
+    if (end > range.end) tail.insertAdjacentHTML('beforebegin', sidebarRowsHtml(items, range.end, end));
+  } else {
+    restore = replaceSidebarRows(box, items, start, end);
+  }
+  box.firstElementChild.style.height = `${offset(start)}px`;
+  box.lastElementChild.style.height = `${offset(items.length) - offset(end)}px`;
+  let changed = false;
+  let i = start;
+  for (let node = box.firstElementChild.nextElementSibling; i < end; i += 1, node = node.nextElementSibling) {
+    if (layout.measure(i, node.getBoundingClientRect().height)) changed = true;
+  }
   if (changed) {
-    const next = new Array(items.length + 1);
-    next[0] = 0;
-    for (let i = 0; i < items.length; i += 1) {
-      next[i + 1] = next[i] + (sidebarView.heights.get(items[i].key) ?? items[i].estimate);
-    }
-    const delta = next[start] - prefix[start];
-    updateSidebarSpacers(next[start], next[items.length] - next[end]);
-    if (Math.abs(delta) > 0.5) box.scrollTop = top + delta;
-    // 总高度变了，通知自绘滚动条重新算滑块长度
+    // 只有视口上方的预渲染行影响当前位置。两端占位的行都未参与测量。
+    const delta = offset(first) - firstTop;
+    if (atEnd) box.scrollTop = box.scrollHeight;
+    else if (Math.abs(delta) > 0.5) box.scrollTop = top + delta;
     box.dispatchEvent(new Event('scroll'));
     scheduleSidebarPaint();
   }
+  // 提前 focus 会触发布局，把较大的 scrollTop 截断到没有占位块的高度。
+  if (restore) focusSidebarRow(box, restore);
 }
 
 function scheduleSidebarPaint() {
@@ -1597,8 +1824,8 @@ function setSidebarItems(items, emptyText) {
   sidebarView.items = items;
   sidebarView.empty = emptyText;
   sidebarView.version += 1;
-  sidebarView.lastRange = '';
-  paintSidebar(true);
+  sidebarView.layout = null;
+  paintSidebar();
 }
 
 /**
@@ -1617,12 +1844,8 @@ function scrollSidebarToAuthor(authorId) {
   const box = els.sideList;
   if (!box.clientHeight) return false; // 左栏收起着，等展开后位置还在
 
-  const heightAt = (i) => sidebarView.heights.get(items[i].key) ?? items[i].estimate;
-  let offset = 0;
-  for (let i = 0; i < index; i += 1) offset += heightAt(i);
-  const rowHeight = heightAt(index);
-
-  const centered = offset - (box.clientHeight - rowHeight) / 2;
+  const { offset } = sidebarView.layout ??= createSidebarLayout(items, sidebarView.heights);
+  const centered = (offset(index) + offset(index + 1) - box.clientHeight) / 2;
   // 头尾自然贴边：滚过头会被浏览器 clamp，但总高度这里自己算更稳（两端留白不同）
   const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
   box.scrollTop = Math.max(0, Math.min(centered, maxTop));
@@ -1649,14 +1872,14 @@ function scoreBucketOf(score) {
 }
 
 function renderAuthors() {
+  if (!sidePanelReady('authors')) return;
   const filter = state.sideQuery.trim().toLowerCase();
   const list = filter ? state.authors.filter((a) => a.name.toLowerCase().includes(filter)) : state.authors;
+  const estimate = glassUI?.sideHeights.row ?? 46;
+  const authorItem = (a) => ({ kind: 'author', key: `a:${a.author_id}`, estimate, data: a });
 
   if (settings.authorSort !== 'score') {
-    setSidebarItems(
-      list.map((a) => ({ kind: 'author', key: `a:${a.author_id}`, estimate: 46, data: a })),
-      '没有匹配的作者',
-    );
+    setSidebarItems(list.map(authorItem), '没有匹配的作者');
     return;
   }
 
@@ -1674,7 +1897,7 @@ function renderAuthors() {
     );
     if (rows.length === 0) continue;
     items.push({ kind: 'head', key: `h:${bucket.key}`, estimate: 28, data: { label: bucket.label, count: rows.length } });
-    for (const a of rows) items.push({ kind: 'author', key: `a:${a.author_id}`, estimate: 46, data: a });
+    for (const a of rows) items.push(authorItem(a));
   }
 
   setSidebarItems(items, '没有匹配的作者');
@@ -1693,6 +1916,7 @@ async function focusAuthorInSidebar(authorId) {
   if (state.sideQuery) {
     state.sideQuery = '';
     els.sideQuery.value = '';
+    glassUI?.refreshField(els.sideQuery);
   }
 
   if (state.sidePanel === 'authors') {
@@ -1700,7 +1924,7 @@ async function focusAuthorInSidebar(authorId) {
   } else {
     state.sidePanel = 'authors';
     // 左栏收起着就别拉了，展开时统一补刷一次
-    if (settings.leftOpen) await loadSidePanel();
+    if (sideOpen('left')) await loadSidePanel();
     // 等请求期间又点了别的作者，这次就不用管了
     if (state.sidePanel !== 'authors' || String(state.authorId) !== target) return;
   }
@@ -1713,6 +1937,7 @@ async function focusAuthorInSidebar(authorId) {
 function renderAuthorSort() {
   if (!els.authorSort) return;
   els.authorSort.value = settings.authorSort === 'score' ? 'score' : 'count';
+  glassUI?.refreshField(els.authorSort);
 }
 
 /* ── 标签面板的显示过滤 ──────────────────────────────────
@@ -1763,6 +1988,7 @@ function renderRatingFilter() {
   }
 
   els.ratingFilter.innerHTML = html;
+  glassUI?.applyForm(els.ratingFilter);
 }
 
 /** 特殊筛选：未评分 / 未打标签。两个开关互不影响，可以同时开（AND）。 */
@@ -1793,24 +2019,7 @@ function renderSpecialFilter() {
       );
     })
     .join('');
-}
-
-/**
- * 后台重算「未评分 / 未打标签 / 各分值」的作品数，只重画那两行按钮。
- *
- * 评分和收藏标签随时会变（点星星、编辑收藏），这三个数字必须跟着动；
- * 但不能重拉整份标签列表 —— 那会把左栏的滚动位置弹回顶部。
- */
-async function refreshSpecialCounts() {
-  try {
-    const include = settings.tagIncludeWork ? '&include=1' : '';
-    const data = await api(`/api/tags?${scopeParams().toString()}${include}`);
-    state.special = { unrated: 0, untagged: 0, ratings: {}, ...(data.special ?? {}), loaded: true };
-    renderRatingFilter();
-    renderSpecialFilter();
-  } catch {
-    /* 数字没刷上不影响主流程，下次换来源自然会对上 */
-  }
+  glassUI?.applyForm(els.specialFilter);
 }
 
 /** 随面板切换 / 设置项开关显隐的那几个控件，统一在这里算一遍，免得散落各处。 */
@@ -1833,8 +2042,10 @@ function applyTagPanelVisibility() {
 }
 
 function renderTags() {
+  if (!sidePanelReady('tags')) return;
   const filter = state.sideQuery.trim().toLowerCase();
   const filtering = filter.length > 0;
+  const heights = glassUI?.sideHeights ?? { row: 31, group: 40, inset: 6, member: 28 };
 
   // 筛选时退回扁平列表：点到哪个标签一目了然，也免得卡片在搜索过程中忽开忽合
   if (filtering && !settings.onlyGroups) {
@@ -1843,7 +2054,7 @@ function renderTags() {
       list.map((t) => ({
         kind: 'tag',
         key: `t:${t.tag}`,
-        estimate: 31,
+        estimate: heights.row,
         data: t,
         showBadge: Boolean(t.group),
       })),
@@ -1881,15 +2092,15 @@ function renderTags() {
     entries.push({
       kind: 'group',
       sort: group.union,
-      key: `g:${group.id}:${expanded ? 1 : 0}`,
-      estimate: expanded ? 46 + visibleMembers.length * 28 : 40,
+      key: `g:${group.id}:${expanded ? visibleMembers.length : 0}`,
+      estimate: heights.group + (expanded ? heights.inset + visibleMembers.length * heights.member : 0),
       data: { group, expanded, filtering },
     });
   }
 
   if (!settings.onlyGroups) {
     for (const tag of tags) {
-      entries.push({ kind: 'tag', sort: tag.count, key: `t:${tag.tag}`, estimate: 31, data: tag });
+      entries.push({ kind: 'tag', sort: tag.count, key: `t:${tag.tag}`, estimate: heights.row, data: tag });
     }
   }
 
@@ -1915,10 +2126,11 @@ function tagRowHtml(t, showGroupBadge) {
 
   return `
     <div class="side-item" data-tag="${escapeHtml(t.tag)}" title="${escapeHtml(t.tag)}">
-      <span class="name">${escapeHtml(t.tag)}</span>
+      ${sideName(t.tag)}
       ${badge}
       <span class="cnt">${t.count}</span>
-      <button class="tag-more" type="button" data-more="${escapeHtml(t.tag)}" title="标签组操作">⋯</button>
+      <button class="tag-more" type="button" data-more="${escapeHtml(t.tag)}"
+              title="标签组操作" ${sideMenuAttrs(`标签菜单 · ${t.tag}`)}>⋯</button>
     </div>`;
 }
 
@@ -1943,9 +2155,10 @@ function groupCardHtml(group, expanded, filtering) {
         .map(
           (member) => `
           <div class="side-item" data-tag="${escapeHtml(member.tag)}" title="${escapeHtml(member.tag)}">
-            <span class="name">${escapeHtml(member.tag)}</span>
+            ${sideName(member.tag)}
             <span class="cnt">${member.count}</span>
-            <button class="tag-more" type="button" data-more="${escapeHtml(member.tag)}" title="标签组操作">⋯</button>
+            <button class="tag-more" type="button" data-more="${escapeHtml(member.tag)}"
+                    title="标签组操作" ${sideMenuAttrs(`标签菜单 · ${member.tag}`)}>⋯</button>
           </div>`,
         )
         .join('')}</div>`
@@ -1967,17 +2180,20 @@ function groupCardHtml(group, expanded, filtering) {
         </button>
         <span class="tag-link" title="组内 ${group.tags.length} 个成员">${group.tags.length}</span>
         <span class="cnt" title="去重后 ${group.union} 件作品，标签计数合计 ${group.total}">${group.union}</span>
-        <button class="tag-more" type="button" data-more-group="${escapeHtml(group.id)}" title="标签组操作">⋯</button>
+        <button class="tag-more" type="button" data-more-group="${escapeHtml(group.id)}"
+                title="标签组操作" ${sideMenuAttrs(`标签组菜单 · ${group.representative}`)}>⋯</button>
       </div>
       ${body}
     </div>`;
 }
 
+// 高度修正由 paintSidebar 按第一条可见行处理，不能让原生滚动锚点再补偿一次。
+els.sideList.style.overflowAnchor = 'none';
 els.sideList.addEventListener('scroll', scheduleSidebarPaint, { passive: true });
 
 // 面板折叠/展开、窗口缩放都会改变可用高度，重新画一遍
 new ResizeObserver(() => {
-  sidebarView.lastRange = '';
+  if (sidebarView.layout) sidebarView.layout.resize = true;
   scheduleSidebarPaint();
 }).observe(els.sideList);
 
@@ -2068,7 +2284,8 @@ els.sideTabs.addEventListener('click', (event) => {
   state.sidePanel = btn.dataset.panel;
   state.sideQuery = '';
   els.sideQuery.value = '';
-  closeSideMenu();
+  glassUI?.refreshField(els.sideQuery);
+  invalidateSideActions();
   loadSidePanel();
 });
 
@@ -2106,11 +2323,11 @@ els.addAuthorForm.addEventListener('submit', async (event) => {
   const locate = els.addAuthorDialog.open;
   els.addAuthorDialog.close();
   const message = result.added ? `已添加作者「${result.name}」` : `作者「${result.name}」已在列表中`;
-  if (state.sidePanel === 'authors' && settings.leftOpen) {
+  if (state.sidePanel === 'authors' && sideOpen('left')) {
     const loaded = await loadSidePanel({ silent: true });
     if (loaded === false) return toast(message + '，列表刷新失败', 'warn');
     // 手动关窗后只补刷，不打断用户在别处的浏览。
-    if (loaded && locate && settings.leftOpen) {
+    if (loaded && locate && sideOpen('left')) {
       if (!state.authors.some((a) => a.author_id === result.artist_id)) {
         return toast(message + '，当前筛选条件下不可见', 'warn');
       }
@@ -2121,34 +2338,47 @@ els.addAuthorForm.addEventListener('submit', async (event) => {
   toast(message);
 });
 
-/** 作者打分：POST 之后只更新这一行，不重拉整个列表（会丢滚动位置）。 */
-async function rateArtist(artistId, value) {
-  const author = state.authors.find((item) => String(item.author_id) === String(artistId));
-  // 点当前分值那颗 = 清除（0 分），和作品评分的交互一致
-  const next = author && Number(author.score) === value ? 0 : value;
+// 同一作者的评分串行写入。立即显示最后一次点击，失败时退回最近确认的分数。
+const artistRatingWrites = new Map();
+let artistRatingVersion = 0;
 
-  if (author) author.score = next;
+async function rateArtist(artistId, value) {
+  const id = String(artistId);
+  const author = state.authors.find((item) => String(item.author_id) === id);
+  if (!author || !sidePanelReady('authors')) return;
+  artistRatingVersion += 1;
+  // 点同一分值是清除。按用户点击时看到的分数计算，不能等前一次请求完成再决定。
+  const next = Number(author.score) === value ? 0 : value;
+  const pending = artistRatingWrites.get(id) ?? { score: author.score };
+  async function save() {
+    try {
+      const data = await postJson('/api/artist-ratings', { artist_id: id, score: next, name: author.name ?? '' });
+      pending.score = data.score;
+      if (data.next_check_at !== undefined) pending.nextCheck = data.next_check_at;
+    } catch (err) {
+      // 请求失败也要让下一次写入继续，最后一次请求负责显示结果。
+      return err;
+    }
+  }
+  const request = pending.request ? pending.request.then(save) : save();
+  pending.request = request;
+  artistRatingWrites.set(id, pending);
+  author.score = next;
   renderAuthors();
 
-  try {
-    const data = await api('/api/artist-ratings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ artist_id: String(artistId), score: next, name: author?.name ?? '' }),
-    });
-    if (author) author.score = data.score;
-    if (author && data.next_check_at) author.next_check_at = data.next_check_at;
-    renderAuthors();
-  } catch (err) {
-    // 写失败就把分数退回上一次的值，别让界面显示一个没存上的分数
-    if (author) author.score = next === 0 ? value : 0;
-    renderAuthors();
-    toast(`作者评分没存上：${err.message}`, 'err');
-  }
+  const err = await request;
+  if (pending.request !== request) return;
+  artistRatingWrites.delete(id);
+  author.score = pending.score;
+  if (pending.nextCheck !== undefined) author.next_check_at = pending.nextCheck;
+  // 同范围的静默刷新也会增加请求序号。只要这个对象仍属当前列表，失败
+  // 就要撤销乐观显示。renderAuthors 会保护正在加载或已切换的面板。
+  if (state.authors.includes(author)) renderAuthors();
+  if (err) toast(`作者评分没存上：${err.message}`, 'err');
 }
 
 // 鼠标划过作者行的星星：按半颗星预览（和作品评分同一套取分规则），
-// 移出这一行再恢复成真实分数 —— 预览值只写在 --fill 上，真实分在 data-real。
+// 离开预览区域恢复真实分数。预览改绘制值，真实分在 data-real。
 els.sideList.addEventListener('mousemove', (event) => {
   const star = event.target.closest('.as-stars .star');
   if (!star) return;
@@ -2156,32 +2386,50 @@ els.sideList.addEventListener('mousemove', (event) => {
 });
 
 els.sideList.addEventListener('mouseout', (event) => {
-  const item = event.target.closest('.side-item');
+  // 从星级移到同一行的名字或菜单时就要恢复，不能留下预览分。
+  const item = event.target.closest(glassUI ? '.as-stars' : '.side-item');
   if (!item || item.contains(event.relatedTarget)) return;
-  const box = item.querySelector('.as-stars .stars');
+  const box = item.querySelector('.stars');
   if (box) paintStars(box, Number(box.dataset.real) || 0);
 });
 
+const SIDE_ROWS = '.side-item[data-author],.side-item[data-tag],[data-group-card]';
+const SIDE_MORE = '[data-author-more],[data-more],[data-more-group]';
+const glassSideMenu = glassUI?.bindSideMenu(`${SIDE_ROWS},${SIDE_MORE}`, sideMenuFor);
+
+els.sideList.addEventListener('keydown', (event) => {
+  if (!event.target.matches('.as-stars[role=slider]') || event.altKey || event.ctrlKey || event.metaKey) return;
+  const score = Number(event.target.getAttribute('aria-valuenow'));
+  let next;
+  switch (event.key) {
+    case 'ArrowRight': case 'ArrowUp': next = Math.min(score + 1, 10); break;
+    case 'ArrowLeft': case 'ArrowDown': next = Math.max(score - 1, 0); break;
+    case 'Home': next = 0; break;
+    case 'End': next = 10; break;
+    default: return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  // rateArtist 将相同的分数解释为再次点击清除，方向键到达边界后不能再触发。
+  if (next !== score) rateArtist(event.target.closest('[data-author]').dataset.author, next);
+});
+
 els.sideList.addEventListener('click', (event) => {
-  // 作者行的 ⋯ 必须在 [data-author] 行点击之前拦下，否则会先打开作者页
-  const authorMore = event.target.closest('[data-author-more]');
-  if (authorMore) {
-    event.stopPropagation();
-    openAuthorMenu(authorMore.dataset.authorMore, authorMore);
+  if (event.target.closest('[data-retry-side]')) {
+    // 重试会替换消息和按钮，键盘焦点留在列表所在的面板。
+    els.sideLeft.focus({ preventScroll: true });
+    loadSidePanel();
     return;
   }
-
-  const more = event.target.closest('[data-more]');
+  // ⋯ 优先于父行的作者筛选和标签搜索。键盘激活时直接聚焦第一项。
+  const more = event.target.closest(SIDE_MORE);
   if (more) {
     event.stopPropagation();
-    openTagMenu(more.dataset.more, more);
-    return;
-  }
-
-  const moreGroup = event.target.closest('[data-more-group]');
-  if (moreGroup) {
-    event.stopPropagation();
-    openGroupMenu(moreGroup.dataset.moreGroup, moreGroup);
+    if (glassSideMenu) glassSideMenu.open({ source: more, keyboard: event.detail === 0 });
+    else {
+      const rect = more.getBoundingClientRect();
+      openSideMenuAt(sideMenuFor(more), rect.left, rect.bottom + 4);
+    }
     return;
   }
 
@@ -2192,6 +2440,7 @@ els.sideList.addEventListener('click', (event) => {
     if (row) rateArtist(row.dataset.author, starValueAt(event, star));
     return;
   }
+  if (event.target.closest('.as-stars[role=slider]')) return;
 
   const authorItem = event.target.closest('[data-author]');
   if (authorItem) {
@@ -2225,16 +2474,12 @@ els.sideList.addEventListener('click', (event) => {
   if (tagItem) addTagToSearch(tagItem.dataset.tag);
 });
 
-// 右键和 ⋯ 打开同一份菜单
-els.sideList.addEventListener('contextmenu', (event) => {
-  const tagItem = event.target.closest('[data-tag]');
-  const card = event.target.closest('[data-group-card]');
-  const authorRow = event.target.closest('.side-item[data-author]');
-  if (!tagItem && !card && !authorRow) return;
+// 玻璃菜单已经委托了右键、长按和 Shift+F10。
+if (!glassSideMenu) els.sideList.addEventListener('contextmenu', (event) => {
+  const model = sideMenuFor(event.target);
+  if (!model) return;
   event.preventDefault();
-  if (tagItem) openTagMenu(tagItem.dataset.tag, null, event.clientX, event.clientY);
-  else if (card) openGroupMenu(card.dataset.groupCard, null, event.clientX, event.clientY);
-  else openAuthorMenu(authorRow.dataset.author, null, event.clientX, event.clientY);
+  openSideMenuAt(model, event.clientX, event.clientY);
 });
 
 /**
@@ -2253,6 +2498,7 @@ function addTagToSearch(tag) {
   const current = els.search.value.trim();
   const next = current ? `${current} AND ${term}` : term;
   els.search.value = next;
+  glassUI?.refreshSearch();
   state.query = next;
   reloadAll();
 }
@@ -2271,24 +2517,67 @@ function groupSummary(id) {
   return state.groupSummaries.find((group) => group.id === id) ?? null;
 }
 
+let sideActionId = 0;
+
+// 组内标签和组标题各有自己的 ⋯。先找最近的行，不能从外层卡片猜目标。
+// 静默刷新或虚拟行回收后，即便名字相同，旧命令也不能作用于新一行。
+function sideMenuFor(source) {
+  const row = source.closest(SIDE_ROWS);
+  const button = row?.querySelector(SIDE_MORE);
+  if (!button) return null;
+  const author = row.hasAttribute('data-author');
+  const tag = row.hasAttribute('data-tag');
+  const key = author ? 'author' : tag ? 'tag' : 'groupCard';
+  const buttonKey = author ? 'authorMore' : tag ? 'more' : 'moreGroup';
+  const id = row.dataset[key];
+  const actionId = ++sideActionId;
+  const version = sidebarView.version;
+  const top = els.sideList.scrollTop;
+  const data = author ? 'authors' : 'tagGroups';
+  const snapshot = state[data];
+  const valid = () => actionId === sideActionId && version === sidebarView.version &&
+    sideOpen('left') && state.sidePanel === (author ? 'authors' : 'tags') && state[data] === snapshot &&
+    els.sideList.scrollTop === top && els.sideList.contains(row) && row.contains(source) && row.contains(button) &&
+    row.dataset[key] === id && button.dataset[buttonKey] === id;
+  if (!valid()) return null;
+  const items = author ? authorMenuItems(id) : tag ? tagMenuItems(id, valid) : groupMenuItems(id);
+  return items && { button, items, valid };
+}
+
+let classicSideButton;
+// 滚回原位、收起再展开都可能保留同一个节点，之前发出的迁移统计仍要作废。
+// 普通选中操作后关闭菜单时，统计请求应继续等待。
+function invalidateSideActions() {
+  ++sideActionId;
+  closeSideMenu();
+}
+
 function closeSideMenu() {
+  // 尚未弹出也要取消长按计时。空闲滚动时无需重置菜单的光效。
+  glassSideMenu?.close({ immediate: glassSideMenu.visible, restore: false });
   if (els.sideMenu.hidden) return;
+  classicSideButton?.setAttribute('aria-expanded', 'false');
+  classicSideButton = null;
   els.sideMenu.hidden = true;
+  els.sideMenu.onclick = null;
   els.sideMenu.innerHTML = '';
 }
 
-/**
- * 菜单统一入口。
- * items: [{ header } | { empty } | { label, sub, danger, action }]
- */
-function openSideMenuAt(items, x, y) {
+// 基础外观共用操作定义，保留定位和二级菜单。
+function openSideMenuAt(model, x, y) {
+  if (!model) return;
+  const { button, items, valid } = model;
+  closeSideMenu();
+  classicSideButton = button;
+  button.setAttribute('aria-controls', els.sideMenu.id);
+  button.setAttribute('aria-expanded', 'true');
   els.sideMenu.innerHTML = items
     .map((item, index) => {
       if (item.header) return `<div class="sm-title">${escapeHtml(item.header)}</div>`;
       if (item.empty) return `<div class="sm-empty">${escapeHtml(item.empty)}</div>`;
       const sub = item.sub ? `<span class="sm-sub">${escapeHtml(item.sub)}</span>` : '';
       const cls = item.danger ? 'danger' : '';
-      return `<button type="button" data-i="${index}" class="${cls}">${escapeHtml(item.label)}${sub}</button>`;
+      return `<button type="button" role="menuitem" data-i="${index}" class="${cls}"${item.disabled ? ' disabled' : ''}>${escapeHtml(item.label)}${sub}</button>`;
     })
     .join('');
 
@@ -2305,66 +2594,53 @@ function openSideMenuAt(items, x, y) {
   els.sideMenu.onclick = (event) => {
     const btn = event.target.closest('button[data-i]');
     if (!btn) return;
+    if (!valid()) return closeSideMenu();
     const item = items[Number(btn.dataset.i)];
+    if (item?.submenu) return openSideMenuAt({ ...model, items: item.submenu() }, left, top);
     closeSideMenu();
     if (item?.action) item.action();
   };
 }
 
-/** ⋯ 按钮点出来的位置，或右键的鼠标位置。 */
-function menuPoint(anchor, x, y) {
-  if (typeof x === 'number' && typeof y === 'number') return { x, y };
-  const rect = anchor.getBoundingClientRect();
-  return { x: rect.left, y: rect.bottom + 4 };
-}
-
-function reopenMenu(items) {
-  const rect = els.sideMenu.getBoundingClientRect();
-  openSideMenuAt(items, rect.left, rect.top);
-}
-
-function openTagMenu(tag, anchor, x, y) {
+function tagMenuItems(tag, valid) {
   const group = groupOfTag(tag);
   const items = [];
 
   if (group) {
     const summary = groupSummary(group.id);
+    const source = singleSource();
     items.push({
-      header: `标签组 · ${summary?.representative ?? group.tags[0]}（${group.tags.length} 个成员）`,
+      header: `${tag} · ${summary?.representative ?? group.tags[0]} 组（${group.tags.length} 个成员）`,
     });
-    items.push({ label: '编辑成员…', action: () => openGroupEditor(group) });
-    items.push({ label: '移到其它组…', action: () => openGroupPicker(tag) });
-    items.push({ label: '从组中移出', action: () => removeTagFromGroup(tag) });
+    items.push({ label: '编辑成员…', icon: 'edit', action: () => openGroupEditor(group) });
+    items.push({ label: '移到其它组…', icon: 'move', submenu: () => groupPickerItems(tag) });
+    items.push({ label: '从组中移出', icon: 'remove', action: () => removeTagFromGroup(tag) });
     items.push({
-      label: '将所有同组收藏标签迁移到此标签',
-      sub: '批量',
-      action: () => openConvertDialog(tag),
+      label: '将所有同组收藏标签迁移到此标签', icon: 'merge',
+      sub: source ? `批量迁移到「${tag}」` : '请先选定一个收藏来源', disabled: !source,
+      action: () => openConvertDialog(tag, group, source, valid),
     });
-    items.push({ label: '解散组', danger: true, action: () => dissolveGroup(group.id) });
+    items.push({ label: '解散组', icon: 'dissolve', danger: true, action: () => dissolveGroup(group.id) });
   } else {
     items.push({ header: tag });
-    items.push({ label: '新建标签组', action: () => openGroupEditor({ tags: [tag] }) });
-    items.push({ label: '添加到组…', action: () => openGroupPicker(tag) });
+    items.push({ label: '新建标签组', icon: 'add', action: () => openGroupEditor({ tags: [tag] }) });
+    items.push({ label: '添加到组…', icon: 'move', submenu: () => groupPickerItems(tag) });
   }
 
-  const point = menuPoint(anchor, x, y);
-  openSideMenuAt(items, point.x, point.y);
+  return items;
 }
 
-function openGroupMenu(groupId, anchor, x, y) {
+function groupMenuItems(groupId) {
   const group = state.tagGroups.find((item) => item.id === groupId);
   if (!group) return;
   const summary = groupSummary(groupId);
 
-  const items = [
+  return [
     { header: summary ? `${summary.representative} · ${group.tags.length} 个成员` : '标签组' },
-    { label: '按整组筛选', action: () => summary && addTagToSearch(summary.representative) },
-    { label: '编辑成员…', action: () => openGroupEditor(group) },
-    { label: '解散组', danger: true, action: () => dissolveGroup(groupId) },
+    { label: '按整组筛选', icon: 'search', action: () => summary && addTagToSearch(summary.representative) },
+    { label: '编辑成员…', icon: 'edit', action: () => openGroupEditor(group) },
+    { label: '解散组', icon: 'dissolve', danger: true, action: () => dissolveGroup(groupId) },
   ];
-
-  const point = menuPoint(anchor, x, y);
-  openSideMenuAt(items, point.x, point.y);
 }
 
 /** 立即更新这一位作者：走批量抓取同一个任务/进度/内存池更新路径。 */
@@ -2385,20 +2661,19 @@ async function updateArtistNow(artistId) {
 }
 
 /** 作者行的三点 / 右键共用菜单。 */
-function openAuthorMenu(artistId, anchor, x, y) {
+function authorMenuItems(artistId) {
   const author = state.authors.find((item) => String(item.author_id) === String(artistId));
-  const name = author?.name || `#${artistId}`;
-  const items = [
+  if (!author) return;
+  const name = author.name || `#${artistId}`;
+  return [
     { header: name },
-    { label: '立即更新此作者', sub: '抓 TA 的全部作品', action: () => void updateArtistNow(artistId) },
-    { label: '打开 pixiv 主页', action: () => window.open(`https://www.pixiv.net/users/${encodeURIComponent(artistId)}`, '_blank', 'noopener') },
-    { label: '复制作者 UID', action: () => void copyText(String(artistId)).then((ok) => toast(ok ? `已复制作者 UID：${artistId}` : '复制失败', ok ? 'ok' : 'warn')) },
+    { label: '立即更新此作者', icon: 'refresh', sub: '抓 TA 的全部作品', action: () => void updateArtistNow(artistId) },
+    { label: '打开 pixiv 主页', icon: 'external', action: () => window.open(`https://www.pixiv.net/users/${encodeURIComponent(artistId)}`, '_blank', 'noopener') },
+    { label: '复制作者 UID', icon: 'copy', action: () => void copyText(String(artistId)).then((ok) => toast(ok ? `已复制作者 UID：${artistId}` : '复制失败', ok ? 'ok' : 'warn')) },
   ];
-  const point = menuPoint(anchor, x, y);
-  openSideMenuAt(items, point.x, point.y);
 }
 
-function openGroupPicker(tag) {
+function groupPickerItems(tag) {
   const current = groupOfTag(tag);
   const groups = state.groupSummaries.filter((group) => group.id !== current?.id);
   const items = [{ header: current ? `移到其它组 · ${tag}` : `添加到组 · ${tag}` }];
@@ -2411,9 +2686,8 @@ function openGroupPicker(tag) {
       action: () => addTagToGroup(tag, group.id),
     });
   }
-  items.push({ label: '新建标签组…', action: () => openGroupEditor({ tags: [tag] }) });
-
-  reopenMenu(items);
+  items.push({ label: '新建标签组…', icon: 'add', action: () => openGroupEditor({ tags: [tag] }) });
+  return items;
 }
 
 /** 保存整份组定义；服务端会再做一次归一化与校验。 */
@@ -2432,7 +2706,7 @@ async function saveTagGroups(nextGroups) {
   // 组变了，搜索展开的结果也变了。列表先发，面板并发跟上 —— 两路互不依赖。
   // 左栏收起时跳过面板请求，展开时补刷。
   reloadAll();
-  if (settings.leftOpen) await loadSidePanel();
+  if (sideOpen('left')) await loadSidePanel();
   return data;
 }
 
@@ -2587,30 +2861,38 @@ async function saveGroupEditor() {
 
 /* ── 批量迁移 ────────────────────────────────────────────── */
 
-async function openConvertDialog(tag) {
-  const group = groupOfTag(tag);
-  if (!group) return;
+async function openConvertDialog(tag, group, source, valid) {
+  // 预览只属于发起时的菜单、来源和同义标签组。关闭旧菜单去点下一行
+  // 之后，旧的统计回包不能再弹出批量写入确认。
+  const current = () => valid() && source && source === singleSource() && group === groupOfTag(tag);
+  if (!current()) return;
 
   let total = 0;
   try {
     const data = await api(
-      `/api/tag-convert/plan?sources=${encodeURIComponent(singleSource())}&target=${encodeURIComponent(tag)}`,
+      `/api/tag-convert/plan?sources=${encodeURIComponent(source)}&target=${encodeURIComponent(tag)}`,
     );
+    if (!current()) return;
+    if (data.groupId !== group.id || data.target !== tag) {
+      return toast('标签组已变更，请刷新列表后再试', 'warn');
+    }
     total = data.total ?? 0;
   } catch (err) {
-    toast(`统计失败：${err.message}`, 'err');
+    if (current()) toast(`统计失败：${err.message}`, 'err');
     return;
   }
 
-  state.pendingConvert = { tag, total };
+  state.pendingConvert = { tag, total, source, groupId: group.id, members: [...group.tags] };
+  const sourceLabel = state.sources.find((item) => item.key === source)?.label ?? source;
   els.tcTitle.textContent = `迁移到「${tag}」`;
   els.tcLead.innerHTML = total
-    ? `当前来源下有 <b>${total}</b> 个作品的收藏标签包含组内同义标签，会把它们统一迁移成「${escapeHtml(tag)}」；` +
+    ? `「${escapeHtml(sourceLabel)}」中有 <b>${total}</b> 个作品的收藏标签包含组内同义标签，会把它们统一迁移成「${escapeHtml(tag)}」；` +
       `只替换组内成员，作品原有的其它收藏标签保留。`
     : '当前来源下没有需要迁移的作品。';
   els.tcStart.disabled = total === 0;
   els.tcModal.hidden = false;
   document.body.classList.add('bm-open');
+  els.tcCancel.focus({ preventScroll: true });
 }
 
 function closeConvertDialog() {
@@ -2656,7 +2938,7 @@ function finishConvert(job) {
 
   toast(parts.join('，'), job.aborted ? 'err' : '');
   reloadAll();
-  if (settings.leftOpen) loadSidePanel();
+  if (sideOpen('left')) loadSidePanel();
 }
 
 els.tgMembers.addEventListener('click', (event) => {
@@ -2691,16 +2973,23 @@ els.tcCancel.addEventListener('click', closeConvertDialog);
 els.tcClose.addEventListener('click', closeConvertDialog);
 els.tcStart.addEventListener('click', async () => {
   const pending = state.pendingConvert;
-  if (!pending) return;
+  if (!pending || els.tcStart.disabled) return;
+  // 静默刷新可能重建同一个组。核对实际成员，确认范围没有变化时才提交。
+  const group = groupOfTag(pending.tag);
+  if (!group || pending.source !== singleSource() || pending.groupId !== group.id ||
+      pending.members.length !== group.tags.length || pending.members.some((t, i) => t !== group.tags[i])) {
+    closeConvertDialog();
+    return toast('来源或标签组已变更，请重新确认', 'warn');
+  }
 
   els.tcStart.disabled = true;
   try {
     const data = await api('/api/tag-convert/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: singleSource(), target: pending.tag }),
+      body: JSON.stringify({ source: pending.source, target: pending.tag }),
     });
-    closeConvertDialog();
+    if (state.pendingConvert === pending) closeConvertDialog();
 
     if (!data.started) {
       toast(data.reason ?? '没有需要迁移的作品');
@@ -2712,7 +3001,7 @@ els.tcStart.addEventListener('click', async () => {
     await pollQueue();
   } catch (err) {
     toast(`启动失败：${err.message}`, 'err');
-    els.tcStart.disabled = false;
+    if (state.pendingConvert === pending) els.tcStart.disabled = false;
   }
 });
 
@@ -2736,13 +3025,22 @@ document.addEventListener('mousedown', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key !== 'Escape') return;
+  if (event.key !== 'Escape' || event.defaultPrevented) return;
   if (!els.tgModal.hidden) closeGroupEditor();
   else if (!els.tcModal.hidden) closeConvertDialog();
-  else closeSideMenu();
+  else if (!els.sideMenu.hidden) closeSideMenu();
+  else if (openDrawer && !document.querySelector(
+    'dialog[open],:popover-open,.bm-modal:not([hidden]),.search-suggest:not([hidden]),#reader:not([hidden]),#lightbox:not([hidden])'
+  )) {
+    event.preventDefault();
+    closeDrawer();
+  }
 });
 
-els.sideList.addEventListener('scroll', closeSideMenu, { passive: true });
+els.sideList.addEventListener('scroll', (event) => {
+  // paintSidebar 测量高度时也发 scroll 通知自绘滚动条，不代表用户改变了位置。
+  if (event.isTrusted) invalidateSideActions();
+}, { passive: true });
 window.addEventListener('resize', closeSideMenu);
 
 let sideTimer = null;
@@ -2811,6 +3109,11 @@ async function loadGridPage(page) {
     }
     for (const [k, item] of data.items.entries()) item._idx = page * PAGE_SIZE + k;
     state.pages.set(page, data.items);
+    // 灯箱可能在等相邻页。仅更新当前列表中这件作品的箭头，
+    // 不重新加载图片或重置缩放，系列目录和旧筛选的记录不受影响。
+    if (!els.lightbox.hidden && lb.record && recordAt(lb.record._idx) === lb.record) {
+      syncRecordArrows();
+    }
     updateCounter();
     scheduleGridPaint(true);
   } catch {
@@ -2926,9 +3229,44 @@ function reloadAll() {
  * 避免反复重建 DOM 和重新解码缩略图。
  */
 
+// 稀疏树状数组，只记录实测过的行。每段分别累计高度和行数，
+// 未加载行的估值变了也不用重建索引，滚动帧不再遍历整个列表。
+function createGridHeights(count, previous) {
+  const measured = new Map();
+  const sums = new Map();
+  function measure(row, height) {
+    if (row < 0 || row >= count) return;
+    // 网格只量一次，侧栏在宽度变化后还会修正同一行的高度差。
+    const before = measured.get(row);
+    if (height === before) return;
+    measured.set(row, height);
+    for (let i = row + 1; i <= count; i += i & -i) {
+      if (!sums.has(i)) sums.set(i, { pixels: 0, rows: 0 });
+      const part = sums.get(i);
+      part.pixels += height - (before ?? 0);
+      if (before === undefined) part.rows += 1;
+    }
+  }
+  function offset(row, estimate, gap) {
+    let pixels = row * gap;
+    let unknown = row;
+    for (let i = row; i > 0; i -= i & -i) {
+      const part = sums.get(i);
+      if (!part) continue;
+      pixels += part.pixels;
+      unknown -= part.rows;
+    }
+    return pixels + unknown * estimate;
+  }
+  // 同一筛选在后台继续载入时，后续页返回的总行数可能改变。
+  if (previous) for (const [row, height] of previous.measured) measure(row, height);
+  return { count, measured, measure, offset };
+}
+
 const gridView = {
   rows: new Map(), // 行号 -> 行元素（含已摘下的池）
-  heights: new Map(), // 行号 -> 实测高度
+  heights: null,
+  anchor: null, // 切换封面信息布局时保留的首行及其屏幕位置
   sample: 0, // 已测行高的滑动均值，用来估未加载的行
   layout: null,
   lastRange: '',
@@ -2998,9 +3336,29 @@ function clearGridRows() {
  */
 function resetGridRender() {
   clearGridRows();
-  gridView.heights.clear();
+  gridView.heights = null;
+  gridView.anchor = null;
   gridView.sample = 0;
   gridView.layout = null;
+}
+
+// 切换封面叠加时保留卡片和已解码的图片，只让行高失效。
+// 在 CSS 切换前记下顶栏下方第一行的位置，重排后让同一行留在原处。
+function remeasureGrid() {
+  if (!gridView.layout) return;
+  const origin = els.grid.getBoundingClientRect().top + gridWrap.scrollTop;
+  let anchor = null;
+  for (const [index, row] of gridView.rows) {
+    if (!row.isConnected || (anchor && index >= anchor.index)) continue;
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom > origin) anchor = { index, y: rect.top - origin };
+  }
+  gridView.anchor = anchor;
+  gridView.heights = null;
+  gridView.sample = 0;
+  gridView.heldRatio = null;
+  gridView.skipAnchor = 0;
+  scheduleGridPaint(true);
 }
 
 function makeGridRow(index) {
@@ -3095,7 +3453,8 @@ function paintGrid(force = false) {
     gridView.heldRatioUntil = Date.now() + 800; // 兜底：行高一直没稳定也别锁太久
 
     clearGridRows();
-    gridView.heights.clear();
+    gridView.heights = null;
+    gridView.anchor = null;
     gridView.sample = 0;
     gridView.layout = layout;
     gridView.skipAnchor = 3; // 含视口上方两行的实测轮次，一起跳过
@@ -3112,37 +3471,39 @@ function paintGrid(force = false) {
 
   // 上一次可能是空结果，占位提示要清掉
   els.grid.querySelector('.empty')?.remove();
-  const estimate = gridRowEstimate();
-
-  const prefix = new Array(rowCount + 1);
-  prefix[0] = 0;
-  // 行与行之间也要留 gap：前缀里把「行高 + 间距」一起累加，
-  // 最后再把末尾多算的那一个间距减掉
-  for (let i = 0; i < rowCount; i += 1) {
-    prefix[i + 1] = prefix[i] + (gridView.heights.get(i) ?? estimate) + gap;
+  if (gridView.heights?.count !== rowCount) {
+    gridView.heights = createGridHeights(rowCount, gridView.heights);
   }
+  const heights = gridView.heights;
+  let estimate = gridRowEstimate();
+  const offset = (i) => heights.offset(i, estimate, gap);
+  // 新版网格直达窗口下边缘，初始占位和量完行高后的末行必须落在同一处。
+  const totalHeight = () => pad + offset(rowCount) - gap + (glassUI ? 0 : pad);
+  const anchor = gridView.anchor?.index < rowCount ? gridView.anchor : null;
+  gridView.anchor = null;
 
   // 按记下的百分比还原滚动位置：先把新总高度撑起来，否则 scrollTop 会被夹在旧范围里。
   // 这一次用的是估算行高，只是先把位置放个大概，避免画到第一行去。
   if (gridView.heldRatio !== null && !gridView.ratioApplied) {
-    const total = pad * 2 + prefix[rowCount] - gap;
-    els.grid.style.height = `${total}px`;
-    const range = total - wrap.clientHeight;
+    els.grid.style.height = `${totalHeight()}px`;
+    const range = wrap.scrollHeight - wrap.clientHeight;
     wrap.scrollTop = range > 0 ? gridView.heldRatio * range : 0;
     gridView.ratioApplied = true;
   }
 
-  const scrollTop = wrap.scrollTop;
-  const viewTop = Math.max(0, scrollTop - pad);
-  const viewBottom = scrollTop + wrap.clientHeight;
-  const first = findSlot(prefix, viewTop);
-  const last = findSlot(prefix, Math.min(viewBottom, prefix[rowCount]));
+  const scrollTop = anchor ? Math.max(0, pad + offset(anchor.index) - anchor.y) : wrap.scrollTop;
+  const inset = glassUI ? els.grid.offsetTop : 0;
+  const viewTop = Math.max(0, scrollTop - pad - inset);
+  const viewBottom = scrollTop + wrap.clientHeight - inset;
+  const first = findSlot(rowCount, offset, viewTop);
+  const last = findSlot(rowCount, offset, viewBottom);
   const start = Math.max(0, first - 2);
   const end = Math.min(rowCount, last + 3);
 
   const sig = `${start}:${end}:${rowCount}`;
 
   if (!force && sig === gridView.lastRange) return;
+  const firstTop = offset(first);
   gridView.lastRange = sig;
 
   // 视口覆盖到的页就地拉，前后各一页缓冲；不用等前面的页全部搬完
@@ -3178,50 +3539,42 @@ function paintGrid(force = false) {
   //    还挂着占位卡的行先不量，免得把估值带歪。
   let measured = false;
   for (let i = start; i < end; i += 1) {
-    if (gridView.heights.has(i)) continue;
+    if (heights.measured.has(i)) continue;
     const el = gridView.rows.get(i);
     if (!el || el.querySelector('.card-skel')) continue;
     const height = el.offsetHeight;
     if (height > 0) {
-      gridView.heights.set(i, height);
+      heights.measure(i, height);
       gridView.sample = gridView.sample ? gridView.sample * 0.7 + height * 0.3 : height;
       measured = true;
     }
   }
 
-  // ③ 行高有更新才重算前缀；然后用同一份前缀一次性写位置 + 总高度，不再派发 scroll。
-  //    以前是靠 dispatchEvent('scroll') 让监听器自己再排一帧，等于每帧画两遍。
-  let finalPrefix = prefix;
-  if (measured) {
-    finalPrefix = new Array(rowCount + 1);
-    finalPrefix[0] = 0;
-    for (let i = 0; i < rowCount; i += 1) {
-      finalPrefix[i + 1] = finalPrefix[i] + (gridView.heights.get(i) ?? estimate) + gap;
-    }
-  }
-
+  // ③ 位置和总高度使用相同的估值。先统一写入，再补偿视口上方行高的变化。
+  if (measured) estimate = gridRowEstimate();
   for (let i = start; i < end; i += 1) {
     const el = gridView.rows.get(i);
-    if (el) el.style.transform = `translateY(${pad + finalPrefix[i]}px)`;
+    if (el) el.style.transform = `translateY(${pad + offset(i)}px)`;
   }
-  els.grid.style.height = `${pad * 2 + finalPrefix[rowCount] - gap}px`;
+  els.grid.style.height = `${totalHeight()}px`;
 
-  if (measured) {
+  if (anchor) {
+    wrap.scrollTop = pad + offset(anchor.index) - anchor.y;
+    gridView.lastRange = '';
+    scheduleGridPaint();
+  } else if (measured) {
     if (gridView.skipAnchor > 0) {
-      // 刚换过布局：行都是新建的，别再按「行高差」去推 scrollTop
       gridView.skipAnchor -= 1;
     } else {
-      // 平时滚动时，视口上方行高变准了就把锚点行拉回原来的屏幕位置
-      const delta = finalPrefix[first] - prefix[first];
+      const delta = offset(first) - firstTop;
       if (first > 0 && Math.abs(delta) > 0.5) {
         wrap.scrollTop = scrollTop + delta;
-        // 只有真的动了 scrollTop 才需要补一帧：可见范围整体位移了，得按新位置重排。
-        // 没动就说明位置已经是准的，直接省掉这一帧。
         gridView.lastRange = '';
         scheduleGridPaint();
       }
     }
   }
+
 
   if (hoveredRecord) {
     const card = state.cardMap.get(String(hoveredRecord.pid));
@@ -3429,7 +3782,7 @@ function createCard(record, { eager = false } = {}) {
 
   // 用 _record 而不是闭包里的 record：卡片可能被回收复用，记录对象会换新的
   card.addEventListener('click', () => {
-    if (card._record) openLightbox(card._record, card);
+    if (card._record) openLightbox(card._record, card, true);
   });
   card.addEventListener('mouseenter', () => {
     hoveredRecord = card._record;
@@ -3531,7 +3884,7 @@ function withAlpha(hex, alpha) {
 
 function ratingColor(value, kind = 'text') {
   const hex = ratingHex(value);
-  return kind === 'bg' ? withAlpha(hex, 0.16) : hex;
+  return kind === 'bg' ? withAlpha(hex, 0.16) : (glassUI?.ratingInk(hex, kind) ?? hex);
 }
 
 /**
@@ -3583,16 +3936,17 @@ function starValueAt(event, star) {
  *
  * `attrs` 用来挂额外属性（作者行要记真实分数，供鼠标移出时回退）。
  */
-function starsHtml(rating, { pid = '', small = false, clear = true, attrs = '' } = {}) {
+function starsHtml(rating, { pid = '', small = false, clear = true, attrs = '', decoration = false } = {}) {
   const value = Number(rating) || 0;
   const stars = [1, 2, 3, 4, 5]
     .map((index) => {
       const fill = Math.max(0, Math.min(2, value - (index - 1) * 2)) * 50;
+      const star = decoration ? 'span' : 'button';
       return (
-        `<button type="button" class="star" data-star="${index}" style="--fill:${fill}%"` +
-        ` aria-label="${index * 2 - 1} 或 ${index * 2} 分"` +
+        `<${star} class="star" data-star="${index}" style="--fill:${fill}%"` +
+        (decoration ? ' aria-hidden="true"' : ` type="button" aria-label="${index * 2 - 1} 或 ${index * 2} 分"`) +
         ` title="左半 ${index * 2 - 1} 分 · 右半 ${index * 2} 分">` +
-        '<i class="star-base">★</i><i class="star-fill">★</i></button>'
+        `<i class="star-base">★</i><i class="star-fill">★</i></${star}>`
       );
     })
     .join('');
@@ -3608,7 +3962,7 @@ function starsHtml(rating, { pid = '', small = false, clear = true, attrs = '' }
       value === 10 ? ' max' : ''
     }" data-rating="${value}"` +
     ` data-pid="${escapeHtml(pid)}"${attrs} style="--rc:${value ? ratingColor(value) : 'transparent'}"` +
-    ` role="group" aria-label="${value ? `评分 ${value} 分，满分 10 分` : '未评分'}">` +
+    (decoration ? ' aria-hidden="true">' : ` role="group" aria-label="${value ? `评分 ${value} 分，满分 10 分` : '未评分'}">`) +
     `${stars}${clearButton}</div>`
   );
 }
@@ -3641,13 +3995,14 @@ function bindStars(container, getValue, onPick) {
   container.addEventListener('click', (event) => {
     event.stopPropagation(); // 卡片上的星星不能顺带打开大图
 
-    if (event.target.closest('.star-clear')) {
-      onPick(0);
+    const clear = event.target.closest('.star-clear');
+    if (clear) {
+      onPick(0, clear);
       return;
     }
     const star = event.target.closest('.star');
     if (!star) return;
-    onPick(valueAt(event, star));
+    onPick(valueAt(event, star), star);
   });
 }
 
@@ -3687,12 +4042,41 @@ function applyUnbookmarkResult(record) {
   record.private_bookmark = 'no';
 }
 
-async function setRating(record, value) {
+// 统计刷新期间可能已打开下一件作品的选择器，不能再改变弹窗状态。
+async function refreshAfterRating(record, moved) {
+  try {
+    await afterBookmarkSaved(record, moved);
+  } catch (err) {
+    toast(`评分已更新，刷新列表失败：${err.message}`, 'warn');
+  }
+}
+
+// 评分可以并发写不同作品，只有最后一次点击能继续询问删哪个标签。
+// 网格会回收卡片，大图切走再返回也可能仍是同一个 record。
+let ratingSequence = 0;
+
+async function setRating(record, value, button) {
   const pid = String(record.pid);
-  if (ratingBusy.has(pid)) return;
+  if (pickState || ratingBusy.has(pid)) return;
 
   const current = ratingValueOf(record);
   if (value === current) return; // 点当前分数不算改动，别白发请求
+
+  const sequence = ++ratingSequence;
+  const source = record.source;
+  const viewer = !els.lightbox.hidden;
+  const media = lb.mediaSeq;
+  const grid = gridLoadSeq;
+  const card = viewer ? null : state.cardMap.get(pid);
+  const inScope = () => {
+    if (sequence !== ratingSequence || media !== lb.mediaSeq || accountConflict ||
+        String(record.pid) !== pid || record.source !== source || record.removed === 'yes' ||
+        record.status === 'unavailable' || !els.reader.hidden || !els.bmModal.hidden ||
+        !els.shareModal.hidden || els.addAuthorDialog.open) return false;
+    if (viewer) return !els.lightbox.hidden && lb.record === record;
+    return els.lightbox.hidden && grid === gridLoadSeq && card?.isConnected &&
+      state.cardMap.get(pid) === card && card._record === record;
+  };
 
   ratingBusy.add(pid);
   markRatingBusy(pid, true);
@@ -3700,19 +4084,19 @@ async function setRating(record, value) {
     const data = await api('/api/bookmark/rating', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pid: record.pid, source: record.source, rating: value }),
+      body: JSON.stringify({ pid, source, rating: value }),
     });
 
     applyBookmarkResult(record, data);
     if (!data.moved) toast(value ? `评分已设为 ${value}/10` : '已清除评分');
-    await afterBookmarkSaved(record, data.moved);
+    await refreshAfterRating(record, data.moved);
   } catch (err) {
     // 没成功就别让画面停在「已打分」的预览上
     repaintRatingRows(pid, ratingValueOf(record));
 
     if (err.data?.code === 'TAGS_FULL') {
       // 10 个标签已满，且原来没有评分 —— 让用户挑一个删掉
-      openRatingTagPicker(record, value, err.data.tags ?? []);
+      openRatingTagPicker({ record, pid, source, rating: value, button, inScope }, err.data.tags ?? []);
     } else {
       toast(`评分没改成：${err.message}`, 'warn');
     }
@@ -3725,7 +4109,6 @@ async function setRating(record, value) {
 /* ── 标签已满：挑一个删，同时写入评分 ──────────────────── */
 
 let pickState = null;
-let pickBusy = false;
 
 function setPickStatus(text, tone = 'ok') {
   els.bmPickStatus.textContent = text;
@@ -3746,65 +4129,77 @@ function renderPickList(tags) {
     .join('');
 }
 
-function openRatingTagPicker(record, rating, tags) {
-  pickState = { record, rating, tags: [...tags] };
-  pickBusy = false;
-  els.bmPickLead.textContent = `收藏标签已经有 10 个了。要给这个作品打 ${rating}/10，先点一个标签删掉：`;
+function openRatingTagPicker(request, tags) {
+  const label = `「${displayTitle(request.record)}」（PID ${request.pid}）`;
+  if (pickState || !request.inScope() || document.body.classList.contains('bm-open')) {
+    toast(`${label}的收藏标签已满，请回到该作品重新评分`, 'warn');
+    return;
+  }
+  pickState = { ...request, tags: [...tags], busy: false };
+  els.bmPickLead.textContent = `${label}已有 10 个收藏标签。要打 ${request.rating}/10，请先选择一个标签删除。`;
   setPickStatus('');
   renderPickList(tags);
   els.bmPick.hidden = false;
   document.body.classList.add('bm-open');
+  // 同步聚焦取消，避免回车直接删除，也不留下关闭后还会抢回焦点的下一帧回调。
+  els.bmPickClose.focus({ preventScroll: true });
 }
 
 function closeRatingTagPicker() {
-  if (pickBusy) return;
-  els.bmPick.hidden = true;
-  document.body.classList.remove('bm-open');
+  const choice = pickState;
+  if (!choice || choice.busy) return;
   pickState = null;
+  els.bmPick.hidden = true;
+  if (els.bmModal.hidden && els.shareModal.hidden) document.body.classList.remove('bm-open');
+  if (choice.inScope() && choice.button?.isConnected) choice.button.focus({ preventScroll: true });
 }
 
 async function pickDropTag(tag) {
-  const state = pickState;
-  if (!state || pickBusy) return;
+  const choice = pickState;
+  if (!choice || choice.busy || !choice.tags.includes(tag)) return;
+  if (!choice.inScope()) {
+    closeRatingTagPicker();
+    toast(`作品或收藏已变更，未删除标签。请重新为 PID ${choice.pid} 评分`, 'warn');
+    return;
+  }
 
-  pickBusy = true;
+  choice.busy = true;
+  els.bmPickClose.focus({ preventScroll: true });
   for (const button of els.bmPickList.querySelectorAll('button')) button.disabled = true;
-  setPickStatus(`正在写入 pixiv：删掉「${tag}」并打 ${state.rating}/10…`, 'busy');
+  setPickStatus(`正在写入 pixiv：删掉「${tag}」并打 ${choice.rating}/10…`, 'busy');
 
+  let data;
   try {
-    const data = await api('/api/bookmark/rating', {
+    data = await api('/api/bookmark/rating', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        pid: state.record.pid,
-        source: state.record.source,
-        rating: state.rating,
-        drop: tag,
-      }),
+      body: JSON.stringify({ pid: choice.pid, source: choice.source, rating: choice.rating, drop: tag }),
     });
-
-    els.bmPick.hidden = true;
-    document.body.classList.remove('bm-open');
-    pickState = null;
-
-    applyBookmarkResult(state.record, data);
-    toast(`已评分 ${data.rating}/10，删掉了「${tag}」`);
-    await afterBookmarkSaved(state.record, data.moved);
   } catch (err) {
+    choice.busy = false;
+    if (pickState !== choice) return;
+    if (!choice.inScope()) {
+      closeRatingTagPicker();
+      toast(`PID ${choice.pid} 评分失败：${err.message}`, 'warn');
+      return;
+    }
     if (err.data?.code === 'TAGS_FULL') {
       // 期间网站在别处又加了标签，刷新列表再来一次
-      state.tags = err.data.tags ?? state.tags;
-      renderPickList(state.tags);
+      choice.tags = err.data.tags ?? choice.tags;
+      renderPickList(choice.tags);
       setPickStatus('标签还是满的，再挑一个', 'err');
     } else {
       setPickStatus(`失败：${err.message}`, 'err');
     }
-  } finally {
-    pickBusy = false;
-    if (!els.bmPick.hidden) {
-      for (const button of els.bmPickList.querySelectorAll('button')) button.disabled = false;
-    }
+    for (const button of els.bmPickList.querySelectorAll('button')) button.disabled = false;
+    return;
   }
+
+  choice.busy = false;
+  if (pickState === choice) closeRatingTagPicker();
+  applyBookmarkResult(choice.record, data);
+  toast(`已评分 ${data.rating}/10，删掉了「${tag}」`);
+  await refreshAfterRating(choice.record, data.moved);
 }
 
 /**
@@ -3969,7 +4364,7 @@ function renderCardInner(card, record) {
   bindStars(
     card.querySelector('.card-rating .stars'),
     () => ratingValueOf(record),
-    (value) => setRating(record, value),
+    (value, button) => setRating(record, value, button),
   );
 
   const bmBtn = card.querySelector('.card-bm');
@@ -4420,7 +4815,7 @@ function renderEncodePanel(job) {
     if (hidden > 0) rows.push({ key: 'more', cls: 'more', text: `以及另外 ${hidden} 个` });
   } else {
     // 空闲：完成 / 失败在标题右边，这里只在出过错时留一行原因
-    rows.push({ key: 'enc-idle', cls: '', text: job.lastError ? `上次失败：${job.lastError}` : '空闲' });
+    rows.push({ key: 'enc-idle', cls: job.lastError ? '' : 'idle', text: job.lastError ? `上次失败：${job.lastError}` : '空闲' });
   }
 
   paintRows(els.dlEncodeRows, rows);
@@ -4491,7 +4886,7 @@ async function readQueueSnapshot() {
       loadState()
         .then(() => {
           reloadAll();
-          if (settings.leftOpen) loadSidePanel();
+          if (sideOpen('left')) loadSidePanel();
         })
         .catch(() => {});
     }
@@ -4536,7 +4931,11 @@ async function readQueueSnapshot() {
     const profileBusy = Boolean(snapshot.profile?.running);
     // 关注列表翻页一两分钟，也要让轮询陪着走，进度条和「再点停止」才跟得上
     const followsBusy = Boolean(snapshot.follows?.running);
-    if (converting || syncing || ugoiraBusy || encodeBusy || maintBusy || verifyBusy || descBusy || profileBusy || followsBusy) startPolling();
+    // 刷新页面时任务可能已经在跑或处于随机休息中。首次快照也要接上轮询，
+    // 仅在停止条件里检查 paused 会让刷新后的倒计时停在初始读数。
+    const busy = snapshot.queue.running || inFlight > 0 || paused || converting || syncing ||
+      ugoiraBusy || encodeBusy || maintBusy || verifyBusy || descBusy || profileBusy || followsBusy;
+    if (busy) startPolling();
 
     // 编码完成的卡片就地热刷新（快轮询里也调，这里兜一道）
     handleEncodeDone(snapshot.encode?.doneList);
@@ -4556,28 +4955,14 @@ async function readQueueSnapshot() {
       if (!snapshot.sync?.error && !snapshot.sync?.dryRun) {
         loadState().then(() => {
           reloadAll();
-          if (settings.leftOpen) loadSidePanel();
+          if (sideOpen('left')) loadSidePanel();
         });
       }
     }
     syncWasRunning = syncing;
 
-    if (
-      !snapshot.queue.running &&
-      inFlightCount(snapshot.queue) === 0 &&
-      // 还有行在淡出：再多轮询几拍到它淡完，否则那半透明的一行会留在原地
-      (snapshot.queue.ghosts?.length ?? 0) === 0 &&
-      !paused &&
-      !converting &&
-      !syncing &&
-      !ugoiraBusy &&
-      !encodeBusy &&
-      !maintBusy &&
-      !verifyBusy &&
-      !descBusy &&
-      !profileBusy &&
-      !followsBusy
-    ) {
+    // 还有行在淡出：再多轮询几拍到它淡完，否则那半透明的一行会留在原地
+    if (!busy && !snapshot.queue.ghosts?.length) {
       idleTicks += 1;
       if (idleTicks >= 3) {
         stopPolling();
@@ -4645,7 +5030,7 @@ function applyQueueState(snapshot) {
     }
 
     // 服务端说这一件有页落盘了：至少让它从「没封面」变成有封面
-    if (done.has(pid) && !record.hasImage && !record.hasCover) {
+    if (done.has(pid) && !record.hasImage && !record.hasCover && !deletedImagePages.has(record)) {
       record.hasImage = true;
       record.localPages = [0];
       changed = true;
@@ -4673,6 +5058,22 @@ function applyQueueState(snapshot) {
 
 /** 刚落盘的页（已压好、文件在）：补进 localPages，页条和大图跟着更新。 */
 const donePageSeen = new Set();
+// 队列给的是滚动历史，删图前的完成消息会反复出现，不能当成重新下载的凭据。
+const deletedImagePages = new WeakMap();
+
+function rememberImagePage(record, page) {
+  const removed = deletedImagePages.get(record);
+  if (removed?.delete(page) && !removed.size) deletedImagePages.delete(record);
+  if (record.hasImage && record.localPages?.includes(page)) return false;
+
+  // 网格封面取第一项，补回较早的一页时要恢复自然顺序。
+  record.localPages = [...new Set([...(record.localPages ?? []), page])].sort((a, b) => a - b);
+  record.hasImage = true;
+  const card = state.cardMap.get(String(record.pid));
+  if (card?._record === record) refreshCard(card, record);
+  if (lb.record === record) stripPid = null;
+  return true;
+}
 
 function applyDonePages(list) {
   if (!Array.isArray(list) || list.length === 0) return;
@@ -4688,25 +5089,16 @@ function applyDonePages(list) {
 
     const record = recordByPid(pid);
     if (!record) continue;
-    // 这一页本地早就有（重下一遍、或者删了又下）：不用动界面，但得记住处理过
-    if ((record.localPages ?? []).includes(page)) {
-      donePageSeen.add(key);
-      continue;
-    }
     donePageSeen.add(key);
+    if (deletedImagePages.get(record)?.has(page) || !rememberImagePage(record, page)) continue;
 
-    record.localPages = [...new Set([...(record.localPages ?? []), page])];
-    record.hasImage = true;
-
-    const card = state.cardMap.get(pid);
-    if (card) refreshCard(card, record);
-
-    if (lb.record && String(lb.record.pid) === pid) {
+    if (lb.record === record) {
       const total = Math.max(1, Number(record.pages) || 1);
-      stripPid = null;
-      renderPageStrip(record, total, lb.index);
-      // 正在看的那一页刚好到位：直接把图换上去
-      if (Number(lb.index) === page && !els.lightbox.hidden) showLightboxPage();
+      // 用户主动补图时由对应请求切版本；队列先到也不能取消在途请求。
+      const missing = els.lbImage.hidden || (els.lbImage.complete && !els.lbImage.naturalWidth);
+      if (lb.index === page && !els.lightbox.hidden && !mediaWait.pid && missing) {
+        showLightboxPage({ keepAction: true });
+      } else renderPageStrip(record, total, lb.index);
     }
   }
 }
@@ -4880,7 +5272,7 @@ function renderQueueRows(q) {
   const hidden = (Number(q.pending) || 0) - nextFast.length - nextNormal.length;
   if (hidden > 0) rows.push({ key: 'more', cls: 'more', text: `以及另外 ${hidden} 个` });
 
-  if (rows.length === 0) rows.push({ key: 'idle', cls: '', text: '空闲' });
+  if (rows.length === 0) rows.push({ key: 'idle', cls: 'idle', text: '空闲' });
   paintRows(els.dlQueueRows, rows);
 
   // 完成 / 失败挪到标题右边，行里只留任务
@@ -4928,7 +5320,8 @@ function renderSummary(data, filtered) {
   const done = Number(pages.done) || 0;
   const missing = Number(pages.missing) || 0;
 
-  els.dlSummary.innerHTML = `
+  if (glassUI) glassUI.showDownloadProgress(done, total, missing, Number(data?.dead) || 0);
+  else els.dlSummary.innerHTML = `
     <div class="cell"><div class="v">${total}</div><div class="k">总页数</div></div>
     <div class="cell"><div class="v done">${done}</div><div class="k">已下载</div></div>
     <div class="cell"><div class="v miss">${missing}</div><div class="k">待下载</div></div>
@@ -5028,6 +5421,7 @@ function renderDownloadPanel(data) {
     })
     .join('');
 
+  glassUI?.applyForm(els.dlSources);
   const fails = (q.failedList ?? []).slice(-6).reverse();
   els.dlFails.innerHTML = fails.length
     ? `<div class="side-sub">最近失败</div><ul class="dl-fails">${fails
@@ -5410,12 +5804,17 @@ els.dlSources.addEventListener('click', async (event) => {
 const lb = {
   record: null,
   card: null,
+  opening: null,
+  details: null,
   index: 0,
   scale: 1,
   tx: 0,
   ty: 0,
   fitted: true, // 当前是否处于「适应可用区域」状态（双击时据此判断往哪切）
   version: 'auto', // auto = 原图优先；'orig' / 'compressed' 是用户临时切到的版本
+  pendingVersion: '',
+  mediaSeq: 0,
+  mediaBoxSeq: 0,
   dragging: false,
   moved: false,
   startX: 0,
@@ -5428,14 +5827,17 @@ let stripPid = null;
 let mangaSeries;
 
 function mountSeries(record, options) {
-  return createSeriesPanel({
+  const series = createSeriesPanel({
     ...options, record, api, toast, openExternal,
     async open(next) {
-      if (record.type !== 'novel') closeLightbox();
+      if (record.type !== 'novel') closeLightbox(false);
       const card = state.cardMap.get(String(next.pid));
       await openLightbox(card?._record ?? next, card);
     },
   });
+  if (!glassUI) return series;
+  const tabs = glassUI.mountSeriesTabs(options.listButton, options.seriesButton);
+  return { destroy() { tabs.destroy(); series.destroy(); } };
 }
 
 // 网格里鼠标停在哪张卡片上 —— L / C 在非大图状态下操作这张
@@ -5455,7 +5857,10 @@ function markViewed(record) {
   api(`/api/view/${pid}`, { method: 'POST' }).catch(() => {});
 }
 
-async function openLightbox(record, card) {
+async function openLightbox(record, card, origin = false, direction = 0) {
+  let seq = nextMediaAction();
+  lb.opening = null;
+  if (!direction) glassUI?.viewer.stop();
   markViewed(record);
   if (record.type === 'novel') {
     await openReader(record, card);
@@ -5468,17 +5873,45 @@ async function openLightbox(record, card) {
   stripPid = null;
   lb.moved = false;
   lb.index = 0;
+  // 箭头跟随当前作品，不能等首图加载。即使是本地图片，await 后再启用
+  // 反向按钮也会丢掉从列表边界连续切换、马上折返的点击。
+  syncRecordArrows();
 
-  await ensureDownloaded(record, card);
-  if (lb.record !== record) return;
+  // 打开作品与翻页有不同寿命。等首图时允许在本作品内换页和选版本。
+  const opening = { loading: true };
+  lb.opening = opening;
+  const ready = ensureDownloaded(record, card);
+  // 缺图可能等数秒。保持查看器和翻页入口可用，旧图不能继续代表新作品。
+  if (direction && record.downloading && !record.hasImage) {
+    showLightboxPage({ horizontal: true, direction });
+    seq = lb.mediaSeq;
+  }
+  await ready;
+  if (lb.opening !== opening || lb.record !== record) return;
+  lb.opening = null;
 
   // 没图也照样打开：失效作品还留着标题、作者、简介、标签，
   // 直接 return 会把「点一下看看是什么」这件事彻底堵死。
   const hasImage = Boolean(record.hasImage);
 
-  showLightboxPage();
-  els.lightbox.hidden = false;
+  // 队列快照可能比首图查询更早挂上实际图片。只接管还没离开加载态的舞台。
+  if (opening.loading) {
+    if (seq === lb.mediaSeq) showLightboxPage({ horizontal: true, direction });
+    else showLightboxPage({ keepAction: true });
+  }
+  if (els.lightbox.hidden) {
+    // 连续切作品仍是同一次查看。入口只记一次，不能把焦点从翻页按钮抢走。
+    lb.returnFocus = document.activeElement;
+    if (lb.returnFocus === document.body && card?.isConnected) {
+      card.tabIndex = -1;
+      lb.returnFocus = card;
+    }
+    els.lightbox.hidden = false;
+    els.lightbox.focus({ preventScroll: true });
+  }
+  if (glassUI?.compactViewer.matches) els.lbPanel.scrollTop = 0;
   document.body.style.overflow = 'hidden';
+  if (origin && glassUI) glassUI.viewer.open(record, card, origin, availRect());
 
   if (hasImage) fetchDescription(record);
 
@@ -5611,7 +6044,22 @@ async function enqueueMissingPages(record) {
   }
 }
 
+function setPageThumbActive(item, active) {
+  item.classList.toggle('active', active);
+  item.tabIndex = active ? 0 : -1;
+  if (active) item.setAttribute('aria-current', 'page');
+  else item.removeAttribute('aria-current');
+}
+
 function renderPageStrip(record, totalPages, currentPage) {
+  // 换作品和补下载都会重建页条。只跟随原本就在页条上的焦点。
+  const follow = els.lbPages.contains(document.activeElement) && document.activeElement?.classList.contains('lb-page-thumb');
+  const reveal = (directory) => {
+    if (directory.hidden) return;
+    const active = directory.querySelector('.lb-page-thumb.active');
+    if (follow && active !== document.activeElement) active?.focus({ preventScroll: true });
+    active?.scrollIntoView({ block: 'nearest' });
+  };
   const manga = record.type === 'manga';
   if (mangaSeries && mangaSeries.record !== record) {
     mangaSeries.panel.destroy();
@@ -5620,14 +6068,16 @@ function renderPageStrip(record, totalPages, currentPage) {
   if (!manga && totalPages <= 1) {
     els.lbPages.innerHTML = '';
     stripPid = null;
+    if (follow) els.lightbox.focus({ preventScroll: true });
     return;
   }
 
   if (stripPid === String(record.pid)) {
     for (const el of els.lbPages.querySelectorAll('.lb-page-thumb')) {
-      el.classList.toggle('active', Number(el.dataset.page) === currentPage);
+      const active = Number(el.dataset.page) === currentPage;
+      if (active !== el.classList.contains('active')) setPageThumbActive(el, active);
     }
-    if (!mangaSeries?.directory.hidden) els.lbPages.querySelector('.lb-page-thumb.active')?.scrollIntoView({ block: 'nearest' });
+    reveal(mangaSeries?.directory ?? els.lbPages);
     return;
   }
 
@@ -5638,18 +6088,18 @@ function renderPageStrip(record, totalPages, currentPage) {
   const target = Math.round(172 * (window.devicePixelRatio || 1));
 
   for (let i = 0; i < totalPages; i += 1) {
-    const item = document.createElement('div');
-    item.className = `lb-page-thumb${i === currentPage ? ' active' : ''}`;
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'lb-page-thumb';
     item.dataset.page = String(i);
+    item.setAttribute('aria-label', `第 ${i + 1} 页`);
+    setPageThumbActive(item, i === currentPage);
 
     item.innerHTML = local.has(i)
       ? `<img loading="lazy" src="/api/thumb/${record.pid}/${i}?w=${target}&v=${record._thumbV ?? thumbUrlVersion}" alt=""><span class="num">${i + 1}</span>`
       : `${i + 1}`;
 
-    item.addEventListener('click', () => {
-      lb.index = i;
-      showLightboxPage();
-    });
+    item.addEventListener('click', () => stepPage(i - lb.index));
     frag.appendChild(item);
   }
 
@@ -5672,7 +6122,7 @@ function renderPageStrip(record, totalPages, currentPage) {
   }
   const directory = mangaSeries?.directory ?? els.lbPages;
   directory.replaceChildren(frag);
-  if (!directory.hidden) directory.querySelector('.lb-page-thumb.active')?.scrollIntoView({ block: 'nearest' });
+  reveal(directory);
 }
 
 // 简介行右侧的两个小图标：铅笔（追加提示词）与垃圾桶（删除译文）
@@ -5746,7 +6196,11 @@ function transCardHtml({ descParas, transParas, mode }) {
   return `<div class="trans-card">${descParas.map(orig).join('')}</div>`;
 }
 
-function renderInfoPanel(record) {
+function mediaPressed(box) {
+  return box?.querySelector('button:active, [data-lg-lifted="held"]');
+}
+
+function renderInfoPanel(record, { refreshMedia = false } = {}) {
   // 精简：分级 / AI / 类型做成胶囊，去掉来源和裸链接行
   const chips = [];
   if (Number(record.x_restrict) === 1) chips.push('<span class="chip-tag r18">R-18</span>');
@@ -5793,7 +6247,7 @@ function renderInfoPanel(record) {
   if (record.author) {
     html += `<div class="author-row">${
       record.author_id
-        ? `<img class="author-avatar" src="/api/avatar/${escapeHtml(record.author_id)}" loading="lazy" alt="">`
+        ? `<img class="author-avatar" src="${avatarUrl(record.author_id)}" loading="lazy" alt="">`
         : ''
     }<span class="author" data-author-page="${
       record.author_id ? `https://www.pixiv.net/users/${record.author_id}` : ''
@@ -5934,43 +6388,87 @@ function renderInfoPanel(record) {
           : '<div class="empty-note">还没获取简介…</div>';
   }
 
-  els.lbPanelBody.innerHTML = html;
+  // 纵向翻页通常不改详情。保留滚动、选区和绑定，仍允许同一作品的
+  // 评分、标签和简介异步更新。事件闭包捕获了记录对象，不能只比 pid。
+  if (lb.details?.record !== record || lb.details.html !== html) {
+    els.lbPanelBody.innerHTML = html;
+    glassUI?.mountDetails(els.lbPanelBody);
+    lb.details = { record, html };
+    if (editable) {
+      bindStars(
+        els.lbPanel.querySelector('.panel-rating .stars'),
+        () => ratingValueOf(record),
+        (value, button) => setRating(record, value, button),
+      );
+    }
+  }
 
   // 媒体条在详情滚动区之外：块常驻，换作品只换内容，
   // 这样两块各自滚动，媒体条不会被简介盖住
   let mediaBox = els.lbPanel.querySelector('[data-media-box]');
-  if (record.type !== 'novel' && (record.status !== 'unavailable' || record.hasImage)) {
-    if (!mediaBox) {
-      mediaBox = document.createElement('div');
-      mediaBox.className = 'media-box';
-      mediaBox.setAttribute('data-media-box', '');
-      els.lbPanel.appendChild(mediaBox);
-    }
-    mediaBox.innerHTML = '<div class="empty-note">读取中…</div>';
-  } else if (mediaBox) {
-    mediaBox.remove();
+  if (record.type === 'novel' || (record.status === 'unavailable' && !record.hasImage)) {
+    mediaBox?.remove();
+    return;
+  }
+  // 简介、翻译和收藏更新与当前页媒体无关，不重发请求或打断进度。
+  if (mediaBox && (!refreshMedia || mediaWait.pid)) return;
+  if (!mediaBox) {
+    mediaBox = document.createElement('div');
+    mediaBox.className = 'media-box';
+    mediaBox.setAttribute('data-media-box', '');
+    els.lbPanel.appendChild(mediaBox);
   }
 
-  // 星星在面板里是常驻的；记录不可编辑时才退化成只读展示
-  if (editable) {
-    bindStars(
-      els.lbPanel.querySelector('.panel-rating .stars'),
-      () => ratingValueOf(record),
-      (value) => setRating(record, value),
-    );
-  }
-
+  // 复用版本选择器和操作按钮，避免推移开始时同步重建滤镜。切页立即
+  // 移除删除入口并冻结旧操作。还按着的按钮不能把松手传给下一张图。
+  const reuse = record.type !== 'ugoira' && mediaBox.querySelector('.media-seg') && !mediaPressed(mediaBox);
+  mediaBox.inert = Boolean(reuse);
+  const pending = reuse ? mediaBox.querySelector('.media-info') : mediaBox;
+  pending.innerHTML = '<div class="empty-note">读取中…</div>';
   if (record.type === 'ugoira') void renderUgoiraBox(record);
-  else if (record.type !== 'novel') void renderMediaBox(record, lb.index);
+  else void renderMediaBox(record, lb.index);
 }
 
 /* ── 媒体版本（原图 / 压缩） ───────────────────────────── */
 
+// 会复用同一个作品对象、页码和媒体条。切走再切回，或在同页反向切换，
+// 都必须让前一次请求失效。已提交的下载、压缩和删除仍由服务端完成。
+function nextMediaAction(version = '') {
+  endMediaWait();
+  if (lb.pendingVersion && !version) syncMediaVersion();
+  lb.pendingVersion = version;
+  lb.mediaBoxSeq++;
+  return ++lb.mediaSeq;
+}
+
+// .on 只记录舞台已切换的版本。玻璃滑块可以提前跟手，失败或取消时
+// 从 .on 静默复位，不能再派发 click 触发一次下载。
+function syncMediaVersion(active, track = els.lbPanel.querySelector('[data-media-box]')?.querySelector('.media-seg')) {
+  if (!track) return;
+  if (active) {
+    for (const button of track.querySelectorAll('[data-media-version]')) {
+      const on = button.dataset.mediaVersion === active;
+      if (on === button.classList.contains('on')) continue;
+      button.classList.toggle('on', on);
+      if (!glassUI) button.setAttribute('aria-pressed', String(on));
+    }
+  }
+  glassUI?.syncMediaVersion(track);
+}
+
+function mediaBoxGuard(box, record, page) {
+  const seq = ++lb.mediaBoxSeq;
+  return () => seq === lb.mediaBoxSeq && box.isConnected && lb.record === record &&
+    lb.index === page && !mediaWait.pid;
+}
+
 /** 大图地址的版本参数：auto 时不带，交给服务端「原图优先」。 */
-function mediaQuery() {
-  if (lb.version === 'compressed') return '&v=compressed';
-  if (lb.version === 'orig') return '&v=orig';
-  return '';
+function fullImageUrl(record, page, version) {
+  // <img> 不能带自定义请求头。复用服务端的 uid 核对，避免缺图时跨账号补下载。
+  const uid = pageAccount === '-' ? '' : encodeURIComponent(pageAccount);
+  const cache = version ? 't=' + Date.now() + '&' : '';
+  const variant = version === 'orig' || version === 'compressed' ? '&v=' + version : '';
+  return `/api/full/${record.pid}/${page}?${cache}uid=${uid}${variant}`;
 }
 
 function formatBytes(bytes) {
@@ -5983,17 +6481,21 @@ function formatBytes(bytes) {
 
 async function renderMediaBox(record, page) {
   const box = els.lbPanel.querySelector('[data-media-box]');
-  if (!box) return;
+  if (!box || mediaWait.pid) return;
+  const current = mediaBoxGuard(box, record, page);
 
   let info;
   try {
     info = await api(`/api/media/${record.pid}/${page}`);
   } catch {
-    if (box.isConnected) box.innerHTML = '<div class="empty-note">读取失败</div>';
+    if (current()) {
+      box.innerHTML = '<div class="empty-note">读取失败</div>';
+      box.inert = false;
+    }
     return;
   }
   // 等请求回来期间可能已经翻页或切走了
-  if (!box.isConnected || lb.record !== record || Number(lb.index) !== Number(page)) return;
+  if (!current()) return;
 
   // 显示哪一版以「实际拿到的那份」为准：
   // 没手动切过时是原图优先，原图不存在就显示压缩版 —— 按钮必须跟着这个结果，不能恒亮原图
@@ -6049,17 +6551,32 @@ async function renderMediaBox(record, page) {
         title: '这一页还没有压缩版',
       });
 
-  const primary = info.hasOriginal
-    ? '<button type="button" data-media-action="compress">重新压缩…</button>'
-    : '<button type="button" data-media-action="original">下载原图</button>';
+  const action = info.hasOriginal ? 'compress' : 'original';
+  const label = info.hasOriginal ? '重新压缩…' : '下载原图';
+  // 同页切版本期间仍允许反向切换。请求发出后才按下的按钮，也不能在
+  // 用户松手之前被改成另一个操作。
+  box.inert = false;
+  const track = box.querySelector('.media-seg');
+  const pressed = mediaPressed(box);
+  if (track && (!pressed || track.contains(pressed))) {
+    box.querySelector('.media-info').innerHTML = origRow + compRow;
+    syncMediaVersion(active, track);
+    const primary = box.querySelector('.media-actions button');
+    if (primary.dataset.mediaAction !== action) {
+      primary.dataset.mediaAction = action;
+      (primary.querySelector(':scope > [data-glass-content]') || primary).textContent = label;
+    }
+    return;
+  }
 
   box.innerHTML =
-    '<div class="seg media-seg">' +
-    `<button type="button" data-media-version="orig" class="${active === 'orig' ? 'on' : ''}">原图</button>` +
-    `<button type="button" data-media-version="compressed" class="${active === 'compressed' ? 'on' : ''}">压缩</button>` +
+    '<div class="seg media-seg" role="group" aria-label="图片版本">' +
+    `<button type="button" data-media-version="orig" aria-pressed="${active === 'orig'}" class="${active === 'orig' ? 'on' : ''}">原图</button>` +
+    `<button type="button" data-media-version="compressed" aria-pressed="${active === 'compressed'}" class="${active === 'compressed' ? 'on' : ''}">压缩</button>` +
     '</div>' +
     `<div class="media-info">${origRow}${compRow}</div>` +
-    `<div class="media-actions">${primary}</div>`;
+    `<div class="media-actions"><button type="button" data-media-action="${action}">${label}</button></div>`;
+  glassUI?.mountMedia(box);
 }
 
 /* 媒体版本的一行：色点 / 名称 / 备注（缺省标记也放这里）/ 大小 / 行内删除。
@@ -6085,15 +6602,16 @@ const mediaCleanBtn = (attr, action, title) =>
 async function renderUgoiraBox(record) {
   const box = els.lbPanel.querySelector('[data-media-box]');
   if (!box) return;
+  const current = mediaBoxGuard(box, record, lb.index);
 
   let info;
   try {
     info = await api(`/api/ugoira/info/${record.pid}`);
   } catch (err) {
-    if (box.isConnected) box.innerHTML = `<div class="empty-note">读取失败：${escapeHtml(err.message)}</div>`;
+    if (current()) box.innerHTML = `<div class="empty-note">读取失败：${escapeHtml(err.message)}</div>`;
     return;
   }
-  if (!box.isConnected || lb.record !== record) return;
+  if (!current()) return;
 
   const zipRow = info.hasZip
     ? mediaRow({
@@ -6151,6 +6669,7 @@ async function renderUgoiraBox(record) {
   box.innerHTML =
     `<div class="media-info">${zipRow}${videoRow}</div>` +
     (actions.length ? `<div class="media-actions">${actions.join('')}</div>` : '');
+  glassUI?.mountMedia(box);
 }
 
 /* ── 详情页等待进度：补原图 / 压缩都要等，得有条东西在动 ────
@@ -6198,6 +6717,7 @@ function endMediaWait() {
 async function pollMediaWait() {
   const { pid, page, kind } = mediaWait;
   if (!pid) return;
+  const seq = lb.mediaSeq;
 
   let info;
   try {
@@ -6206,7 +6726,7 @@ async function pollMediaWait() {
     return;
   }
   // 这期间翻页 / 切作品 / 关掉了：别把文字写到别人的面板上
-  if (mediaWait.pid !== pid || mediaWait.page !== page) return;
+  if (seq !== lb.mediaSeq || mediaWait.pid !== pid || mediaWait.page !== page) return;
   if (String(lb.record?.pid ?? '') !== pid || Number(lb.index) !== Number(page)) {
     endMediaWait();
     return;
@@ -6252,66 +6772,104 @@ function startMediaWait(record, page, kind) {
   startPolling();
 }
 
+async function downloadEmptyPage(button) {
+  const record = lb.record;
+  if (!record || String(record.pid) !== button.dataset.downloadRecord) return;
+  const page = lb.index;
+  // 空态按钮独立于媒体条。若下载失败，同页仍在途的媒体查询必须能结束读取态。
+  endMediaWait();
+  if (lb.pendingVersion) {
+    lb.pendingVersion = '';
+    syncMediaVersion();
+  }
+  const seq = ++lb.mediaSeq;
+  const current = () => seq === lb.mediaSeq && lb.record === record && lb.index === page;
+  button.disabled = true;
+  try {
+    await postJson('/api/download', { pid: record.pid, mode: 'full' });
+    startPolling();
+    if (!current()) return;
+    toast('已加入下载队列');
+    if (record.type === 'ugoira') {
+      record.ugoiraPending = true;
+      showLightboxPage();
+      return;
+    }
+    // 保留用户配置的下载版本。队列按作品入队，舞台只等当前这一页。
+    const ready = await waitForImagePage(record, page, { current, interval: 1500, timeout: 180000 });
+    if (!current() || !els.lbImage.hidden) return;
+    if (ready) showLightboxPage();
+    else toast('这一页仍未就绪，请查看下载队列', 'warn');
+  } catch (err) {
+    if (current()) toast(err.message, 'warn');
+  } finally {
+    button.disabled = false;
+  }
+}
+
 /** 切版本：缺哪一版就按需补，补完再换图。只在本次打开内有效。 */
-async function switchMediaVersion(version) {
+async function switchMediaVersion(version, quality) {
   const record = lb.record;
   if (!record) return;
   const page = lb.index;
-
-  let info;
-  try {
-    info = await api(`/api/media/${record.pid}/${page}`);
-  } catch (err) {
-    toast(`读取媒体信息失败：${err.message}`, 'warn');
-    return;
+  const seq = nextMediaAction(version);
+  const current = () => seq === lb.mediaSeq && lb.record === record && lb.index === page;
+  const original = version === 'orig';
+  function fail(message) {
+    if (!current()) return;
+    endMediaWait();
+    lb.pendingVersion = '';
+    syncMediaVersion();
+    toast(message, 'warn');
   }
 
-  if (version === 'orig' && !info.hasOriginal) {
-    startMediaWait(record, page, 'orig');
+  // 指定质量即明确要求重压，已有压缩版也要执行。
+  let prepare = quality != null;
+  if (!prepare) {
+    let info;
     try {
-      await api('/api/media/original', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pid: record.pid, page }),
-      });
+      info = await api(`/api/media/${record.pid}/${page}`);
     } catch (err) {
-      endMediaWait();
-      toast(`原图下载失败：${err.message}`, 'warn');
+      return fail(`读取媒体信息失败：${err.message}`);
+    }
+    if (!current()) return;
+    prepare = original ? !info.hasOriginal : !info.hasCompressed;
+    if (!original && prepare && !info.hasOriginal) {
+      return fail('没有原图，无法压缩');
+    }
+  }
+  if (prepare) {
+    startMediaWait(record, page, original ? 'orig' : 'compress');
+    try {
+      await postJson(original ? '/api/media/original' : '/api/media/compress', { pid: record.pid, page, quality });
+    } catch (err) {
+      return fail(`${original ? '原图下载' : '压缩'}失败：${err.message}`);
+    }
+    if (!current()) {
+      // 已落盘的页仍属于原作品。晚于另一次删除才返回的旧响应不能复活它。
+      if ((deletedImagePages.get(record)?.get(page) ?? 0) < seq && rememberImagePage(record, page) &&
+          lb.record === record && lb.index !== page) {
+        renderPageStrip(record, Math.max(1, Number(record.pages) || 1), lb.index);
+      }
       return;
     }
     endMediaWait();
+    if (quality != null) toast(`已按质量 ${Math.round(quality)} 重新压缩`);
   }
 
-  if (version === 'compressed' && !info.hasCompressed) {
-    if (!info.hasOriginal) {
-      toast('没有原图，无法压缩', 'warn');
-      return;
-    }
-    startMediaWait(record, page, 'compress');
-    try {
-      await api('/api/media/compress', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pid: record.pid, page }),
-      });
-    } catch (err) {
-      endMediaWait();
-      toast(`压缩失败：${err.message}`, 'warn');
-      return;
-    }
-    endMediaWait();
-  }
-
+  lb.pendingVersion = '';
+  const added = rememberImagePage(record, page);
+  // 空态已经卸下图像和载入回调，必须重新挂载；普通换版本只改地址，保留缩放。
+  if (els.lbImage.hidden) return showLightboxPage({ version });
+  if (added) renderPageStrip(record, Math.max(1, Number(record.pages) || 1), page);
   lb.version = version;
-  els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
+  syncMediaVersion(version);
+  els.lbImage.src = fullImageUrl(record, page, lb.version);
   void renderMediaBox(record, page);
 }
 
-async function compressWithQuality() {
-  const record = lb.record;
-  if (!record) return;
-  const page = lb.index;
-
+function compressWithQuality() {
+  if (!lb.record) return;
   const input = window.prompt('压缩质量（1–100，越高越清晰也越大）', '50');
   if (input === null) return;
   const quality = Number(input);
@@ -6320,24 +6878,7 @@ async function compressWithQuality() {
     return;
   }
 
-  startMediaWait(record, page, 'compress');
-  try {
-    await api('/api/media/compress', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pid: record.pid, page, quality }),
-    });
-    toast(`已按质量 ${Math.round(quality)} 重新压缩`);
-  } catch (err) {
-    endMediaWait();
-    toast(`压缩失败：${err.message}`, 'warn');
-    return;
-  }
-  endMediaWait();
-
-  lb.version = 'compressed';
-  els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
-  void renderMediaBox(record, page);
+  return switchMediaVersion('compressed', quality);
 }
 
 const DELETE_LABELS = { orig: '原图', compressed: '压缩版', video: '视频' };
@@ -6397,7 +6938,7 @@ async function runTranslation(record, button, extra = '') {
     toast(err.message, 'warn');
   } finally {
     transBusy.delete(String(record.pid));
-    // 成功后面板会整块重渲染，这里操作的是已经脱离文档的旧节点，无副作用
+    // 译文没变时会保留原按钮，也需要恢复。
     if (button) {
       button.disabled = false;
       button.textContent = original;
@@ -6438,38 +6979,42 @@ async function deleteTranslation(record) {
 async function handleMediaDelete(action) {
   const record = lb.record;
   if (!record) return;
+  const page = lb.index;
 
   const what = action === 'delete-orig' ? 'orig' : 'compressed';
   const label = DELETE_LABELS[what];
   if (!window.confirm(`确定删除这一页的${label}？无法撤销。`)) return;
 
+  const seq = nextMediaAction();
   try {
-    const res = await postJson('/api/media/delete', {
-      pid: record.pid,
-      page: lb.index,
-      what,
-    });
-    toast(`已删除${label} · 释放 ${formatBytes(res.bytes)}`);
-
-    // 两版都没了，这一页就从「已下载」里去掉；否则换到还在的那一版
-    if (!res.hasOriginal && !res.hasCompressed) {
-      record.localPages = (record.localPages ?? []).filter((p) => Number(p) !== Number(lb.index));
-      record.hasImage = (record.localPages ?? []).length > 0;
-    } else {
-      lb.version = res.hasOriginal ? 'orig' : 'compressed';
+    const res = await postJson('/api/media/delete', { pid: record.pid, page, what });
+    // 操作已经生效，即使离开也要更新当时的记录，但不能重绘另一页。
+    const deleted = !res.hasOriginal && !res.hasCompressed;
+    if (deleted) {
+      const removed = deletedImagePages.get(record) ?? new Map();
+      removed.set(page, seq);
+      deletedImagePages.set(record, removed);
+      record.localPages = (record.localPages ?? []).filter((p) => Number(p) !== page);
+      record.hasImage = record.localPages.length > 0;
+      if (lb.record === record) stripPid = null;
     }
-    showLightboxPage();
+    if (seq !== lb.mediaSeq || lb.record !== record || lb.index !== page) return;
+    toast(`已删除${label} · 释放 ${formatBytes(res.bytes)}`);
+    showLightboxPage({ deleted });
   } catch (err) {
-    toast(`删除失败：${err.message}`, 'warn');
+    if (seq === lb.mediaSeq) toast(`删除失败：${err.message}`, 'warn');
   }
 }
 
 async function handleUgoiraAction(action) {
   const record = lb.record;
   if (!record) return;
+  const seq = lb.mediaSeq;
+  const current = () => seq === lb.mediaSeq && lb.record === record;
 
   if (action === 'encode' || action === 'reencode') {
     const info = await api(`/api/ugoira/info/${record.pid}`).catch(() => null);
+    if (!current()) return;
     const fallback = info?.crf ?? 45;
     const input = window.prompt('CRF（0–63，越高越小；动图默认 45）', String(fallback));
     if (input === null) return;
@@ -6483,10 +7028,11 @@ async function handleUgoiraAction(action) {
       const res = await postJson('/api/ugoira/encode', { pid: record.pid, crf });
       record.localUgoira = true;
       record.localUgoiraVideo = true;
+      if (!current()) return;
       toast(`编码完成 · ${formatBytes(res.videoBytes)}`);
       showLightboxPage();
     } catch (err) {
-      toast(`编码失败：${err.message}`, 'warn');
+      if (current()) toast(`编码失败：${err.message}`, 'warn');
     }
     return;
   }
@@ -6495,22 +7041,31 @@ async function handleUgoiraAction(action) {
     if (!window.confirm('确定删除编码好的视频？zip 会留着，之后还能重编。')) return;
     try {
       const res = await postJson('/api/media/delete', { pid: record.pid, scope: 'ugoira', what: 'video' });
-      toast(`已删除视频 · 释放 ${formatBytes(res.bytes)}`);
       record.localUgoiraVideo = false;
-      record.localUgoira = true;
+      record.hasImage = Boolean(record.localUgoira);
+      if (!current()) return;
+      toast(`已删除视频 · 释放 ${formatBytes(res.bytes)}`);
       showLightboxPage();
     } catch (err) {
-      toast(`删除失败：${err.message}`, 'warn');
+      if (current()) toast(`删除失败：${err.message}`, 'warn');
     }
     return;
   }
 }
 
 els.lbPanel.addEventListener('click', (event) => {
+  if (event.target.closest('[data-media-box][inert]')) return;
   // 原图 / 压缩 切换（第 16 条）：缺哪版就按需补
   const mediaVersion = event.target.closest('[data-media-version]');
   if (mediaVersion) {
-    void switchMediaVersion(mediaVersion.dataset.mediaVersion);
+    const version = mediaVersion.dataset.mediaVersion;
+    // 滑回当前段或重复选择时不重载。反向选择可以打断等待，坏图仍能重试。
+    if (lb.pendingVersion === version) return;
+    if (mediaVersion.classList.contains('on') && !els.lbImage.hidden && els.lbImage.naturalWidth) {
+      if (lb.pendingVersion) nextMediaAction();
+      return;
+    }
+    void switchMediaVersion(version);
     return;
   }
 
@@ -6525,6 +7080,8 @@ els.lbPanel.addEventListener('click', (event) => {
     settings.transMode = transMode.dataset.transMode;
     saveSettings();
     if (lb.record) renderInfoPanel(lb.record);
+    if (glassUI && !event.detail && !transMode.isConnected)
+      els.lbPanelBody.querySelector('[data-trans-mode].on')?.focus({ preventScroll: true });
     return;
   }
 
@@ -6594,10 +7151,13 @@ let ugoiraReadyTimer = null;
  */
 function pollUgoiraVideo(record) {
   clearTimeout(ugoiraReadyTimer);
+  const seq = lb.mediaSeq;
+  const current = () => seq === lb.mediaSeq && lb.record === record;
   const tick = async () => {
-    if (lb.record !== record) return;
+    if (!current()) return;
     try {
       const info = await api(`/api/ugoira/info/${record.pid}`);
+      if (!current()) return;
       if (info.hasVideo) {
         record.localUgoira = true;
         record.localUgoiraVideo = true;
@@ -6626,7 +7186,7 @@ function pollUgoiraVideo(record) {
     } catch {
       /* 服务暂时不可用，等下一轮 */
     }
-    ugoiraReadyTimer = setTimeout(tick, 2000);
+    if (current()) ugoiraReadyTimer = setTimeout(tick, 2000);
   };
   ugoiraReadyTimer = setTimeout(tick, 1200);
 }
@@ -6635,13 +7195,16 @@ function stopUgoiraPolling() {
   clearTimeout(ugoiraReadyTimer);
 }
 
-function showLightboxPage() {
+function showLightboxPage({ deleted = false, version = 'auto', keepAction = false, horizontal = false, direction = 0 } = {}) {
   const record = lb.record;
   if (!record) return;
+  if (!keepAction) nextMediaAction();
+  const loading = Boolean(lb.opening && !deleted && !record.hasImage);
+  if (lb.opening) lb.opening.loading = loading;
 
   // 翻页就重新计算：本地有哪一版就用哪一版（原图优先），不把上一页的选择带过来。
   // 切作品时 openLightbox 也会重置一次。
-  lb.version = 'auto';
+  lb.version = version;
 
   // 动图是一段视频，不分页；record.pages 对它是帧数，不能拿来当页码用
   const isUgoira = record.type === 'ugoira';
@@ -6650,9 +7213,17 @@ function showLightboxPage() {
 
   const hasVideo = isUgoira && Boolean(record.localUgoiraVideo);
   const hasZip = isUgoira && Boolean(record.localUgoira);
-  const showImage = !isUgoira && Boolean(record.hasImage);
+  // 其他页有图时 hasImage 仍为真。删空这一页后再请求 /api/full 会触发重新下载。
+  const showImage = !isUgoira && !deleted && Boolean(record.hasImage);
   const showEmpty = !showImage && !hasVideo;
 
+  // 先把加载提示当作新作品的一页推入。首图赶在提示移完之前到达时，
+  // 只更新轨道里的内容，不中断当前推移，也不为同一作品再推一次。
+  if (direction || els.lbEmpty.hidden || !glassUI?.viewer.turning) {
+    glassUI?.viewer.turn(horizontal, direction, lb.fitted);
+  }
+  glassUI?.viewer.setPages?.(page, totalPages);
+  lb.dragging = false;
   els.lbStage.classList.toggle('lb-empty', showEmpty);
   els.lbImage.hidden = !showImage;
   els.lbVideo.hidden = !hasVideo;
@@ -6660,17 +7231,28 @@ function showLightboxPage() {
   if (showImage) {
     els.lbEmpty.hidden = true;
     els.lbImage.style.visibility = '';
+    // 媒体查询可能早于 /api/full 按需补图完成。队列也可能在 load 前已把
+    // 缺页标成本地页，所以要在发请求前记录。手动换版本后由该操作负责刷新。
+    const missing = !record.localPages?.includes(page);
+    const seq = lb.mediaSeq;
     els.lbImage.onload = () => {
+      // 翻回已删的页时，/api/full 也可能按需补齐它。加载成功才更新页条。
+      if (lb.record !== record || lb.index !== page) return;
+      if (rememberImagePage(record, page)) renderPageStrip(record, totalPages, page);
+      if (missing && seq === lb.mediaSeq && lb.version === 'auto') void renderMediaBox(record, page);
       // 解码后才有 naturalWidth/clientWidth，fit 的基准尺寸这时才有效
       if (lb.fitted) resetTransform();
       else applyTransform();
-      // 显式切到某一版时，服务端可能刚把这一页的另一版补出来 —— 图加载完再刷新一次信息
-      if (lb.version !== 'auto' && lb.record) void renderMediaBox(lb.record, lb.index);
+      glassUI?.viewer.loaded(lb.fitted);
     };
     els.lbImage.onerror = () => {
-      // 这一页取不回来（作品失效/网络问题），保持画面不动，翻页仍然可用
+      if (lb.record !== record || lb.index !== page) return;
+      els.lbImage.hidden = true;
+      els.lbEmpty.textContent = '图片载入失败，可以继续翻页';
+      els.lbEmpty.hidden = false;
+      glassUI?.viewer.loaded();
     };
-    els.lbImage.src = `/api/full/${record.pid}/${page}?t=${Date.now()}${mediaQuery()}`;
+    els.lbImage.src = fullImageUrl(record, page, lb.version);
     renderPageStrip(record, totalPages, page);
     stopStageVideo();
     stopUgoiraPolling();
@@ -6688,37 +7270,44 @@ function showLightboxPage() {
     els.lbImage.onerror = null;
     els.lbImage.removeAttribute('src');
     els.lbImage.style.visibility = 'hidden';
-    renderPageStrip(record, record.type === 'manga' ? totalPages : 1, page);
+    renderPageStrip(record, loading || deleted || record.type === 'manga' ? totalPages : 1, page);
     stopStageVideo();
-    renderEmptyStage(record, hasZip || record.ugoiraPending ? 'ugoira' : 'plain');
+    renderEmptyStage(record, loading ? 'loading' : hasZip || record.ugoiraPending ? 'ugoira' : 'plain');
     // 有 zip 说明编码已排上队（或正在编）；连 zip 都没有但后端正在下，
     // 就一起等 —— 后端负责下和编，前端只看结果
-    if (hasZip || (isUgoira && record.ugoiraPending)) pollUgoiraVideo(record);
+    if (!loading && (hasZip || (isUgoira && record.ugoiraPending))) pollUgoiraVideo(record);
     else stopUgoiraPolling();
   }
 
-  renderInfoPanel(record);
+  renderInfoPanel(record, { refreshMedia: true });
 
-  els.lbPrev.disabled = lb.index === 0 && !hasPrevRecord();
-  els.lbNext.disabled = lb.index === totalPages - 1 && !hasNextRecord();
   resetTransform();
+  if (showEmpty) glassUI?.viewer.loaded();
 }
 
 /** 舞台上的动图：同一个 pid 不重复 load，切作品时才换源。 */
 function playStageVideo(record) {
   const video = els.lbVideo;
   const pid = String(record.pid);
+  const current = () => lb.record === record && video === els.lbVideo && !video.hidden && video.dataset.pid === pid;
+  video.onloadeddata = () => {
+    if (current()) glassUI?.viewer.loaded();
+  };
+  video.onerror = () => {
+    if (!current()) return;
+    // 视频坏了也要能退回到「重新编码」，而不是留一块黑。
+    video.hidden = true;
+    stopStageVideo();
+    renderEmptyStage(record, 'ugoira');
+    glassUI?.viewer.loaded();
+  };
   if (video.dataset.pid !== pid) {
     video.dataset.pid = pid;
     video.src = `/api/video/${pid}`;
     video.poster = `/api/ugoira/poster/${pid}`;
     video.load();
   }
-  video.onerror = () => {
-    // 视频坏了也要能退回到「重新编码」，而不是留一块黑
-    video.hidden = true;
-    renderEmptyStage(record, 'ugoira');
-  };
+  if (video.readyState >= 2) video.onloadeddata();
   video.play().catch(() => {
     // 自动播放被浏览器拦下：控件还在，用户点一下就能看
   });
@@ -6729,8 +7318,10 @@ function stopStageVideo() {
   if (!video) return;
   // 注意不能按 hidden 判断：调用方通常刚把它设成 hidden，这时才最需要停掉并清源
   if (!video.dataset.pid && !video.getAttribute('src')) return;
+  video.onloadeddata = video.onerror = null;
   video.pause();
   video.removeAttribute('src');
+  video.removeAttribute('poster');
   delete video.dataset.pid;
   video.load();
 }
@@ -6766,16 +7357,32 @@ function hasNextRecord() {
   return Boolean(neighborRecord(1));
 }
 
+function syncRecordArrows() {
+  els.lbPrev.disabled = !hasPrevRecord();
+  els.lbNext.disabled = !hasNextRecord();
+}
+
 /**
  * 舞台铺满整个窗口，但左右两栏是盖在上面的浮层，所以「可用区域」要把它们刨掉。
- * 返回的是相对舞台的像素几何：left/right 为两栏占宽，width/height 为剩余空间。
+ * left/right 是适应缩放时的预留空间，width/height 是剩余空间。
  */
 function availRect() {
   const W = els.lbStage.clientWidth;
   const H = els.lbStage.clientHeight;
 
-  const left = els.lbPages && els.lbPages.childElementCount > 0 ? els.lbPages.offsetWidth : 0;
-  const right = els.lbPanelBody && els.lbPanelBody.childElementCount > 0 ? els.lbPanel.offsetWidth : 0;
+  // A narrow viewer keeps both panels below the stage.
+  if (glassUI?.compactViewer.matches) return { W, H, left: 0, right: 0, width: W, height: H };
+
+  // 浮栏外侧留白也占用舞台，左右栏宽度随视口变动。用真实内边界给适应和收放动画共用。
+  let left = els.lbPages?.childElementCount ? els.lbPages.offsetLeft + els.lbPages.offsetWidth : 0;
+  const right = els.lbPanelBody?.childElementCount ? W - els.lbPanel.offsetLeft : 0;
+  if (glassUI && !left && right) {
+    // 页条为空时仍按它的设计位置对齐竖图。宽图只预留本来就空着的部分，
+    // 避免为了对齐而缩小。隐藏元素没有 offsetWidth，但仍有计算后的布局尺寸。
+    const rail = getComputedStyle(els.lbPages);
+    const nominal = Math.round(parseFloat(rail.left) + parseFloat(rail.width));
+    left = Math.min(nominal, Math.max(0, W - right - els.lbImage.clientWidth));
+  }
 
   return { W, H, left, right, width: Math.max(120, W - left - right), height: H };
 }
@@ -6822,14 +7429,14 @@ function oneToOneScale() {
 /** 同一作品内翻页（↑ ↓ / PgUp / PgDn）。到头就停住，不会跳到别的作品。 */
 function stepPage(delta) {
   const record = lb.record;
-  if (!record) return;
+  if (!record || !delta || record.type === 'ugoira') return;
 
   const totalPages = Math.max(1, Number(record.pages) || 1);
   const next = lb.index + delta;
   if (next < 0 || next >= totalPages) return;
 
   lb.index = next;
-  showLightboxPage();
+  showLightboxPage({ direction: delta });
 }
 
 /** 切换到上/下一个作品（← →），顺手跳过已失效的。 */
@@ -6837,21 +7444,37 @@ function stepRecord(delta) {
   const target = neighborRecord(delta);
   if (!target) return;
   const targetCard = state.cardMap.get(String(target.pid));
-  closeLightbox();
-  openLightbox(target, targetCard);
+  // 保持背景、侧栏和焦点稳定。小说由独立的阅读器接管。
+  const slide = glassUI && target.type !== 'novel';
+  if (!slide) closeLightbox(false);
+  void openLightbox(target, targetCard, false, slide ? delta : 0);
 }
 
-function closeLightbox() {
+function closeLightbox(animate = true) {
+  if (animate !== false) glassUI?.viewer.close(lb.record, lb.card, lb.index, lb.fitted);
+  else glassUI?.viewer.stop();
   mangaSeries?.panel.destroy();
   mangaSeries = null;
+  // 基础外观切作品会先关后开。隐藏灯箱会清掉 :active，但同一节点
+  // 在松手前重新出现时，浏览器仍可能把这次点击派给它。
+  const box = els.lbPanel.querySelector('[data-media-box]');
+  if (mediaPressed(box)) box.remove();
   els.lightbox.hidden = true;
   els.lbImage.removeAttribute('src');
   stopStageVideo();
   stopUgoiraPolling();
-  endMediaWait();
+  nextMediaAction();
+  els.lbImage.onload = null;
+  els.lbImage.onerror = null;
   els.lbEmpty.hidden = true;
+  lb.opening = null;
   lb.record = null;
+  lb.details = null;
   document.body.style.overflow = '';
+  if (lb.returnFocus?.isConnected && (document.activeElement === document.body || els.lightbox.contains(document.activeElement))) {
+    lb.returnFocus.focus({ preventScroll: true });
+  }
+  lb.returnFocus = null;
 }
 
 els.lbStage.addEventListener(
@@ -6881,6 +7504,7 @@ els.lbStage.addEventListener(
 
 els.lbStage.addEventListener('mousedown', (event) => {
   if (event.button !== 0) return;
+  if (event.target.dataset.glassPageStep) event.preventDefault();
   lb.dragging = true;
   lb.moved = false;
   lb.originX = event.clientX;
@@ -6890,9 +7514,10 @@ els.lbStage.addEventListener('mousedown', (event) => {
 });
 
 els.lbStage.addEventListener('click', (event) => {
-  if (event.target !== els.lbStage) return;
   if (lb.moved) return;
-  closeLightbox();
+  const step = Number(event.target.dataset.glassPageStep);
+  if (step) stepPage(step);
+  else if (event.target === els.lbStage) closeLightbox();
 });
 
 window.addEventListener('mousemove', (event) => {
@@ -6908,7 +7533,8 @@ window.addEventListener('mouseup', () => {
 });
 
 // 双击：适应可用区域 ↔ 1:1（按原图像素）
-els.lbImage.addEventListener('dblclick', (event) => {
+els.lbStage.addEventListener('dblclick', (event) => {
+  if (event.target !== els.lbImage) return;
   event.stopPropagation();
   if (lb.fitted) {
     const target = oneToOneScale();
@@ -6926,11 +7552,14 @@ els.lbImage.addEventListener('dblclick', (event) => {
 });
 
 // 窗口尺寸变化时，处于「适应」状态就重新算一遍，否则图片会跑到区域外
-let resizeTimer = null;
+let resizeFrame = 0;
 window.addEventListener('resize', () => {
-  if (els.lightbox.hidden || !lb.fitted) return;
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(resetTransform, 120);
+  if (els.lightbox.hidden || !lb.fitted || resizeFrame) return;
+  // 旋转时侧栏和舞台会同时换布局。在同一帧对齐，避免迟到的回调覆盖手动缩放。
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    if (!els.lightbox.hidden && lb.fitted) resetTransform();
+  });
 });
 
 els.lbClose.addEventListener('click', closeLightbox);
@@ -6982,7 +7611,7 @@ async function openReader(record, card) {
   function showCover() {
     const img = document.createElement('img');
     img.alt = '作品封面';
-    img.src = '/api/cover/' + record.pid + '?v=' + (record._coverV ?? thumbUrlVersion);
+    img.src = `/api/cover/${record.pid}?v=${record._coverV ?? thumbUrlVersion}`;
     els.rdCoverBox.replaceChildren(img);
   }
 
@@ -7071,6 +7700,8 @@ els.rdClose.addEventListener('click', closeReader);
  * 打开时用本地数据填（秒开），想核对网站上此刻的状态就点「从 pixiv 读取」。
  */
 const bm = {
+  sequence: 0,
+  reading: null,
   record: null,
   kind: 'illust',
   tags: [],
@@ -7125,7 +7756,20 @@ function updateBmSaveState() {
   if (!els.bmSave) return;
   els.bmSave.disabled = bm.saving;
   els.bmSave.textContent = bm.saving ? '保存中…' : '保存';
-  els.bmFetch.disabled = bm.saving;
+  els.bmFetch.disabled = bm.saving || Boolean(bm.reading);
+  els.bmRemove.disabled = bm.saving;
+  // 写入期间只锁定会变更草稿的控件。标签搜索仍可用，失败时继续编辑原草稿。
+  for (const field of [els.bmTagInput, els.bmWorkTags, els.bmMineTags, els.bmRating, els.bmRestrict]) {
+    if (field) field.inert = bm.saving;
+  }
+}
+
+// “从 pixiv 读取”只允许替换点击时的草稿。后续编辑优先，即使改回原值也不复活旧请求。
+function discardBmRead() {
+  if (!bm.reading) return;
+  bm.reading = null;
+  setBmStatus('');
+  updateBmSaveState();
 }
 
 function renderBmChips() {
@@ -7141,9 +7785,9 @@ function renderBmChips() {
       tag,
     )}">×</button>`;
     chip.querySelector('button').addEventListener('click', () => {
+      discardBmRead();
       bm.tags = bm.tags.filter((item) => item !== tag);
       renderBmChips();
-      syncBmClouds();
     });
     frag.appendChild(chip);
   }
@@ -7181,6 +7825,7 @@ function setBmRating(value) {
   } else {
     bm.tags = rest;
   }
+  discardBmRead();
   renderBmChips();
 }
 
@@ -7269,6 +7914,7 @@ function addBmTag(tag) {
   }
 
   bm.tags.push(value);
+  discardBmRead();
   renderBmChips();
 }
 
@@ -7296,8 +7942,8 @@ function toggleBmTag(tag) {
     bm.tags.push(tag);
   }
 
+  discardBmRead();
   renderBmChips();
-  syncBmClouds();
 }
 
 function commitBmEntry() {
@@ -7325,26 +7971,26 @@ function thumbForBm(record) {
 }
 
 async function openBookmarkEditor(record) {
-  if (!record) return;
+  if (!record || bm.saving) return;
   if (!isVisibleBookmark(record)) {
     toast('这条收藏已取消或作品已失效，不能编辑', 'warn');
     return;
   }
 
+  // 同一张卡片关闭后重开仍是同一个 record。上一次的焦点和元数据只属于上一次打开。
+  const sequence = ++bm.sequence;
+  const current = () => sequence === bm.sequence && bm.record === record;
+  bm.reading = null;
   bm.record = record;
   bm.kind = record.type === 'novel' ? 'novel' : 'illust';
   bm.tags = [...(record.bookmark_tags ?? [])];
   // 还没收藏的作品：默认私密（和 pixiv 一样，误点不会推进公开列表），
   // 底部那个「取消收藏」也没有意义，藏起来
   bm.isPrivate = record.source ? /Private$/.test(record.source) : true;
-  if (els.bmRemove) {
-    els.bmRemove.hidden = !record.source;
-    els.bmRemove.disabled = false;
-  }
+  els.bmRemove.hidden = !record.source;
   bm.workTags = record.tags ?? [];
   bm.myTags = [];
   bm.limit = 10;
-  bm.saving = false;
   bm.filter = '';
 
   els.bmSub.textContent = record.source ? `pid ${record.pid}` : `pid ${record.pid} · 未收藏`;
@@ -7368,14 +8014,17 @@ async function openBookmarkEditor(record) {
 
   els.bmModal.hidden = false;
   document.body.classList.add('bm-open');
-  requestAnimationFrame(() => els.bmTagEntry.focus());
+  requestAnimationFrame(() => {
+    if (current() && !bm.saving) els.bmTagEntry.focus();
+  });
 
   // 「我的标签」来自本地备份，不发请求；公开 + 私密合并计数
   try {
     const data = await api(
       `/api/bookmark/meta?pid=${encodeURIComponent(record.pid)}&source=${encodeURIComponent(record.source ?? '')}`,
     );
-    if (bm.record !== record) return; // 期间又打开了别的作品
+    if (!current()) return;
+    if (String(data.pid) !== String(record.pid)) throw new Error('作品已变更，请重新打开');
     bm.myTags = data.myTags ?? [];
     bm.limit = data.limit ?? 10;
     bm.workTags = data.workTags ?? bm.workTags;
@@ -7383,7 +8032,7 @@ async function openBookmarkEditor(record) {
     renderBmMine();
     renderBmChips();
   } catch (err) {
-    if (bm.record !== record) return;
+    if (!current()) return;
     els.bmMineCount.textContent = '';
     els.bmMineTags.innerHTML = `<div class="bm-empty">读取本地标签失败：${escapeHtml(err.message)}</div>`;
   }
@@ -7396,9 +8045,13 @@ function closeBookmarkEditor() {
   }
   els.bmModal.hidden = true;
   document.body.classList.remove('bm-open');
+  bm.sequence++;
+  bm.reading = null;
   bm.record = null;
   bm.tags = [];
   bm.myTags = [];
+  setBmStatus('');
+  updateBmSaveState();
 }
 
 /** 保存成功后的界面收尾：计数、卡片、详情面板、侧栏。 */
@@ -7406,10 +8059,8 @@ async function afterBookmarkSaved(record, moved) {
   // 标签增删会改变使用次数，卡片标签位的排序要跟着变
   await loadTagUsage();
 
-  // 评分 / 标签都改过了，未评分、未打标签和各分值的数字跟着变。
-  // 不 await：星星要立刻回到真实分值上，别让这几个数字挡在前面
-  void refreshSpecialCounts();
-
+  // 标签列表和未评分等计数由下方 loadSidePanel 一起刷新，单独查询既会
+  // 重复拉取标签，也会绕过切换来源时的响应顺序检查。
   // 来源数量变了（跨公开/私密搬迁时尤其明显），顺手把筛选按钮上的数字更新掉
   try {
     const data = await api('/api/state');
@@ -7420,21 +8071,33 @@ async function afterBookmarkSaved(record, moved) {
   }
 
   if (moved) {
-    // 记录已经不在当前来源里了，留在原网格上没有意义
-    closeLightbox();
-    closeReader();
+    // 等待上方统计时可能已经切到另一件作品。只关闭原记录的视图。
+    if (lb.record === record) closeLightbox();
+    if (readerRecord === record) closeReader();
     // 列表先发，面板并发；两路互不依赖，没必要排队
     reloadAll();
-    if (settings.leftOpen) await loadSidePanel();
+    if (sideOpen('left')) await loadSidePanel();
     return;
   }
 
   const card = state.cardMap.get(String(record.pid));
-  if (card) refreshCard(card, record);
+  if (card?._record === record) refreshCard(card, record);
   if (lb.record === record) renderInfoPanel(record);
   if (!els.reader.hidden && readerRecord === record) renderReaderTags(record);
   // 标签计数变了，左栏跟着刷新；静默模式免得刚编辑完就跳回列表顶部
-  if (settings.leftOpen) await loadSidePanel({ silent: true });
+  if (sideOpen('left')) await loadSidePanel({ silent: true });
+}
+
+async function finishBookmarkEdit(record, moved, message) {
+  bm.saving = false;
+  closeBookmarkEditor();
+  toast(message);
+  try {
+    await afterBookmarkSaved(record, moved);
+  } catch (err) {
+    // 写入已经成功，刷新完成前用户可能已在保存另一条收藏。
+    toast(`收藏已更新，刷新列表失败：${err.message}`, 'warn');
+  }
 }
 
 async function saveBookmarkEdit() {
@@ -7447,6 +8110,7 @@ async function saveBookmarkEdit() {
   }
 
   const record = bm.record;
+  bm.reading = null;
   bm.saving = true;
   updateBmSaveState();
   setBmStatus('正在写入 pixiv…', 'busy');
@@ -7465,14 +8129,8 @@ async function saveBookmarkEdit() {
 
     // 服务端写入成功、本地文件已写好，这时才动内存里的记录
     applyBookmarkResult(record, data);
-
-    els.bmModal.hidden = true;
-    document.body.classList.remove('bm-open');
-    bm.record = null;
-    bm.saving = false;
-
-    toast(`已保存 · ${data.private ? '私密' : '公开'} · ${record.bookmark_tags.length} 个标签`);
-    await afterBookmarkSaved(record, data.moved);
+    return finishBookmarkEdit(record, data.moved,
+      `已保存 · ${data.private ? '私密' : '公开'} · ${record.bookmark_tags.length} 个标签`);
   } catch (err) {
     bm.saving = false;
     updateBmSaveState();
@@ -7497,9 +8155,9 @@ async function removeCurrentBookmark() {
     return;
   }
 
+  bm.reading = null;
   bm.saving = true;
   updateBmSaveState();
-  els.bmRemove.disabled = true;
   setBmStatus('正在取消收藏…', 'busy');
 
   try {
@@ -7509,44 +8167,46 @@ async function removeCurrentBookmark() {
       body: JSON.stringify({ pid: record.pid, source: record.source }),
     });
 
-    els.bmModal.hidden = true;
-    document.body.classList.remove('bm-open');
-    bm.record = null;
-    bm.saving = false;
-
     applyUnbookmarkResult(record);
-    toast('已取消收藏');
     // 它已经不在当前来源里了：重载一遍，让它以「未收藏」的样子重新出现
-    await afterBookmarkSaved(record, true);
+    return finishBookmarkEdit(record, true, '已取消收藏');
   } catch (err) {
     bm.saving = false;
     updateBmSaveState();
-    els.bmRemove.disabled = false;
     setBmStatus(`取消收藏失败：${err.message}`, 'err');
   }
 }
 
 async function fetchBmFromPixiv() {
-  if (!bm.record || bm.saving) return;
+  const record = bm.record;
+  if (!record || bm.saving || bm.reading) return;
 
-  els.bmFetch.disabled = true;
+  const request = {};
+  bm.reading = request;
+  updateBmSaveState();
   setBmStatus('正在读取 pixiv 上的当前状态…', 'busy');
 
   try {
     const data = await api(
-      `/api/bookmark/state?pid=${encodeURIComponent(bm.record.pid)}&source=${encodeURIComponent(
-        bm.record.source ?? '',
-      )}`,
+      `/api/bookmark/state?pid=${encodeURIComponent(record.pid)}&source=${encodeURIComponent(record.source ?? '')}`,
     );
-    bm.tags = [...(data.tags ?? [])];
-    bm.isPrivate = Boolean(data.private);
+    if (bm.reading !== request) return;
+    // 缺失可见性或标签不等于“公开、清空标签”。
+    if (String(data.pid) !== String(record.pid) || !Array.isArray(data.tags) || typeof data.private !== 'boolean') {
+      throw new Error('返回的收藏信息不完整或作品不匹配');
+    }
+    bm.tags = [...data.tags];
+    bm.isPrivate = data.private;
     syncBmRestrict();
     renderBmChips();
     setBmStatus(`已读取：${data.private ? '私密' : '公开'} · ${bm.tags.length} 个标签`, 'ok');
   } catch (err) {
-    setBmStatus(`读取失败：${err.message}`, 'err');
+    if (bm.reading === request) setBmStatus(`读取失败：${err.message}`, 'err');
   } finally {
-    els.bmFetch.disabled = bm.saving;
+    if (bm.reading === request) {
+      bm.reading = null;
+      updateBmSaveState();
+    }
   }
 }
 
@@ -7568,12 +8228,14 @@ els.bmTagEntry.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Backspace' && !els.bmTagEntry.value && bm.tags.length) {
     event.preventDefault();
+    discardBmRead();
     bm.tags.pop();
     renderBmChips();
   }
 });
 
 els.bmTagEntry.addEventListener('input', () => {
+  discardBmRead();
   // 输入法直接敲出逗号时立即结算
   if (/[,，、;；]$/.test(els.bmTagEntry.value)) {
     els.bmTagEntry.value = els.bmTagEntry.value.replace(/[,，、;；]+$/, '');
@@ -7604,7 +8266,10 @@ els.bmTagSearch.addEventListener('input', () => {
 
 els.bmRestrict.addEventListener('change', (event) => {
   const input = event.target.closest('input[name="bm-restrict"]');
-  if (input) bm.isPrivate = input.value === '1';
+  if (input) {
+    discardBmRead();
+    bm.isPrivate = input.value === '1';
+  }
 });
 
 els.bmSave.addEventListener('click', saveBookmarkEdit);
@@ -7647,10 +8312,22 @@ els.bmPickList.addEventListener('click', (event) => {
 els.bmPickClose.addEventListener('click', closeRatingTagPicker);
 
 els.bmPick.addEventListener('mousedown', (event) => {
-  if (event.target === els.bmPick) closeRatingTagPicker();
+  if (event.target !== els.bmPick) return;
+  event.preventDefault();
+  closeRatingTagPicker();
 });
 
 els.bmPick.addEventListener('keydown', (event) => {
+  if (event.key === 'Tab') {
+    const first = els.bmPickClose;
+    const buttons = els.bmPickList.querySelectorAll('button:not(:disabled)');
+    const last = buttons[buttons.length - 1] ?? first;
+    if (document.activeElement === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    }
+    return;
+  }
   if (event.key !== 'Escape') return;
   event.stopPropagation();
   event.preventDefault();
@@ -7661,6 +8338,7 @@ els.bmPick.addEventListener('keydown', (event) => {
 
 async function ensureDownloaded(record, card) {
   if (record.hasImage) return true;
+  const opening = lb.opening;
   // 已失效 / 已取消收藏的作品不要再发下载请求了：进去看元数据就行
   if (record.status === 'unavailable' || record.removed === 'yes') return false;
   if (record.error) {
@@ -7685,7 +8363,7 @@ async function ensureDownloaded(record, card) {
       return false;
     } finally {
       record.downloading = false;
-      if (card) refreshCard(card, record);
+      if (card?._record === record) refreshCard(card, record);
     }
   }
 
@@ -7695,53 +8373,40 @@ async function ensureDownloaded(record, card) {
     // 被守卫拦下（额度 / 警告）就别等了，直接告诉调用方没戏
     if (!added && record.error) return false;
     // 只等第一张：先把画面给他看，其余页在队列里补，页条靠 donePages 自己长出来
-    const ready = await waitFirstPage(record);
-    record.hasImage = ready;
-    return ready;
+    await waitForImagePage(record, 0, { current: () => lb.opening === opening });
+    return Boolean(record.hasImage);
   } catch (err) {
     record.error = err.message;
     return false;
   } finally {
     record.downloading = false;
-    if (card) refreshCard(card, record);
+    if (card?._record === record) refreshCard(card, record);
   }
 }
 
-/**
- * 等这一件的第一张落盘。
- *
- * 队列每页一条任务，第 0 页排在队头，通常几秒就好；等不到（作品失效、
- * 额度用尽）就返回 false，大图那边会显示空面板而不是干转圈。
- */
-function waitFirstPage(record, timeoutMs = 15000) {
+/** 等指定页落盘。串行查询，离开后不为旧的空态按钮继续轮询。 */
+async function waitForImagePage(record, page, { current = () => true, interval = 300, timeout = 15000 } = {}) {
   const pid = String(record.pid);
-  const deadline = Date.now() + timeoutMs;
-
-  return new Promise((resolve) => {
-    const tick = async () => {
-      if ((record.localPages ?? []).includes(0)) {
-        resolve(true);
-        return;
+  const deadline = Date.now() + timeout;
+  while (current()) {
+    if (record.localPages?.includes(page)) {
+      if (!record.hasImage) rememberImagePage(record, page);
+      return true;
+    }
+    try {
+      const info = await api(`/api/media/${pid}/${page}`);
+      if (current() && (info.hasCompressed || info.hasOriginal)) {
+        rememberImagePage(record, page);
+        return true;
       }
-      try {
-        const info = await api(`/api/media/${pid}/0`);
-        if (info.hasCompressed || info.hasOriginal) {
-          record.localPages = [...new Set([...(record.localPages ?? []), 0])];
-          record.hasImage = true;
-          resolve(true);
-          return;
-        }
-      } catch {
-        /* 还没落盘，继续等 */
-      }
-      if (Date.now() > deadline) {
-        resolve(Boolean(record.hasImage));
-        return;
-      }
-      setTimeout(() => void tick(), 300);
-    };
-    void tick();
-  });
+    } catch (err) {
+      if (err.data?.code === 'ACCOUNT_CHANGED') throw err;
+      // 短暂不可用时保留重试。
+    }
+    if (!current() || Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, interval));
+  }
+  return false;
 }
 
 // ---------- 防封号横幅 ----------
@@ -7816,12 +8481,22 @@ function renderPacerBanner(pacer) {
   const minPause = Math.round((limits.minPauseMs ?? 0) / 60000);
   const maxPause = Math.round((limits.maxPauseMs ?? 0) / 60000);
 
-  els.pacerBanner.hidden = false;
-  els.pacerText.innerHTML =
-    `<b>随机休息中</b> · 还剩 <span class="left">${formatCountdown(pacer.remainingMs)}</span>` +
-    `<br><span class="muted">触发前已连续请求 ${pacer.pauseRequests} 次，本次休息 ${formatCountdown(pacer.pauseMs)}；` +
+  const remaining = formatCountdown(pacer.remainingMs);
+  const detail =
+    `触发前已连续请求 ${pacer.pauseRequests} 次，本次休息 ${formatCountdown(pacer.pauseMs)}；` +
     `每个请求 ${chance}% 概率触发，每多一个请求期望 +${perSec} 秒（${minPause}–${maxPause} 分钟封顶），` +
-    `空闲时每 ${decaySec} 秒回退 1 次，模拟真人的使用节奏。</span>`;
+    `空闲时每 ${decaySec} 秒回退 1 次，模拟真人的使用节奏。`;
+  els.pacerBanner.hidden = false;
+  if (glassUI) {
+    // 快轮询每秒十次，只在读数跳秒时更新文字，避免重建整行和打断悬停提示。
+    const timer = glassUI.pacerTimer;
+    if (timer.textContent !== remaining) timer.textContent = remaining;
+    if (els.pacerText.title !== detail) els.pacerText.title = detail;
+  } else {
+    els.pacerText.innerHTML =
+      `<b>随机休息中</b> · 还剩 <span class="left">${remaining}</span>` +
+      `<br><span class="muted">${escapeHtml(detail)}</span>`;
+  }
 
   // 倒计时进度条：剩余比例越小，底部填充越短
   const ratio = pacer.pauseMs > 0 ? (pacer.remainingMs / pacer.pauseMs) * 100 : 0;
@@ -8036,26 +8711,36 @@ function insertSearchTerm(term) {
   editor.input.value = next;
   if (editor === FILTER_EDITOR) {
     settings.defaultFilter = next.trim();
+    glassUI?.refreshField(els.defaultFilter);
     saveSettings();
     els.btnFilter.classList.toggle('on', settings.defaultFilter !== '');
   } else {
+    glassUI?.refreshSearch();
     state.query = next.trim();
   }
+  // 从可滚动列表点选时先归还焦点，避免 focus 再次展开刚关闭的建议。
+  editor.input.focus();
   hideSuggest();
   reloadAll();
-  editor.input.focus();
 }
 
 for (const editor of EDITORS) {
   editor.input.addEventListener('focus', () => {
+    if (activeEditor === editor) return;
     // 两个框各有一块建议面板，切过去时先把另一块收掉，否则会同时挂两个
     hideSuggest();
     showSuggest(editor);
   });
 
-  editor.input.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') hideSuggest();
-  });
+  const dismissOnEscape = (event) => {
+    if (event.key !== 'Escape' || event.isComposing || editor.panel.hidden) return;
+    // 原生 search 的 Esc 会清空输入并触发 input，导致同一次按键又打开建议。
+    if (glassUI) event.preventDefault();
+    if (event.currentTarget === editor.panel) editor.input.focus({ preventScroll: true });
+    hideSuggest();
+  };
+  editor.input.addEventListener('keydown', dismissOnEscape);
+  if (glassUI) editor.panel.addEventListener('keydown', dismissOnEscape);
 
   // 用 mousedown 而不是 click：click 之前会先触发 blur，建议面板可能已被隐藏
   editor.panel.addEventListener('mousedown', (event) => {
@@ -8065,9 +8750,22 @@ for (const editor of EDITORS) {
   });
 }
 
+// Chromium 会把能滚动的建议列表加入 Tab 顺序。保留键盘滚动，
+// 焦点移到其他控件时再收起。点空白处没有 focusin，仍由 click 处理。
+if (glassUI) document.addEventListener('focusin', ({ target }) => {
+  if (!activeEditor || target === activeEditor.input || activeEditor.panel.contains(target)) return;
+  hideSuggest();
+});
+
 document.addEventListener('click', (event) => {
   if (!activeEditor) return;
   if (EDITORS.some((editor) => editor.input === event.target || editor.panel.contains(event.target))) return;
+  // 漏斗、搜索图标或清除键会先聚焦输入框或触发 input。冒泡到这里时
+  // 刚打开的建议仍属于同一个控件，不能按外部点击处理。
+  if (glassUI && document.activeElement === activeEditor.input) {
+    if (activeEditor.input.closest('.lg-search')?.contains(event.target)) return;
+    if (activeEditor === FILTER_EDITOR && els.filterPill.contains(event.target)) return;
+  }
   hideSuggest();
 });
 
@@ -8099,16 +8797,19 @@ function positionViewPopover() {
 
 els.btnView.addEventListener('click', (event) => {
   event.stopPropagation();
+  if (glassUI) return;
   const willShow = els.viewPopover.hidden;
   if (willShow) positionViewPopover();
   els.viewPopover.hidden = !willShow;
 });
 
 window.addEventListener('resize', () => {
+  if (glassUI) return;
   if (!els.viewPopover.hidden) positionViewPopover();
 });
 
 document.addEventListener('click', (event) => {
+  if (glassUI) return;
   if (els.viewPopover.hidden) return;
   if (els.viewPopover.contains(event.target) || event.target === els.btnView) return;
   els.viewPopover.hidden = true;
@@ -8141,7 +8842,7 @@ els.optWidth.addEventListener('input', () => {
 els.optOverlayInfo.addEventListener('change', () => {
   settings.overlayInfo = els.optOverlayInfo.checked;
   saveSettings();
-  // 纯 CSS 切换，不用重建卡片（重建会让所有缩略图闪一下）
+  // 只重测行高，不重建卡片（重建会让所有缩略图闪一下）。
   applySettings({ rerender: false });
 });
 
@@ -8174,34 +8875,65 @@ els.optReset.addEventListener('click', () => {
   applySettings();
 });
 
-els.btnLeft.addEventListener('click', () => {
-  settings.leftOpen = !settings.leftOpen;
-  saveSettings();
-  // 侧栏只是改变了网格宽度，列数和行位置交给 ResizeObserver 里的 paintGrid 处理；
-  // 这里不要整块重置，否则会先清空行、滚动范围短暂消失，滚动位置就回顶部了。
-  applySettings({ rerender: false });
-  // 左栏收起期间不跟着筛选去拉标签 / 作者，所以展开时补一次。
-  // 手里已经有列表就走静默刷新：先照着旧的画，请求回来再换，不白屏也不跳顶。
-  if (settings.leftOpen) {
-    loadSidePanel({ silent: state.tags.length > 0 || state.authors.length > 0 });
+function closeDrawer() {
+  const button = openDrawer === 'left' ? els.btnLeft : els.btnRight;
+  openDrawer = '';
+  syncSidePanels();
+  button.focus({ preventScroll: true });
+}
+
+function changeSide(side) {
+  const wasOpen = sideOpen('left');
+  if (glassUI?.compactSides.matches) {
+    if (openDrawer === side) return closeDrawer();
+    openDrawer = side;
+  } else {
+    settings[side + 'Open'] = !sideOpen(side);
+    saveSettings();
+  }
+  // 交给 ResizeObserver 按原滚动比例重排列数，不能重置虚拟网格。
+  syncSidePanels();
+  if (openDrawer) (openDrawer === 'left' ? els.sideLeft : els.sideRight).focus({ preventScroll: true });
+  if (!wasOpen && sideOpen('left')) {
+    loadSidePanel({ silent: true });
+  }
+}
+
+els.btnLeft.addEventListener('click', () => changeSide('left'));
+els.btnRight.addEventListener('click', () => changeSide('right'));
+glassUI?.compactSides.addEventListener('change', () => {
+  const wasOpen = !els.sideLeft.classList.contains('collapsed');
+  openDrawer = '';
+  syncSidePanels();
+  if (!wasOpen && sideOpen('left') && pageAccount !== undefined) {
+    loadSidePanel({ silent: true });
   }
 });
 
-els.btnRight.addEventListener('click', () => {
-  settings.rightOpen = !settings.rightOpen;
-  saveSettings();
-  applySettings({ rerender: false });
-});
-
 els.reload.addEventListener('click', async () => {
+  if (accountConflict || pageAccount === undefined) return location.reload();
   state.authorId = '';
-  await loadState();
-  // 列表先发、面板并发，理由同 toggleFilter；左栏收起时跳过面板
-  reloadAll();
-  if (settings.leftOpen) await loadSidePanel();
+  try {
+    await loadState();
+    // 列表先发、面板并发，理由同 toggleFilter；左栏收起时跳过面板
+    reloadAll();
+    if (sideOpen('left')) await loadSidePanel();
+  } catch (err) {
+    toast(err.message, 'warn');
+  }
 });
 
 window.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.target?.closest?.('.lg-menu-layer')) return;
+  // 「已分享过」需要用户再次确认，不能让按住 Enter 的系统连发替用户确认。
+  if (event.repeat && event.key === 'Enter' && (event.target === els.lbShare || event.target === els.shareGo)) {
+    event.preventDefault();
+    return;
+  }
+  if (!els.shareModal.hidden) {
+    cycleDialogFocus(event, els.shareModal);
+    return;
+  }
   if (!els.reader.hidden) {
     if (!els.bmModal.hidden || !els.bmPick.hidden) return;
     if (readerSession) readerSession.keydown(event);
@@ -8210,7 +8942,11 @@ window.addEventListener('keydown', (event) => {
   }
 
   // 编辑对话框 / 挑标签弹窗 / 挑页弹窗开着时，按键归它们自己管（Esc 在各自的监听里处理）
-  if (els.addAuthorDialog.open || !els.bmModal.hidden || !els.bmPick.hidden || !els.shareModal.hidden) return;
+  if (els.addAuthorDialog.open || !els.bmModal.hidden || !els.bmPick.hidden) return;
+  if (!els.lightbox.hidden && event.key === 'Tab') {
+    cycleDialogFocus(event, els.lightbox);
+    return;
+  }
 
   // 输入框里打字、或者按着 Ctrl/Alt 的组合键（Ctrl+C 等）都不要抢
   const tag = event.target?.tagName;
@@ -8241,7 +8977,7 @@ window.addEventListener('keydown', (event) => {
       // 只在大图里给：网格上随手一按就把东西发到频道，太容易误触
       if (inLightbox && lb.record) {
         event.preventDefault();
-        openSharePicker(lb.record);
+        if (!event.repeat) openSharePicker(lb.record);
         return;
       }
       break;
@@ -8259,15 +8995,27 @@ window.addEventListener('keydown', (event) => {
 
   if (!inLightbox) return;
 
+  // 只拦操作系统的按住连发。没有延迟队列，松开即停，独立按键、连点和
+  // 页码点击都能中断过渡。只等舞台首图和实际动画，队列中其他页
+  // 的下载徽标可能在当前图已可见后仍为真，不能拿来锁住重复键。
+  if (event.repeat && (glassUI?.viewer.turning || lb.opening?.loading) &&
+      (/^(Arrow(Left|Right|Up|Down)|Page(Up|Down))$/.test(event.key) ||
+       (event.key === 'Enter' && (event.target === els.lbPrev || event.target === els.lbNext)))) {
+    event.preventDefault();
+    return;
+  }
+
   // ← → 换作品；↑ ↓ / PageUp / PageDown 在作品内翻页
   switch (event.key) {
     case 'Escape':
       closeLightbox();
       break;
     case 'ArrowLeft':
+      event.preventDefault();
       stepRecord(-1);
       break;
     case 'ArrowRight':
+      event.preventDefault();
       stepRecord(1);
       break;
     case 'ArrowUp':
@@ -8290,6 +9038,9 @@ window.addEventListener('keydown', (event) => {
 
 // 滚动 = 重画可见行；加载下一页的判断在 paintGrid 里（靠近已加载末尾时触发）
 const gridWrap = document.querySelector('.grid-wrap');
+gridWrap.parentElement.addEventListener('click', (event) => {
+  if (openDrawer && event.target === event.currentTarget) closeDrawer();
+});
 let scrollIdleTimer = 0;
 gridWrap.addEventListener(
   'scroll',
@@ -8324,7 +9075,7 @@ new ResizeObserver(() => scheduleGridPaint(true)).observe(gridWrap);
 
 // ---------- 账号 ----------
 
-const accountUi = { open: false, list: [], current: '', editing: null };
+const accountUi = { open: false, list: [], current: '', editing: null, revision: 0 };
 
 function currentAccount() {
   return accountUi.list.find((item) => item.uid === accountUi.current) ?? null;
@@ -8339,7 +9090,7 @@ function renderAccountButton() {
   els.btnAccount.classList.toggle('invalid', Boolean(account?.invalid));
 
   if (account) {
-    els.accountAvatar.src = `/api/avatar/${account.uid}`;
+    els.accountAvatar.src = avatarUrl(account.uid);
     els.accountAvatar.hidden = false;
   } else {
     els.accountAvatar.removeAttribute('src');
@@ -8358,7 +9109,7 @@ function renderAccountList() {
       const active = item.uid === accountUi.current;
       return (
         `<div class="acct-row${active ? ' on' : ''}" data-uid="${escapeHtml(item.uid)}">` +
-        `<img class="acct-avatar" src="/api/avatar/${escapeHtml(item.uid)}" alt="">` +
+        `<img class="acct-avatar" src="${avatarUrl(item.uid)}" alt="">` +
         '<div class="acct-id">' +
         `<div class="acct-name">${escapeHtml(item.name)}</div>` +
         `<div class="acct-uid">uid ${escapeHtml(item.uid)}${active ? ' · 当前' : ''}</div>` +
@@ -8394,7 +9145,7 @@ function renderAccountEditor() {
   els.accountPop.innerHTML =
     '<div class="acct-title">编辑 Cookie</div>' +
     '<div class="acct-edit-head">' +
-    `<img class="acct-avatar" src="/api/avatar/${escapeHtml(item.uid)}" alt="">` +
+    `<img class="acct-avatar" src="${avatarUrl(item.uid)}" alt="">` +
     '<div class="acct-id">' +
     `<div class="acct-name">${escapeHtml(item.name)}</div>` +
     `<div class="acct-uid">uid ${escapeHtml(item.uid)}</div>` +
@@ -8410,9 +9161,33 @@ function renderAccountEditor() {
   els.accountPop.querySelector('.acct-edit-cookie')?.focus();
 }
 
-function renderAccountPop() {
+function renderAccountPop(restore) {
+  const active = document.activeElement;
+  const op = restore || (els.accountPop.contains(active) && {
+    uid: active.closest('.acct-row')?.dataset.uid, op: active.dataset.op, act: active.dataset.act,
+  });
   if (accountUi.editing) renderAccountEditor();
   else renderAccountList();
+  glassUI?.applyForm(els.accountPop);
+  if (op && !accountUi.editing) {
+    const button = [...els.accountPop.querySelectorAll('button')].find((node) =>
+      op.op ? node.dataset.op === op.op && node.closest('.acct-row')?.dataset.uid === op.uid
+        : node.dataset.act === op.act);
+    (button ?? els.accountPop.querySelector('.acct-add'))?.focus({ preventScroll: true });
+  }
+}
+
+function updateAccountList(data) {
+  accountUi.revision++;
+  accountUi.list = Array.isArray(data.accounts) ? data.accounts : accountUi.list;
+  accountUi.current = data.current ?? data.uid ?? accountUi.current;
+  renderAccountButton();
+}
+
+function refreshAccountList() {
+  // 新增和改凭据共用表单。轮询只能更新入口，不能替换用户正在填写的节点。
+  if (!accountUi.open || els.accountPop.querySelector('.acct-form:not([hidden])')) return;
+  renderAccountPop();
 }
 
 /**
@@ -8420,14 +9195,18 @@ function renderAccountPop() {
  * 结果稍后通过第二次拉取体现（服务端返回 checking=true 才需要再拉）。
  */
 async function loadAccounts({ check = false } = {}) {
+  const revision = ++accountUi.revision;
   try {
     const data = await api(`/api/accounts${check ? '?check=1' : ''}`);
-    accountUi.list = Array.isArray(data.accounts) ? data.accounts : [];
-    accountUi.current = data.current || data.uid || '';
-    renderAccountButton();
-    // 正在编辑时不重绘，否则会把用户刚粘进去的 Cookie 冲掉
-    if (accountUi.open && !accountUi.editing) renderAccountPop();
-    if (data.checking) setTimeout(() => loadAccounts(), 1600);
+    if (revision !== accountUi.revision) return;
+    const changed = accountUi.current !== (data.current ?? data.uid) ||
+      JSON.stringify(accountUi.list) !== JSON.stringify(data.accounts);
+    updateAccountList(data);
+    if (changed) refreshAccountList();
+    if (data.checking) {
+      const after = accountUi.revision;
+      setTimeout(() => { if (after === accountUi.revision) void loadAccounts(); }, 1600);
+    }
   } catch {
     renderAccountButton();
   }
@@ -8435,15 +9214,21 @@ async function loadAccounts({ check = false } = {}) {
 
 function setAccountPop(open) {
   accountUi.open = Boolean(open);
-  els.accountPop.hidden = !accountUi.open;
+  if (!glassUI) els.accountPop.hidden = !accountUi.open;
   if (accountUi.open) {
     accountUi.editing = null;
     renderAccountPop();
+    glassUI?.account.open();
     loadAccounts({ check: true });
   } else {
     accountUi.editing = null;
+    glassUI?.account.close();
   }
 }
+
+els.btnAccount.addEventListener('glassclose', () => {
+  if (accountUi.open) setAccountPop(false);
+});
 
 async function switchToAccount(uid, message = '已切换账号，正在重新加载…') {
   try {
@@ -8467,10 +9252,8 @@ async function renameAccount(account) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: trimmed }),
     });
-    accountUi.list = Array.isArray(data.accounts) ? data.accounts : accountUi.list;
-    accountUi.current = data.current || accountUi.current;
-    renderAccountButton();
-    renderAccountPop();
+    updateAccountList(data);
+    refreshAccountList();
     toast('已改名');
   } catch (err) {
     toast(err.message, 'warn');
@@ -8543,13 +9326,14 @@ async function saveAccountCookie(cookie) {
 
   try {
     const data = await postJson(`/api/accounts/${target.uid}/cookie`, { cookie });
-    accountUi.list = Array.isArray(data.accounts) ? data.accounts : accountUi.list;
-    accountUi.current = data.current || accountUi.current;
-    accountUi.editing = null;
-    renderAccountButton();
-    renderAccountPop();
+    updateAccountList(data);
+    if (accountUi.open && saveBtn?.isConnected) {
+      accountUi.editing = null;
+      renderAccountPop({ uid: target.uid, op: 'cookie' });
+    } else refreshAccountList();
     toast('已更新 Cookie');
   } catch (err) {
+    if (!accountUi.open || !saveBtn?.isConnected) return;
     if (saveBtn) {
       saveBtn.disabled = false;
       saveBtn.textContent = '保存并验证';
@@ -8576,12 +9360,12 @@ async function submitAccountForm(form) {
 
   try {
     const data = await postJson('/api/accounts', { cookie, name });
-    accountUi.list = Array.isArray(data.accounts) ? data.accounts : accountUi.list;
-    accountUi.current = data.current || accountUi.current;
-    renderAccountButton();
-    renderAccountPop();
+    updateAccountList(data);
+    if (accountUi.open && form.isConnected) renderAccountPop({ act: 'add' });
+    else refreshAccountList();
     toast(`已添加 ${data.added?.name ?? '账号'}`);
   } catch (err) {
+    if (!accountUi.open || !form.isConnected) return;
     // 这个 Cookie 对应的账号已经在列表里：问一句要不要切过去
     if (err.status === 409 && err.data?.uid) {
       const existing = accountUi.list.find((item) => item.uid === String(err.data.uid));
@@ -8591,9 +9375,12 @@ async function submitAccountForm(form) {
         return;
       }
     }
-    saveBtn.disabled = false;
-    saveBtn.textContent = '添加';
     toast(err.message, 'warn');
+  } finally {
+    if (saveBtn.isConnected) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '添加';
+    }
   }
 }
 
@@ -8608,8 +9395,9 @@ els.accountPop.addEventListener('click', (event) => {
     const act = actBtn.dataset.act;
 
     if (act === 'edit-cancel') {
+      const uid = accountUi.editing?.uid;
       accountUi.editing = null;
-      renderAccountPop();
+      renderAccountPop({ uid, op: 'cookie' });
       return;
     }
     if (act === 'edit-save') {
@@ -8628,11 +9416,7 @@ els.accountPop.addEventListener('click', (event) => {
       actBtn.hidden = true;
       form.querySelector('.acct-cookie').focus();
     } else if (act === 'cancel') {
-      form.hidden = true;
-      const addBtn = els.accountPop.querySelector('.acct-add');
-      if (addBtn) addBtn.hidden = false;
-      form.querySelector('.acct-cookie').value = '';
-      form.querySelector('.acct-name-input').value = '';
+      renderAccountPop({ act: 'add' });
     } else if (act === 'save') {
       submitAccountForm(form);
     }
@@ -8728,6 +9512,7 @@ async function loadState() {
   if (qParam) {
     state.query = qParam;
     els.search.value = qParam;
+    glassUI?.refreshSearch();
   }
 
   const sortParam = params.get('sort');
@@ -9033,7 +9818,7 @@ async function pollArtistFetch() {
     // 刚结束：作者行的「库里几件」变了，重新拉一次左栏（收起时展开再补）
     if (snap.finishedAt && snap.finishedAt !== artistSettledAt) {
       artistSettledAt = snap.finishedAt;
-      if (snap.artistsDone > 0 && settings.leftOpen) loadSidePanel({ silent: true });
+      if (snap.artistsDone > 0 && sideOpen('left')) loadSidePanel({ silent: true });
     }
   }
 }
@@ -9168,7 +9953,7 @@ function renderAutoFetch(data = {}) {
   // 自动调度跑完一轮：作者行的「库里几件」变了，重新拉一次左栏
   if (fetch && !fetch.running && fetch.finishedAt && fetch.finishedAt !== autoFetchSettledAt) {
     autoFetchSettledAt = fetch.finishedAt;
-    if (fetch.auto && fetch.artistsDone > 0 && settings.leftOpen) loadSidePanel({ silent: true });
+    if (fetch.auto && fetch.artistsDone > 0 && sideOpen('left')) loadSidePanel({ silent: true });
   }
 }
 
@@ -9316,6 +10101,8 @@ function renderConfig() {
     .join('');
 
   // 未实现的那几项（AI）留着占位但锁住，免得让人以为填了就会生效
+  glassUI?.applyForm(els.cfgBody);
+  glassUI?.applyForm(els.cfgTabs);
   for (const field of configUi.fields) {
     if (!field.unavailable) continue;
     const control = els.cfgBody.querySelector(`[data-path="${CSS.escape(field.path)}"]`);
@@ -9450,10 +10237,6 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !els.cfgModal.hidden) els.cfgModal.hidden = true;
 });
 
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && !els.shareModal.hidden) closeSharePicker();
-});
-
 /* ── 端口搬家后自动跟过去 ───────────────────────────────
  * 端口是唯一「改完要重启」的项。旧页面在服务重启期间会连不上，
  * 所以保存时先把新端口记进 sessionStorage，轮询到它起来就跳过去；
@@ -9463,7 +10246,8 @@ function watchServerMove(port) {
   const target = Number(port);
   if (!target || target === Number(location.port || 80)) return;
 
-  sessionStorage.setItem('PERView:watchPort', String(target));
+  // 禁止站点存储时仍可在当前页面轮询，只是刷新后无法恢复。
+  try { sessionStorage.setItem('PERView:watchPort', String(target)); } catch {}
   if (watchServerMove.timer) return; // 已经在看了
 
   const root = `http://127.0.0.1:${target}/`;
@@ -9481,14 +10265,15 @@ function watchServerMove(port) {
 
     clearInterval(watchServerMove.timer);
     watchServerMove.timer = null;
-    sessionStorage.removeItem('PERView:watchPort');
+    try { sessionStorage.removeItem('PERView:watchPort'); } catch {}
     location.replace(`${root}${location.hash || ''}`);
   }, 2000);
 }
 
 (async function init() {
   // 上次保存过新端口：先接着等它起来，再走正常启动流程
-  const pendingPort = sessionStorage.getItem('PERView:watchPort');
+  let pendingPort;
+  try { pendingPort = sessionStorage.getItem('PERView:watchPort'); } catch {}
   if (pendingPort) watchServerMove(Number(pendingPort));
 
   // 设置先到手再渲染。本地请求通常几毫秒，超过 120ms 才显示加载态，免得闪一下
@@ -9512,7 +10297,7 @@ function watchServerMove(port) {
     // 两路并发，而且**作品列表先发**：服务端是单线程，谁先到就先算谁。
     // 原来的写法是「左栏开着的就等它加载完再拉列表」，首屏会白等一次标签聚合。
     const gridBoot = loadPage(true);
-    const panelBoot = settings.leftOpen ? loadSidePanel() : null;
+    const panelBoot = sideOpen('left') ? loadSidePanel() : null;
     await gridBoot;
     if (panelBoot) await panelBoot;
     await pollQueue();
@@ -9521,5 +10306,6 @@ function watchServerMove(port) {
     // 后台自动调度的状态（只在作者面板可见时轮询）
     startAutoFetchPolling();
   } catch (err) {
+    if (!accountConflict) toast(`载入失败，请刷新重试：${err.message}`, 'warn', 10000);
   }
 })();

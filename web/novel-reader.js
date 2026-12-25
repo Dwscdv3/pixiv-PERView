@@ -585,9 +585,13 @@ function createNovelReader({ root, record, data, markup, settings, saveSettings,
     const panel = right ? view.Shelf : view.Side;
     const button = right ? view.Bookmarks : view.Menu;
     if (compact.matches && open) sidebar(right ? 'left' : 'right', false);
+    const focusInside = panel.contains(document.activeElement);
     root.classList.toggle(right ? 'rd-marked' : 'rd-open', open);
     button.setAttribute('aria-expanded', open);
-    if (!open && panel.contains(document.activeElement)) button.focus({ preventScroll: true });
+    // 遮罩只拦指针，Tab、阅读快捷键和独立的正文滚动条也需要让给抽屉。
+    const covered = compact.matches && root.matches('.rd-open, .rd-marked');
+    if ((open && covered) || (!open && focusInside)) button.focus({ preventScroll: true });
+    body.inert = view.Foot.inert = covered;
     if (persist && !compact.matches) {
       options[side] = open;
       settings.reader = { ...options };
@@ -596,8 +600,10 @@ function createNovelReader({ root, record, data, markup, settings, saveSettings,
   }
 
   function closeDrawers() {
+    const trigger = root.classList.contains('rd-marked') ? view.Bookmarks : view.Menu;
     sidebar('left', false);
     sidebar('right', false);
+    trigger.focus({ preventScroll: true });
   }
 
   function restorePanels() {
@@ -628,6 +634,7 @@ function createNovelReader({ root, record, data, markup, settings, saveSettings,
 
   function zen(on) {
     popup();
+    if (on && body.inert) closeDrawers();
     root.classList.toggle('rd-zen', on);
     view.Focus.setAttribute('aria-pressed', on);
     view.LeaveFocus.hidden = !on;
@@ -715,6 +722,8 @@ function createNovelReader({ root, record, data, markup, settings, saveSettings,
   }
 
   function popup(panel) {
+    // 查找会在显示命中时立即跳转，不能让目标段落留在窄屏抽屉背后。
+    if (panel && body.inert) closeDrawers();
     reveal();
     view.Find.hidden = panel !== view.Find;
     view.Options.hidden = panel !== view.Options;
@@ -886,7 +895,7 @@ function createNovelReader({ root, record, data, markup, settings, saveSettings,
     if (view.NoteDialog.open || view.Zoom.open || event.isComposing) return;
     if (event.key === 'Tab') {
       const all = [...root.querySelectorAll('button:enabled, input:enabled, select, a[href], [tabindex="0"]')]
-        .filter(el => el.tabIndex >= 0 && el.getClientRects().length);
+        .filter(el => el.tabIndex >= 0 && !el.closest('[inert]') && el.getClientRects().length);
       if (!root.contains(document.activeElement) || document.activeElement === (event.shiftKey ? all[0] : all.at(-1))) {
         event.preventDefault();
         (event.shiftKey ? all.at(-1) : all[0])?.focus();
@@ -901,7 +910,8 @@ function createNovelReader({ root, record, data, markup, settings, saveSettings,
       else if (!view.Selection.hidden) { getSelection().removeAllRanges(); hideSelection(); }
       else if (compact.matches && root.matches('.rd-open, .rd-marked')) closeDrawers();
       else view.Close.click();
-    } else if (mod && key.toLowerCase() === 'f') popup(view.Find);
+    } else if (body.inert && !['m', 'b', 'f'].includes(key.toLowerCase())) return;
+    else if (mod && key.toLowerCase() === 'f') popup(view.Find);
     else if (mod && key.toLowerCase() === 'd') addMark();
     else if (event.altKey && key === 'ArrowLeft') back();
     else if (event.target.matches?.('input,select,textarea') || mod || event.altKey) return;
@@ -924,6 +934,7 @@ function createNovelReader({ root, record, data, markup, settings, saveSettings,
   }
 
   function destroy() {
+    body.inert = view.Foot.inert = false;
     readScroll();
     saveProgress();
     controller.abort();

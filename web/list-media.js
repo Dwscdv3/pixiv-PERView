@@ -78,9 +78,14 @@ function createAvatarMonitor(probe) {
     timer = setTimeout(tick, Math.max(0, due - Date.now()));
   }
 
+  // 仅去掉本模块追加的重试序号。uid 是发起页账号，探测与重试都不能丢掉。
+  function sourceOf(img) {
+    return img.getAttribute('src')?.replace(/[?&]r=[^&#]*$/, '');
+  }
+
   function prune(src, row) {
     for (const img of row.images) {
-      if (!img.isConnected || img.getAttribute('src')?.split('?')[0] !== src) row.images.delete(img);
+      if (!img.isConnected || sourceOf(img) !== src) row.images.delete(img);
     }
     if (row.images.size) return false;
     watching.delete(src);
@@ -129,13 +134,13 @@ function createAvatarMonitor(probe) {
   }
 
   function refresh(src, row) {
-    const url = src + '?r=' + Date.now().toString(36) + '-' + ++serial;
+    const url = src + (src.includes('?') ? '&' : '?') + 'r=' + Date.now().toString(36) + '-' + ++serial;
     for (const img of row.images) img.src = url;
   }
 
   return function watch(img) {
-    const src = img.getAttribute('src')?.split('?')[0];
-    if (!/^\/api\/avatar\/\d+$/.test(src) || ready.has(src)) return;
+    const src = sourceOf(img);
+    if (!/^\/api\/avatar\/\d+(?:\?uid=\d*)?$/.test(src) || ready.has(src)) return;
     let row = watching.get(src);
     if (!row) {
       row = { images: new Set(), attempts: 0, failures: 0, due: Date.now() + delays[0] };

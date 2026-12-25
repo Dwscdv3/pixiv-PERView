@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import vm from 'node:vm';
 import { createAvatarRequests } from '../server/avatar-requests.mjs';
+import { createSessionGate } from '../server/session.mjs';
 
 test('慢头像立即返回快照，按 UID 去重，探测不发起下载，队满与异常后都能恢复', async () => {
   const files = new Map([['9', 'cached.jpg']]);
@@ -116,6 +117,72 @@ class FakeImage extends EventTarget {
   removeAttribute() { this.src = ''; }
 }
 
+test('头像的作者与页面所属账号分开，未登录也显式标记', () => {
+  const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const start = app.indexOf('function authorStarsHtml(');
+  const end = app.indexOf('const probePendingAvatar', start);
+  assert.ok(start > 0 && end > start);
+  const page = vm.createContext({ state: {}, glassUI: null, pageAccount: '101', escapeHtml: String, starsHtml: () => '' });
+  vm.runInContext(app.slice(start, end), page);
+  const source = () => page.authorRowHtml({ author_id: '42' }).match(/<img[^>]* src="([^"]+)"/)[1];
+  assert.equal(source(), '/api/avatar/42?uid=101');
+  page.pageAccount = '-';
+  assert.equal(source(), '/api/avatar/42?uid=');
+});
+
+test('旧页的头像 GET 和 HEAD 不会启动新账号的补图任务，旧客户端仍可访问', async () => {
+  // 只取路由分发片段，真实入口一经导入就会启动服务。
+  const source = readFileSync(new URL('../server/server.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf("const route = url.split('?')[0]", source.indexOf('const session = createSessionGate('));
+  const end = source.indexOf('\n    }', start);
+  assert.ok(start > 0 && end > start);
+  let current = '202';
+  const calls = [];
+  const dispatch = vm.runInNewContext('(async (req, url) => {' + source.slice(start, end) + '})', {
+    session: createSessionGate(() => '', () => current), res: {},
+    searchParams: url => new URL(url, 'http://gallery.test').searchParams,
+    handleApi(req) { calls.push(req.method); return 200; },
+    sendJson: (_, status, body) => [status, body.code],
+  });
+  const visit = (query, method = 'GET', headers = {}) => dispatch({ method, headers }, '/api/avatar/42' + query);
+  for (const method of ['GET', 'HEAD']) {
+    assert.deepEqual(await visit('?uid=101&r=0-1', method), [409, 'ACCOUNT_CHANGED']);
+    assert.deepEqual(await visit('?uid=', method), [409, 'ACCOUNT_CHANGED']);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(await visit('?uid=202'), 200);
+  assert.equal(await visit('?r=old'), 200);
+  assert.deepEqual(await visit('', 'HEAD', { 'x-perview-account': '101' }), [409, 'ACCOUNT_CHANGED']);
+  current = '';
+  assert.equal(await visit('?uid=', 'HEAD'), 200);
+});
+
+test('头像探测与重试保留账号，同作者换账号后迟到的探测不覆盖新图', async () => {
+  const page = browser();
+  const calls = [];
+  const wait = Promise.withResolvers();
+  const watch = page.createAvatarMonitor(src => {
+    calls.push(src);
+    return calls.length === 1 ? 'idle' : calls.length === 2 ? wait.promise : 'ready';
+  });
+  const old = '/api/avatar/42?uid=101', next = '/api/avatar/42?uid=202';
+  const img = new FakeImage(old);
+  watch(img);
+  await page.tick();
+  assert.equal(calls[0], old);
+  assert.ok(img.src.startsWith(old + '&r='));
+  watch(img);
+  const pending = page.tick();
+  img.src = next;
+  watch(img);
+  wait.resolve('ready');
+  await pending;
+  assert.equal(img.src, next);
+  await page.tick();
+  assert.ok(img.src.startsWith(next + '&r='));
+  assert.deepEqual(calls, [old, old, next]);
+});
+
 test('网格只发四个图片请求，回收、错误和重画释放名额，跳过已脱离 DOM 的图片', async () => {
   const loader = browser().createGridImageLoader();
   const imgs = Array.from({ length: 12 }, () => new FakeImage());
@@ -145,6 +212,90 @@ test('网格只发四个图片请求，回收、错误和重画释放名额，�
   loader.enqueue(11, imgs[11], '/poster');
   await flush();
   assert.equal(imgs[11].src, '/poster');
+});
+
+// 直接取页面使用的布局函数，避免运行应用入口和虚拟列表的 DOM 绑定。
+function layoutFunctions() {
+  const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+  const code = ['createGridHeights', 'createSidebarLayout', 'findSlot'].map((name) => {
+    const start = source.indexOf(`function ${name}(`);
+    const end = source.indexOf('\n}', start);
+    assert.ok(start >= 0 && end > start, name);
+    return source.slice(start, end + 2);
+  });
+  const page = vm.createContext({});
+  vm.runInContext(code.join('\n'), page, { filename: 'web/app.js' });
+  return page;
+}
+
+const { createGridHeights, createSidebarLayout, findSlot } = layoutFunctions();
+
+function checkOffsets(offset, rows) {
+  let top = 0;
+  for (const [i, height] of rows.entries()) {
+    assert.equal(offset(i), top);
+    assert.equal(findSlot(rows.length, offset, top), i);
+    top += height;
+    assert.equal(findSlot(rows.length, offset, top - 0.125), i);
+  }
+  assert.equal(offset(rows.length), top);
+  assert.equal(findSlot(rows.length, offset, top + 1), rows.length - 1);
+  assert.equal(findSlot(rows.length, offset, -1), 0);
+}
+
+test('网格只替换未知行的估高，扩容保留实测行，缩容后不复活越界旧值', () => {
+  let grid = createGridHeights(5);
+  const check = (estimate, rows) => checkOffsets((i) => grid.offset(i, estimate, 12), rows.map((h) => h + 12));
+  check(80, [80, 80, 80, 80, 80]);
+  grid.measure(3, 94);
+  grid.measure(0, 60);
+  grid.measure(3, 90.5);
+  check(80, [60, 80, 80, 90.5, 80]);
+  check(58, [60, 58, 58, 90.5, 58]);
+  grid = createGridHeights(9, grid);
+  check(58, [60, 58, 58, 90.5, 58, 58, 58, 58, 58]);
+  grid = createGridHeights(3, grid);
+  check(58, [60, 58, 58]);
+  grid = createGridHeights(5, grid);
+  check(70, [60, 70, 70, 70, 70]);
+});
+
+test('侧栏混合估高与缓存，重复校正按新旧差值更新，回到估高时抵消偏移', () => {
+  const items = [28, 46, 34, 95, 31].map((estimate, key) => ({ key, estimate }));
+  const heights = new Map([[1, 52]]);
+  const { offset, measure } = createSidebarLayout(items, heights);
+  const rows = [28, 52, 34, 95, 31];
+  checkOffsets(offset, rows);
+  for (const [i, height] of [[2, 21], [1, 48.25], [2, 42.5], [4, 32], [2, 34], [1, 52]]) {
+    assert.equal(measure(i, height), true);
+    rows[i] = height;
+    checkOffsets(offset, rows);
+  }
+  assert.equal(measure(3, 0), false);
+  assert.equal(measure(0, 28), false);
+  assert.equal(measure(1, 52.5), false);
+  assert.equal(heights.get(0), 28);
+  assert.equal(heights.get(1), 52);
+  checkOffsets(offset, rows);
+  checkOffsets(createSidebarLayout(items.toReversed(), heights).offset, rows.toReversed());
+});
+
+test('长侧栏二分定位只查询偏移，滚动不重新扫描条目', () => {
+  const count = 4097;
+  let reads = 0, probes = 0;
+  const items = Array.from({ length: count }, (_, key) => ({ key, estimate: 32 }));
+  const { measure, offset } = createSidebarLayout(new Proxy(items, {
+    get(target, key) {
+      if (key !== 'length') reads++;
+      return target[key];
+    },
+  }), new Map());
+  measure(7, 24);
+  reads = 0;
+  const row = findSlot(count, (i) => { probes++; return offset(i); }, 4000 * 32 - 8);
+  assert.equal(row, 4000);
+  assert.ok(probes <= Math.ceil(Math.log2(count)));
+  assert.equal(reads, 0);
 });
 
 test('多个头像共用探测，慢任务不重复下载，虚拟列表重建和切账号后只更新当前图片', async () => {

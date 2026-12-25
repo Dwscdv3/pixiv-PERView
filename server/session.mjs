@@ -5,13 +5,18 @@
 
 // 账号切换和凭据更换必须在请求开始、第一次 await 之前占用独占入口。
 // 文件流在写头后只读本地文件，不再持有账号。
-export function createSessionGate(blocked) {
+export function createSessionGate(blocked, currentUid) {
   let active = 0;
   let exclusive = false;
   let saving = Promise.resolve();
 
-  async function run({ change, config }, task, refuse) {
+  async function run({ change, config, expectedUid }, task, refuse) {
     if (exclusive) return refuse('正在切换账号或更新凭据');
+    // 互斥只保护在途请求。换号结束后，旧标签页仍可能提交同一个 PID。
+    // 无请求头的老客户端保持原语义，'-' 明确表示启动时没有账号。
+    if (expectedUid !== undefined && expectedUid !== String(currentUid() || '-')) {
+      return refuse('当前账号已变更，请刷新页面后再操作', 'ACCOUNT_CHANGED');
+    }
     if (change) {
       const reason = active ? '还有操作未完成，请稍后再试' : blocked();
       if (reason) return refuse(reason);

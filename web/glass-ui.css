@@ -1,0 +1,1152 @@
+/*
+ * Copyright (C) 2026 静瑶 (Dwscdv3)
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/* Require actual scope support before the adapter moves native controls.
+   This also works when the offline preview inlines both stylesheets. */
+@scope (:root) {
+  :scope {--pv-glass-ready:1}
+}
+
+@keyframes glass-viewer-appear {from {opacity:0} to {opacity:1}}
+@keyframes glass-drawer-appear {from {opacity:0;translate:var(--entrance) 0}}
+
+/* Applied only when the optional adapter has mounted. The virtual grid owns
+   its original row geometry. Images and novel pages retain their colors. */
+:root[data-glass-appearance] {
+  --ui-font: var(--lg-system-font);
+  --radius: 15px;
+  --pv-ui:var(--lg-scale, var(--lg-base-scale));
+  --pv-compact:calc(var(--pv-ui) / 1.375);
+  --pv-control:round(down,44px * var(--pv-ui),1px);
+  --pv-gap:round(nearest,10px * var(--pv-ui),1px);
+  --pv-body-type:round(nearest,13px * var(--pv-ui),1px);
+  --pv-caption:round(nearest,11px * var(--pv-ui),1px);
+  --pv-title:round(nearest,16px * var(--pv-ui),1px);
+  --bg: #101118;
+  --panel: #202129;
+  --panel-2: #30323b;
+  --text: #f5f6fa;
+  --muted: #b1b6c6;
+  --line: #b7c4ea28;
+  --accent: #77bdff;
+  --danger: #ff8580;
+  --warn: #ffc66e;
+  --edge: #ffffff29;
+  --strong: #c7e5ff;
+  --surface-shadow: 0 8px 26px #0002;
+  --panel-edge: #ffffff15;
+  --primary-ink: #071627;
+  --shade: #070914;
+  --accent-surface: #4595ff33;
+  color-scheme: dark;
+}
+:root[data-glass-appearance=light] {
+  --bg: #f0f1f6;
+  --panel: #fff;
+  --panel-2: #e8eaf0;
+  --text: #1b2030;
+  --muted: #565e72;
+  --line: #27304822;
+  --accent: #005bbb;
+  --danger: #bb2a31;
+  --warn: #905108;
+  --edge: #fffffff0;
+  --strong: #003f91;
+  --surface-shadow: 0 5px 22px #29355810;
+  --panel-edge: #45517318;
+  --primary-ink: #fff;
+  --shade: #23395a;
+  --accent-surface: #1c71e31c;
+  color-scheme: light;
+}
+@scope (:root[data-glass-appearance]) {
+  body {
+    text-rendering: geometricPrecision;
+    -webkit-font-smoothing: antialiased;
+    font-synthesis: none;
+    background:
+      radial-gradient(75% 54% at 24% -14%, light-dark(#c4dfff,#193760) 0%, transparent 80%),
+      radial-gradient(68% 45% at 91% -12%, light-dark(#efccf9,#432c5d), transparent 80%),
+      var(--bg);
+  }
+  .toolbar.lg-toolbar {
+    --ctl-h:var(--lg-tool-height);
+    --lg-lift-level:14;
+    gap:round(down,12px * var(--pv-ui),1px);
+    padding:16px 20px 15px;
+    border:0;
+    background:transparent;
+    position:relative;
+    z-index:42;
+  }
+  .toolbar .filters {gap:var(--lg-tool-gap);min-width:min(610px,100%);order:3;flex:1 0 100%}
+  .toolbar .meta {
+    margin-inline-start:auto;
+    max-width:100%;
+    min-width:0;
+    gap:var(--lg-tool-gap);
+    font-size:var(--pv-caption);
+  }
+  /* Reserve the second row for the search field, even with a long alias
+     and a live queue count. The actions always retain their full hit areas. */
+  @media (width > 970px) {
+    .toolbar.lg-toolbar {container:pv-toolbar / inline-size}
+    .toolbar .meta {
+      container:pv-meta / inline-size;
+      flex:1 1 0;
+      display:grid;
+      grid-template-columns:minmax(var(--lg-tool-height),max-content) minmax(min(5.5em,max(0px,100% - 3 * var(--lg-tool-height) - 3 * var(--lg-tool-gap))),max-content) repeat(2,var(--lg-tool-height));
+      font-size:calc(11px * var(--lg-scale));
+      grid-template-rows:auto auto;
+      row-gap:0;
+      justify-content:end;
+    }
+    .toolbar .meta > :is(.account-menu,.icon-btn) {grid-row:1/-1}
+    .toolbar .meta > :is(.queue-state,#counter) {grid-column:2;justify-self:start;max-width:100%}
+    .toolbar .queue-state {grid-row:1}
+    .toolbar #counter {grid-row:2}
+    .toolbar .queue-state:empty + #counter {grid-row:1/-1}
+    .toolbar .account-menu {min-width:0;max-width:clamp(180px,14vw,260px)}
+    .toolbar .account-btn {max-width:100%}
+    /* Query actual space at the chosen font size. Leave the account name
+       accessible when only its avatar fits beside the counter. */
+    @container pv-meta (width < 23.8em) {
+      #btnAccount:has(.lg-avatar:not([hidden])) {width:var(--lg-tool-height);padding:0}
+      #btnAccount:has(.lg-avatar:not([hidden])) #accountName {
+        position:absolute;
+        width:1px;
+        height:1px;
+        clip-path:inset(50%);
+      }
+    }
+    @container pv-toolbar (width < 68em) {
+      .toolbar .scope-bar {
+        --lg-tool-inset:round(nearest,12px * var(--lg-scale),1px);
+        --lg-tool-gap:round(nearest,9px * var(--lg-scale),1px);
+      }
+    }
+  }
+  @media (970px < width < 1270px) {
+    .toolbar.lg-toolbar {--lg-scale:calc(1.25 * var(--pv-compact));--lg-tool-inset:calc(14px * var(--lg-scale));padding-inline:14px;column-gap:12px}
+  }
+  @media (970px < width < 1110px) {
+    .toolbar.lg-toolbar {--lg-scale:calc(1.125 * var(--pv-compact))}
+  }
+  .toolbar .scope-bar {gap:var(--lg-tool-gap)}
+  /* Keep the transformed lens, label and fusion layer out of ancestor
+     scroll extents. Paint containment would also cut the spring off. */
+  .toolbar > [data-glass-connections], .toolbar .scope-bar > :is(.sc-group,button), #viewPopover .lg-segment,
+  .side-tabs.lg-segment, .glass-side-filters .lg-toolbar, .glass-side-filters .lg-switch,
+  .lightbox :is(.media-box,.trans-seg,.glass-series-tabs) {contain:layout}
+  .toolbar .account-btn.invalid {color:var(--danger)}
+  .toolbar .queue-state:empty {display:none}
+  .toolbar :is(.queue-state,#counter,#accountName) {min-width:0;text-overflow:ellipsis;overflow:hidden}
+  .switch:has(.lg-switch) > .track {display:none}
+  .toolbar .search-box {z-index:12}
+  .glass-search-pair {
+    display:grid;
+    grid-template-columns:0% minmax(0,1fr);
+    align-items:center;
+    flex:1 1 200px;
+    min-width:0;
+    --editor-time:330ms;
+    --editor-ease:cubic-bezier(.25,.42,.21,1);
+    transition:grid-template-columns var(--editor-time) var(--editor-ease),
+      column-gap var(--editor-time) var(--editor-ease);
+    column-gap:0;
+  }
+  .glass-search-pair:has(> .filter-row:not([hidden])) {
+    grid-template-columns:46% minmax(0,1fr);
+    column-gap:var(--lg-tool-gap);
+  }
+  .glass-search-pair > .search-box {grid-column:2;grid-row:1;min-width:0}
+  .glass-search-pair > .filter-row {
+    grid-area:1 / 1;
+    min-width:0;
+    padding:0;
+    z-index:12;
+    /* Fading an ancestor isolates the backdrop while the field expands. */
+    transition:display var(--editor-time) allow-discrete;
+  }
+  .glass-search-pair > .filter-row[hidden] {pointer-events:none}
+  .glass-search-pair > .filter-row .lg-search-content {
+    overflow:clip;
+    border-radius:inherit;
+    transition:opacity 125ms ease-out;
+  }
+  .glass-search-pair > .filter-row[hidden] .lg-search-content {
+    opacity:0;
+    transition:opacity 145ms ease-in 42ms;
+  }
+  @starting-style {
+    .glass-search-pair > .filter-row:not([hidden]) .lg-search-content {opacity:0}
+  }
+  .glass-search-pair .filter-row-inner > .lg-search {min-width:0}
+  .glass-search-pair .lg-search-content input[type=search] {text-overflow:ellipsis;background:transparent}
+  .glass-search-pair .filter-row input[type=search]:focus {background:transparent;color:inherit}
+  .glass-search-pair > .filter-row:has(.search-suggest:not([hidden])) {z-index:17}
+  @media (prefers-reduced-motion:reduce) {
+    .glass-search-pair,.glass-search-pair > .filter-row,
+    .glass-search-pair > .filter-row .lg-search-content,
+    .glass-search-pair > .filter-row[hidden] .lg-search-content {transition:none}
+  }
+  /* A nested trigger can be under the search box even at a high z-index.
+     Raise its stacking ancestors for the full return as well. */
+  .toolbar :is(.scope-bar,.sc-group,.meta,.account-menu,.filters,.search-box,.lg-picker,.filter-pill):has([data-lg-lifted]) {
+    position:relative;
+    z-index:var(--lg-lift-level)!important;
+  }
+  .toolbar :is(.scope-bar,.sc-group,.meta,.account-menu,.filters,.search-box,.lg-picker,.filter-pill):has([data-lg-lifted=held]) {
+    z-index:calc(var(--lg-lift-level) + 1)!important;
+  }
+  .toolbar .search-box:has(.search-suggest:not([hidden])) {z-index:17!important}
+  .toolbar .lg-picker {flex:none}
+  .toolbar .icon-btn.on.lg-button, .toolbar .filter-pill.on.lg-tool {color:var(--lg-accent)}
+  @media (forced-colors:none) {
+    /* GlassSearch draws its own focus surface around the whole field. */
+    :is(.bm-search,input.cfg-input:not(.changed),.acct-form textarea,.acct-form input):focus,
+    .bm-tag-input:focus-within {
+      border-color:var(--line);
+      box-shadow:none;
+      background-color:color-mix(in srgb,var(--panel-2),var(--text) 6%);
+    }
+    :is(input:not([type]),input[type=text],input[type=search],input[type=url],input[type=email],input[type=password],textarea):focus {
+      outline:none;
+    }
+  }
+  .filter-row {background:transparent;border-bottom:0}
+  .filter-row .filter-row-inner {min-width:0;flex:1}
+  .ctx-menu,.side-menu {
+    border-radius:24px;
+    background:var(--wash);
+    color:var(--text);
+    border:1px solid var(--edge);
+    box-shadow:var(--surface-shadow);
+    backdrop-filter:blur(calc(30px * var(--lg-blur-scale, 1))) saturate(1.5);
+  }
+  /* Keep both lists outside the deforming lenses. The panel supplies the
+     material, clipping and reflection, even after the results are replaced. */
+  .toolbar .search-suggest {
+    color:var(--text);
+    max-height:clamp(96px,calc(100dvh - var(--glass-overlap,160px) - 10px),360px);
+    overscroll-behavior:contain;
+    scroll-padding-block:6px;
+    scrollbar-width:thin;
+  }
+  .toolbar .search-suggest .sg-group {padding:9px 12px 4px;font-size:12px}
+  .toolbar .search-suggest .sg-item {
+    min-height:36px;align-items:center;padding:6px 12px;
+    border-radius:calc(var(--lg-panel-radius,24px) - 6px);
+  }
+  .toolbar .search-suggest .sg-item:is(:hover,.active) {background:var(--lg-fill)}
+  .toolbar .search-suggest .sg-desc {min-width:0;overflow-wrap:anywhere;font-size:12px}
+  .toolbar .search-suggest code {flex-shrink:0;max-width:60%;overflow-wrap:anywhere;font-size:13px}
+  @media (570px < width <= 970px) {
+    .toolbar .glass-search-pair {--lg-scale:var(--pv-ui);container:pv-editors / inline-size}
+    /* With two narrow editors the clear button used to take the entire
+       text area. Keep the input and clear target, omit the redundant icon. */
+    @container pv-editors (width < 290px) {
+      .lg-search > .lg-search-content:has(.lg-clear:not([hidden]))::before {content:none}
+    }
+    .glass-search-pair:has(> .filter-row:not([hidden])) .search-box .search-suggest {width:min(430px,50vw)}
+  }
+  /* Leave the sizing, highlights, icons and destructive colours to GlassMenu. */
+  #glassSideActions > small, #glassSideActions [data-lg-subpage] :is(small,button > span) {
+    flex-shrink:0;
+    min-width:0;
+    white-space:nowrap;
+    overflow:hidden;
+    text-overflow:ellipsis;
+  }
+  :is(#glassSideActions,#glassCardActions) button > span {min-width:0;text-wrap:balance}
+  #glassSideActions button small {display:block;padding:0;margin-top:.18em}
+  #glassSideActions [data-lg-subpage] button > span {flex-shrink:1}
+  #glassSideActions [data-lg-subpage] button > small {margin:0 0 0 auto}
+  /* GlassPanel owns the lens, wash, continuous contour and nearby colour.
+     Keep the adapter responsible for layout and the page's stacking order. */
+  :scope {
+    --pv-inset:12px;
+    --side-left:clamp(252px,round(nearest,18vw,1px),292px);
+    --side-right:clamp(290px,round(nearest,21vw,1px),332px);
+  }
+  /* Centre a capsule or a round action on its enclosing corner. Keep
+     the outside window gutter separate from the inset of a control. */
+  :is(.side,.lightbox,.reader) {
+    --pv-panel-scale:max(1,var(--pv-compact));
+    --pv-panel-control:round(down,44px * var(--pv-panel-scale),1px);
+    --pv-panel-pad:calc(var(--pv-panel-radius) - var(--pv-panel-control) / 2);
+  }
+  .app-body {position:relative;gap:0;padding-inline:var(--pv-inset)}
+  @media (width > 970px) {
+    .app-body > .side {margin-bottom:var(--pv-inset);backdrop-filter:none}
+  }
+  .side {position:relative;z-index:1;--lg-scale:var(--pv-panel-scale)}
+  .glass-side-symbol {
+    display:block;width:1.23em;height:1.23em;fill:none;stroke:currentColor;
+    stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;
+  }
+  .side-left {padding-top:var(--pv-panel-pad);gap:9px}
+  /* The scrollable lists own their clips. Give the stationary panel a
+     paint margin for the controls without turning it into a scroll port. */
+  .side-left:has([data-lg-lifted]) {overflow:clip;overflow-clip-margin:36px}
+  .glass-side-filters {
+    display:flex;
+    flex-direction:column;
+    min-height:0;
+    gap:9px;
+    padding:1px var(--pv-panel-pad) 9px;
+    overflow-y:auto;
+    scrollbar-width:thin;
+    overscroll-behavior:contain;
+    scroll-padding-block:8px;
+  }
+  .glass-side-filters[data-fits] {overflow:visible}
+  .glass-side-filters .lg-toolbar:has([data-lg-lifted]) {z-index:1}
+  /* Match each added inset with a negative margin. The short landscape
+     drawer only has a 9px grid gap below the filters when tags are open. */
+  .glass-side-filters:not([data-fits]):has([data-lg-lifted]) {
+    margin:-24px -12px -8px;
+    padding:25px calc(var(--pv-panel-pad) + 12px) 17px;
+  }
+  .glass-side-filters > *, .side-left > :is(#sideTabs,#addAuthor) {flex-shrink:0}
+  .side-left .side-list {
+    flex:1 0 min(31%,140px);overscroll-behavior:contain;
+    margin-top:-8px;scroll-padding-block:5px;padding:5px 9px 8px 11px;
+    border-top:1px solid var(--line);
+  }
+  .side-right {overscroll-behavior:contain}
+  .side .side-empty {font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+  .side .side-empty .lg-action {
+    min-width:96px;min-height:44px;background:var(--accent-surface);color:var(--accent)
+  }
+  .bm-dialog.lg-ui {--lg-scale:var(--pv-compact)}
+  /* Keep the track visible without blocking the lifted lens's backdrop. */
+  @media (forced-colors:none) and (prefers-reduced-transparency:no-preference) and (prefers-contrast:no-preference) {
+    .lg-segment {
+      --lg-segment-track:light-dark(#18203917,#e5ebff1f);
+      --lg-segment-fill:light-dark(#fffd,#fff3);
+    }
+  }
+  .side-tabs.lg-segment {margin:0 var(--pv-panel-pad);min-height:var(--pv-panel-control)}
+  .side .glass-side-filters > :is(.lg-toolbar,.special-filter,.rating-filter,.auto-fetch,.tag-settings) {
+    margin:0;padding:0;
+  }
+  .side .glass-side-filters .lg-toolbar {min-height:var(--lg-tool-height)}
+  .side .side-query-row .lg-search {flex:1;min-width:0}
+  .side .author-filter .lg-picker {flex:1;min-width:0}
+  .side .author-filter .lg-picker-button:not([data-lg-icon]) {width:100%}
+  .side .author-filter .af-refresh {margin:0}
+  .side .auto-fetch {gap:5px;padding-left:6px!important;font-size:12px}
+  .side :is(.af-pause,.queue-clear).lg-action {height:auto}
+  .side .side-toggle {justify-content:space-between;gap:6px;padding:5px 3px}
+  .side .side-toggle > .switch {order:1}
+  .side .side-toggle .switch-text {flex:1;min-width:0;font-size:14px}
+  .side .side-toggle:has(.lg-picker) {flex-wrap:wrap;padding:4px 3px 0}
+  .side .side-toggle:has(select:disabled) .switch-text {color:var(--muted)}
+  .side .side-query-btn[aria-expanded=true] {color:var(--accent)}
+  .side .tag-settings:not([hidden]) {border-top:1px solid var(--line);padding-top:5px}
+  .side :is(.rating-filter,.special-filter) {gap:6px}
+  .side .rating-filter:not([hidden]) {display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}
+  .side .rating-filter .lg-action,.side .special-filter .lg-action {
+    margin:0;padding:0 2px;height:auto;min-width:0;min-height:32px;font-size:13px;
+  }
+  .side .special-filter .lg-action {white-space:normal}
+  .side .special-filter .cnt {font-size:11px;color:inherit}
+  .side .rating-chip.on {background:var(--rc);color:light-dark(white,#141417)}
+  .side .special-chip.on {background:var(--accent-surface);color:var(--accent)}
+  .side #addAuthor.lg-action {
+    margin:0 var(--pv-panel-pad) var(--pv-panel-pad);
+    min-height:var(--pv-panel-control);color:var(--lg-accent);
+  }
+  .side .side-list {--pv-row-height:40px;--pv-row-face:calc(var(--pv-row-height) - 12px)}
+  .side :is(.side-item,.tag-group-head) {
+    min-height:var(--pv-row-height);border-radius:999px;-webkit-tap-highlight-color:transparent;
+  }
+  .side .side-item {gap:7px;font-size:14px;padding:0 13px}
+  .side .side-item .name {
+    padding:0;border:0;margin:0;background:none;color:inherit;
+    font:inherit;font-weight:520;text-align:left;line-height:1.5;cursor:pointer;
+  }
+  .side :is(.side-item,.tag-group-head):is(:hover,:active) {background:var(--lg-fill)}
+  .side .side-item.active {background:var(--accent-surface);border-color:transparent}
+  .side .side-item:has(.name:focus-visible) {outline:2px solid var(--accent);outline-offset:-2px}
+  .side .side-item .name:focus-visible {outline:none}
+  .side .side-item .cnt,.side .tag-group-head .cnt {
+    display:block;max-width:6ch;overflow:hidden;text-overflow:ellipsis;
+    font-size:12px;color:var(--muted);text-align:right;white-space:nowrap;
+  }
+  .side .side-group-head {font-size:12px;font-weight:600}
+  .side .tag-group {border:0;border-radius:calc(var(--pv-row-height) / 2);background:var(--lg-fill);margin:4px 0}
+  .side .tag-group-head {padding:0 14px 0 6px}
+  .side .tag-group-toggle {width:var(--pv-row-face);height:var(--pv-row-face);border-radius:50%}
+  .side .tag-group-title {font-size:14px;color:var(--text)}
+  .side .tag-link {border-radius:999px}
+  /* Keep the avatar, name's leading edge and menu fixed. Only a long name
+     needs to yield its trailing characters when the stars replace the count. */
+  .side .side-item[data-author] {gap:5px;padding:0 5px}
+  .side .side-item[data-author] .avatar {
+    flex-basis:var(--pv-row-face);width:var(--pv-row-face);height:var(--pv-row-face);
+  }
+  .side .side-item[data-author] .name-wrap {margin-right:auto}
+  .side .side-item[data-author] .grow {display:none}
+  .side .side-item[data-author] .cnt {pointer-events:none}
+  .side .side-item[data-author] .fetch-dot {
+    display:block;position:absolute;left:calc(var(--pv-row-face) - 2px);bottom:7px;
+  }
+  .side .side-item[data-author] .author-more {
+    order:2;position:static;flex:none;transform:none;opacity:1;pointer-events:auto;
+  }
+  .side .side-item[data-author] .as-stars[role=slider] {
+    order:1;display:flex;align-items:center;justify-content:center;flex:none;
+    width:80px;height:var(--pv-row-face);margin:0;
+  }
+  .side .as-stars:focus-visible {outline:2px solid var(--accent);outline-offset:2px;border-radius:999px}
+  .side .side-item .as-stars .stars {display:flex;flex:1;min-width:0}
+  .side .side-item .as-stars .star {
+    flex:1;min-width:0;width:auto;height:var(--pv-row-face);line-height:var(--pv-row-face);
+    text-align:center;font-size:14px;color:light-dark(#bac2d4,#696d7b);
+  }
+  @media (hover:hover) and (pointer:fine) {
+    .side .side-item[data-author]:not(:hover) .as-stars:not(:focus-visible) {
+      position:absolute;right:calc(var(--pv-row-face) + 10px);opacity:0;pointer-events:none;
+    }
+    .side .side-item[data-author]:hover .cnt,
+    .side .as-stars:focus-visible + .cnt {position:absolute;right:44px;visibility:hidden}
+  }
+  @media (hover:none), (pointer:coarse) {
+    /* First tap targets the slider, never a star. Keep its right edge fixed
+       when it expands so a second tap lands on the intended half-star. */
+    .side .side-item[data-author] .as-stars[role=slider] {width:100px}
+    .side .side-item[data-author] .as-stars[role=slider]:not(:focus) {width:26px}
+    .side .side-item[data-author] .as-stars:not(:focus) .stars {display:none}
+    .side .side-item[data-author] .as-stars:not(:focus)::after {
+      content:"评分";font-size:12px;color:var(--lg-accent);white-space:nowrap;
+    }
+    .side .as-stars:focus + .cnt {position:absolute;right:44px;visibility:hidden}
+  }
+  .side :is(.tag-more,.author-more) {
+    border-radius:50%;width:var(--pv-row-face);height:var(--pv-row-face);
+    font:600 17px/1 var(--ui-font);color:var(--muted);
+  }
+  .side :is(.author-more,.tag-more):is(:focus-visible,:hover,[aria-expanded=true]) {
+    opacity:1;pointer-events:auto;color:var(--accent);background:var(--accent-surface);
+  }
+  .side :is(.side-item[data-tag],.tag-group-head) .cnt {min-width:20px}
+  .side :is(.side-item,.tag-group-head):has(.tag-more[aria-expanded=true]) .cnt {visibility:hidden}
+  @media (any-pointer:coarse), (hover:none) {
+    .side .side-list {--pv-row-height:44px}
+    .side :is(.side-item[data-tag],.tag-group-head) {padding-right:44px}
+    .side :is(.side-item,.tag-group-head) .tag-more {opacity:1;pointer-events:auto}
+    .side .side-item[data-author] {gap:4px}
+    .side .side-item .as-stars .star {font-size:16px}
+  }
+  /* Give the scope and the single main action the strongest visual weight.
+     Batch sources, sync and maintenance retain their existing commands. */
+  .side-right {
+    /* The last row uses the kit's compact action height. */
+    --pv-dl-pad:calc(var(--pv-panel-radius) - round(nearest,35px * var(--lg-scale),1px) / 2);
+    padding:18px var(--pv-dl-pad) var(--pv-dl-pad);gap:18px;font-size:14px;
+  }
+  .side-right > * {flex:none;min-width:0}
+  .side-right .side-head {font-size:19px;font-weight:650;line-height:1.3;letter-spacing:0;margin:0}
+  .side-right .side-sub {font-size:14px;font-weight:600;margin:0;letter-spacing:0}
+  .side-right .dl-scope {color:var(--muted);font-size:12px}
+  .side-right .glass-download-summary {gap:9px;margin-top:-13px}
+  .glass-download-summary .dl-summary {display:contents}
+  .glass-download-summary .dl-bar {height:6px;border-radius:10px;background:var(--line)}
+  .glass-download-summary .dl-bar-done {background:var(--accent);border-radius:inherit}
+  .glass-totals,.glass-pending {
+    display:flex;gap:6px;flex-wrap:wrap;align-items:baseline;color:var(--muted);
+    font-size:13px;font-variant-numeric:tabular-nums;
+  }
+  .glass-totals strong {font:600 26px/1.2 var(--ui-font);color:var(--text)}
+  .glass-totals b {margin-left:auto;font-size:14px;color:var(--accent)}
+  .glass-pending {order:1;justify-content:space-between;font-size:12px}
+  .side-right .dl-actions {gap:7px}
+  .side-right .dl-actions .lg-action {min-width:0;flex-basis:auto;white-space:normal}
+  .side-right .dl-actions #dlAll.lg-action[data-primary] {
+    flex:1 0 100%;height:auto;min-height:44px;padding:8px;
+  }
+  .side-right .dl-actions .lg-action.stop {background:var(--lg-warn);color:var(--bg)}
+  .side-right .dl-btn-tip .lg-action {width:100%}
+  .side-right .dl-sync .dl-sync-wide {flex-basis:100%}
+  .side-right .dl-maintain {grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+  .side-right .dl-maintain > :last-child:nth-child(odd) {grid-column:1/-1}
+  .side-right .dl-sources {gap:5px}
+  .side-right .dl-sources .lg-action {height:auto;min-width:0;white-space:normal}
+  .side-right .dl-source-row {gap:6px}
+  .side-right .dl-source-row > button:first-child {justify-content:space-between}
+  .side-right .dl-media:not([hidden]) {font-size:12px}
+  .side-right .glass-queue {gap:5px}
+  .side-right .glass-queue + .glass-queue {margin-top:-8px}
+  .side-right .glass-queue:has(.dl-line.idle:only-child,.dl-queue-rows:not(:has(*))):not(:has(.queue-stats:not(:empty))) {
+    display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;
+  }
+  .side-right .queue-head {align-items:center}
+  .side-right .queue-clear:disabled {display:none}
+  .side-right .glass-queue .dl-line.idle {font-size:12px;color:var(--muted)}
+  .side-right .queue-stats {font-size:11px}
+  .side-right .glass-queue + .dl-group:not(.glass-queue),
+  .side-right .dl-group:has(.dl-sources,.dl-media,.dl-maintain) {padding-top:15px;border-top:1px solid var(--line)}
+  .grid-wrap {border-radius:16px 16px 0 0}
+  /* Keep the mounted rows reusable as they pass under the live toolbar
+     filters. The whole virtual spacer can be millions of pixels tall. */
+  .grid-row {will-change:transform}
+  @media (hover:hover) {
+    /* Drop a hidden copy button's backdrop only after its fade completes.
+       On hover or keyboard focus the original filter returns immediately. */
+    .grid .card:not(:hover) .card-copy:not(:focus-visible) {
+      backdrop-filter:none;
+      transition:opacity .15s,transform .15s,background .15s,backdrop-filter 0s .15s;
+    }
+  }
+  /* Keep the actual label text and bookmarks above the strip. The card
+     keeps its own backdrop during its lift, including the return motion. */
+  .grid[data-tag-blur] .grid-row:not([data-tag-fallback]) {
+    &::before {
+      content:"";
+      position:absolute;
+      inset:var(--tag-y,0px) 0 auto;
+      height:var(--tag-height,0px);
+      z-index:1;
+      pointer-events:none;
+      mask:var(--tag-mask, linear-gradient(transparent,transparent)) 0 0 / 100% 100% no-repeat;
+      backdrop-filter:blur(3px);
+    }
+    & .card-tag {position:relative;z-index:2;backdrop-filter:none}
+  }
+  .grid-wrap:not(.is-scrolling) .grid[data-tag-blur] .grid-row:is(:hover,:has(> [data-card-lift])) {
+    &::before {display:none}
+    & .card-tag {backdrop-filter:blur(3px)}
+  }
+  .grid .card {
+    border-color:var(--panel-edge);
+    border-radius:24px;
+    corner-shape:superellipse(1.72);
+    box-shadow:0 2px 9px #11193009;
+  }
+  .grid .card:hover {border-color:var(--accent)}
+  .grid .card .card-tag {color:var(--muted);background:var(--lg-fill,var(--line))}
+  .grid .card .card-tag.own {background:var(--accent-surface);color:var(--accent)}
+  #accountPop.lg-menu,#viewPopover.lg-menu {
+    position:relative;
+    inset:auto;
+    border-radius:0;
+    gap:11px;
+    font:400 var(--pv-body-type)/1.4 var(--ui-font);
+    white-space:normal;
+    color:var(--text);
+  }
+  #accountPop.lg-menu {padding:20px;gap:7px}
+  #accountPop .acct-title,.pop-title {color:var(--text);font-size:var(--pv-title);font-weight:620}
+  #accountPop .acct-title {padding:0 4px 3px}
+  #accountPop .acct-row {border-radius:15px;gap:9px;padding:9px}
+  #accountPop .acct-row.on {background:var(--accent-surface)}
+  #accountPop .acct-name {font-size:var(--pv-body-type)}
+  #accountPop .acct-hint {font-size:var(--pv-caption)}
+  #accountPop .acct-ops {font-size:var(--pv-caption)}
+  #viewPopover.lg-menu {
+    --pv-body-type:round(nearest,13px * var(--lg-scale),1px);
+    --pv-caption:round(nearest,11px * var(--lg-scale),1px);
+    --pv-title:round(nearest,16px * var(--lg-scale),1px);
+    padding:21px 22px 17px;
+    gap:12px;
+  }
+  #viewPopover .pop-label output {margin-inline:0.55em auto;color:var(--accent);font-variant-numeric:tabular-nums}
+  #viewPopover .pop-label {color:var(--muted);font-size:var(--pv-body-type)}
+  #viewPopover .pop-label b {color:var(--accent)}
+  #viewPopover .switch {min-height:44px;line-height:1.3;font-size:var(--pv-body-type);color:var(--text);flex-direction:row-reverse}
+  #viewPopover .pop-field {gap:5px;flex:none}
+  /* At a 44px track the lens grows by 16.5px on either side and can
+     travel another 10px beyond the last choice during a horizontal pull. */
+  #viewPopover .lg-segment {margin-inline:6px}
+  #viewPopover .switch {flex-shrink:0}
+
+  .lightbox {
+    --panel:#202229;--panel-2:#303540;--bg:#12141a;--line:#ffffff28;--text:#fafafa;
+    --muted:#b7bcc7;--accent:#88c2ff;--danger:#ff9394;color-scheme:dark;color:var(--text);
+  }
+  /* The legacy viewer blurs the button itself. The kit owns its backdrop. */
+  .lightbox .lb-btn.lg-button {
+    /* Use the same scale as the hit areas and offsets on narrow screens. */
+    --lg-scale:var(--pv-ui);
+    background:transparent;
+    border:0;
+    backdrop-filter:none;
+    box-shadow:none;
+  }
+  @media (prefers-reduced-motion:no-preference) {
+    .lightbox.glass-opening::before {animation:glass-viewer-appear .24s ease both}
+    .lightbox.glass-opening > :is(.lb-panel,.lb-btn,.lb-pages,.lg-panel-optics) {
+      animation:glass-viewer-appear .2s .07s ease both;
+    }
+  }
+  .lightbox :is(.lb-panel,.lb-pages) {--lg-panel-color:#1c202a}
+  .lightbox .lb-pages {
+    --pv-art-pad:var(--pv-panel-pad);
+    padding:var(--pv-art-pad);overscroll-behavior:contain;scroll-padding:var(--pv-art-pad) 0;
+  }
+  .lightbox .lb-tabs {border:0;gap:0;flex:none}
+  .lightbox .lb-pages:has(.glass-series-tabs[data-lg-lifted]) {overflow:clip;overflow-clip-margin:36px}
+  .glass-series-tabs {flex:1;min-width:0;--lg-scale:1}
+  .lightbox .glass-series-tabs {
+    --lg-scale:var(--pv-panel-scale);
+    min-height:var(--pv-panel-control);
+  }
+  .lightbox .lb-tabs .glass-series-tabs button {padding-inline:2px;border:0;white-space:nowrap}
+  .lightbox .lb-panel .empty-note {color:var(--muted);font-size:12px}
+  .lightbox .lb-panel h3 {font-size:18px;line-height:1.38;overflow-wrap:anywhere;margin-bottom:7px}
+  .lightbox .lb-panel .author-row {gap:9px}
+  .lightbox .lb-panel .author-avatar {width:32px;height:32px}
+  .lightbox .lb-panel .author {font-size:14px}
+  .lightbox .lb-panel .section {margin:14px 0 7px;font-size:14px;letter-spacing:0}
+  .lightbox .lb-panel .section-row {flex-wrap:wrap;gap:5px}
+  .lightbox .lb-panel .rating-score {font-size:13px}
+  .lightbox .lb-panel .panel-rating .star {width:25px;height:28px;font-size:21px;line-height:28px}
+  .lightbox .lb-panel .panel-rating .star-clear {width:24px;height:24px;margin-left:0;font-size:17px}
+  .lightbox .lb-panel .taglist {gap:5px}
+  .lightbox .lb-panel .tag {max-width:100%;overflow-wrap:anywhere;font-size:13px;padding:5px 8px;border-radius:10px}
+  .lightbox .lb-panel .trans-tools {
+    min-width:0;max-width:100%;gap:4px;flex-wrap:wrap;justify-content:flex-end;
+  }
+  .lightbox .lb-panel .trans-tools:has(.trans-seg) {flex-basis:100%}
+  .lightbox .lb-panel .trans-seg.lg-segment {
+    /* The tools align to the right. Count the margins in the basis or
+       both of them are subtracted from the space on the left. */
+    --pv-trans-inset:15px;
+    order:-1;flex:0 0 calc(100% - 2 * var(--pv-trans-inset));min-width:0;margin-inline:var(--pv-trans-inset);
+  }
+  .lightbox .lb-panel :is(.section-btn,.trans-icon).lg-action {
+    width:auto;min-height:30px;font-size:13px;border:0;padding:5px 11px;
+    background:var(--lg-fill);letter-spacing:0;color:var(--accent);
+  }
+  .lightbox .lb-panel .trans-icon.lg-action {width:30px;padding:0}
+  .lightbox .lb-panel .trans-icon.lg-action svg {width:15px;height:15px}
+  .lightbox .lb-panel .trans-icon.danger {color:var(--lg-warn)}
+  @media (pointer:coarse) {
+    .lightbox .lb-panel :is(.section-btn,.trans-icon).lg-action,
+    .lightbox .lb-panel .trans-seg.lg-segment button {min-height:36px}
+    .lightbox .lb-panel .trans-icon.lg-action {width:36px}
+    .lightbox .lb-panel .panel-rating .stars {gap:2px;max-width:100%}
+    .lightbox .lb-panel .panel-rating .star {width:min(8vw,34px);height:36px;line-height:36px}
+  }
+  .lightbox .media-row.dim {opacity:.85}
+  .lightbox .lb-panel-body {overscroll-behavior:contain;color-scheme:dark;color:var(--text);font:inherit}
+  /* Match the panel's actual superellipse, including where a narrow
+     tray shortens the shoulders. The inset is in nominal radius units. */
+  .lightbox .lb-page-thumb, .reader .rd-cover {
+    --pv-art-radius:calc(var(--lg-panel-radius,var(--pv-panel-radius)) - var(--pv-art-pad));
+    border-radius:var(--pv-art-radius);
+    @supports (width:calc(1px * (1px / 1px))) {
+      border-radius:calc(var(--pv-art-radius) * (var(--lg-panel-span) / var(--lg-panel-radius)));
+      corner-shape:var(--lg-panel-shape);
+    }
+  }
+  .lightbox .lb-page-thumb {padding:0}
+  .lightbox .lb-page-thumb .num {left:10px;bottom:7px}
+  .lightbox .lb-page-thumb:focus-visible {outline:2px solid white;outline-offset:-5px;opacity:1}
+  .lb-stage :is(.glass-photo-viewport,.glass-photo-strip,.glass-photo-page) {position:absolute;inset:0;pointer-events:none}
+  .lb-stage .glass-photo-page {display:flex;align-items:center;justify-content:center;overflow:clip}
+  .lb-stage .glass-photo-page:not([inert]) > :is(img,video) {pointer-events:auto}
+  .lb-stage .glass-page-edge {display:none}
+  @media (any-hover:hover) and (any-pointer:fine) {
+    .lb-stage .glass-page-edge:not([hidden]) {
+      display:block;position:absolute;inset-inline:0;height:clamp(32px,9%,80px);
+      padding:0;border:0;background:transparent;cursor:default;
+    }
+    .lb-stage [data-glass-page-step="-1"] {top:0}
+    .lb-stage [data-glass-page-step="1"] {bottom:0}
+    .lb-stage [data-glass-page-step="-1"][aria-disabled=false] {
+      cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Cpath d='M16 2 3 16h8v13h10V16h8Z' transform='rotate(0 16 16)' fill='white' stroke='%23101219' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E") 16 2,n-resize;
+    }
+    .lb-stage [data-glass-page-step="1"][aria-disabled=false] {
+      cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Cpath d='M16 2 3 16h8v13h10V16h8Z' transform='rotate(180 16 16)' fill='white' stroke='%23101219' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E") 16 30,s-resize;
+    }
+  }
+  .bm-dialog,#addAuthorDialog,#addAuthorForm,.toast {
+    border-radius:28px;
+    corner-shape:superellipse(1.72);
+    box-shadow:var(--surface-shadow);
+  }
+  .bm-dialog {background:color-mix(in srgb,var(--panel) calc(90% - 28% * var(--lg-clear) + 9% * var(--lg-dense)),transparent);backdrop-filter:blur(calc(26px * var(--lg-blur-scale, 1))) saturate(1.45)}
+  .bm-dialog :is(.bm-label,small,.bm-note) {color:var(--muted)}
+  .toast {background:var(--panel);color:var(--text);backdrop-filter:blur(calc(24px * var(--lg-blur-scale, 1)))}
+  .toast.warn {color:var(--warn)}
+  .app-body :is(.dl-summary .done,.bm-status.ok) {color:light-dark(#176c39,#85d595)}
+  /* Control chrome is draggable. Keep the work, reader, diagnostics and
+     actual text fields available for selection and copying. */
+  :where(.filter-row,.side-tabs,.side-head,.side-item,.side-menu,.search-suggest,
+         .side-sub,.side-toggle,.dl-scope,.dl-actions,.dl-media-head,.queue-head,
+         .popover,.account-pop,.bm-head,.bm-label,.bm-foot,.bm-cloud,.bm-tag-input,
+         .cfg-tabs,.cfg-label,.lb-pages,.lb-panel .section,.panel-rating,
+         .rd-bar,.rd-tabs,.rd-links,.rd-selection,.rd-foot,.rd-options,.rd-find,
+         .card .frame) {user-select:none}
+  :where(input[readonly],textarea,[contenteditable]:not([contenteditable=false]),
+         .acct-uid,.acct-name,.bm-status,.cfg-status,.dl-fails,.toast,.rd-body) {user-select:text}
+  .lb-panel .pid-link {-webkit-user-drag:none;user-select:text}
+}
+@scope (:root[data-glass-appearance]) {
+  .grid .card .title {font-size:14px;line-height:1.28;font-weight:550}
+  .grid .card .sub {font-size:12px;line-height:1.4}
+  .grid .card .card-tag {font-size:11px;line-height:1.38;border-radius:6px;padding:2px 6px}
+  .grid .card .info {padding:9px 12px 12px}
+  .overlay-info .grid .card .info {color-scheme:dark;color:#fff}
+  .overlay-info .grid .card .sub,.overlay-info .grid .card .card-tag {color:#f2f3fa}
+  .overlay-info .grid .card .card-tag {background:#0d121855}
+  .overlay-info .grid .card .card-tag.own {color:#d4eaff;background:#25437070}
+  .lightbox .lb-panel {font-size:13px}
+  .lightbox {--lg-lift-level:5}
+  .lightbox > [data-glass-connections] {z-index:3!important}
+  .lightbox .lb-btn {z-index:4}
+  .lightbox .lb-panel-body {padding-top:calc(var(--pv-control) + 21px)}
+  /* GlassMenu measures the delegated source before opening. Only the
+     covered card supplies the same command scale as the side panels. */
+  .grid .card[data-lg-preview-covered] {--lg-scale:max(1,var(--pv-compact))}
+  .lg-context-preview .glass-card-preview {
+    display:grid;
+    place-items:center;
+    overflow:hidden;
+    background:var(--lg-paper);
+    isolation:isolate;
+  }
+  .glass-card-preview canvas {
+    display:block;
+    width:100%;
+    height:100%;
+    object-fit:cover;
+    grid-area:1/1;
+    min-width:0;
+    min-height:0;
+    pointer-events:none;
+  }
+  .glass-card-preview span {
+    grid-area:1/1;
+    padding:20px;
+    font-size:var(--pv-title);
+    text-align:center;
+    overflow-wrap:anywhere;
+  }
+  .glass-card-preview [hidden] {display:none}
+  .lightbox .media-box {padding:10px var(--pv-panel-pad) var(--pv-panel-pad)}
+  .lightbox :is(.media-seg,.trans-seg).lg-segment {
+    --lg-scale:var(--pv-panel-scale);
+    min-height:max(36px,round(nearest,38px * var(--lg-scale),1px));
+  }
+  .lightbox .media-seg.lg-segment button:focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
+  @media (pointer:coarse) {
+    .lightbox .media-seg.lg-segment {min-height:44px}
+  }
+  .lightbox .media-actions.lg-toolbar {
+    --lg-scale:var(--pv-panel-scale);
+    color-scheme:dark;
+    min-height:var(--lg-tool-height);
+    padding:0;
+    background:transparent;
+  }
+  .lightbox .media-actions.lg-toolbar button {flex:1}
+  /* These buttons rest on neutral, opaque padding. Reflect with the kit's
+     existing contour mask here. A live SVG backdrop would re-sample the
+     stage on every frame. Restore it throughout contact and spring return,
+     including joined neighbours. Arrows over artwork always need it. */
+  @media (forced-colors:none) and (prefers-reduced-transparency:no-preference) {
+    /* Docked filters have only the panel wash behind them. Reuse the
+       same material at rest. On a drawer, over a moving image, keep the
+       individual lenses live. The panel's own optics stay live throughout. */
+    @media (width > 970px) and (prefers-contrast:no-preference) {
+      .side .glass-side-filters:not(:focus-within,:has([data-lg-lifted],[data-lg-joined])) [data-liquid-glass] {
+        & > [data-glass-pane] {backdrop-filter:none!important}
+        & > [data-glass-rim] {display:block!important}
+      }
+    }
+    .lightbox .media-actions:not(:has([data-lg-lifted],[data-lg-joined])) .lg-button > [data-liquid-glass] {
+      & > [data-glass-pane] {backdrop-filter:none!important}
+      & > [data-glass-rim] {display:block!important}
+    }
+  }
+  /* Avoid a flash on a local hit. Dim the frozen controls on slower reads. */
+  .lightbox .media-box[inert] :is(.media-seg,.media-actions) {opacity:.42;transition:opacity .12s .08s}
+  .lightbox :is(.lb-prev,.lb-next) {margin-top:calc(-.5 * var(--pv-control))}
+  .lightbox {--pv-actions:12px}
+  .lightbox :is(.lb-close,.lb-copy,.lb-share).lg-button {
+    --lg-scale:var(--pv-panel-scale);
+    --pv-control:var(--pv-panel-control);
+    --pv-gap:round(nearest,10px * var(--lg-scale),1px);
+    top:var(--pv-actions);
+  }
+  .lightbox .lb-close {right:var(--pv-actions)}
+  .lightbox .lb-copy {right:calc(var(--pv-actions) + var(--pv-gap) + var(--pv-control))}
+  .lightbox .lb-share {right:calc(var(--pv-actions) + 2 * (var(--pv-gap) + var(--pv-control)))}
+  @media (width > 760px) {
+    .lightbox {
+      --pv-pages:clamp(124px,16vw,200px);
+      --pv-inspector:clamp(260px,28vw,340px);
+      --pv-actions:calc(var(--pv-inset) + var(--pv-panel-pad));
+    }
+    .lightbox :is(.lb-panel,.lb-pages) {inset-block:var(--pv-inset)}
+    .lightbox .lb-panel {right:var(--pv-inset);width:var(--pv-inspector)}
+    .lightbox .lb-panel:has(.media-box [data-lg-lifted]) {overflow:clip;overflow-clip-margin:36px}
+    .lightbox .lb-pages {left:var(--pv-inset);width:var(--pv-pages)}
+    /* Keep the player's own controls within the same stage as a fitted photo. */
+    .glass-photo-page .lb-video {
+      margin-right:calc(var(--pv-inspector) + var(--pv-inset));
+      max-width:calc(100% - var(--pv-inspector) - var(--pv-inset));
+    }
+    .glass-photo-page .lb-empty-panel {right:calc(var(--pv-inspector) + var(--pv-inset))}
+    .lightbox:has(.lb-pages:not(:empty)) .lb-empty-panel {left:calc(var(--pv-pages) + var(--pv-inset))}
+    .lightbox .lb-panel-body {margin-top:calc(var(--pv-panel-control) + var(--pv-panel-pad) + 6px);padding-top:10px}
+    .lightbox .lb-prev {left:calc(var(--pv-pages) + 2 * var(--pv-inset))}
+    .lightbox .lb-next {right:calc(var(--pv-inspector) + 2 * var(--pv-inset))}
+    .lightbox:has(.lb-pages:empty) .lb-prev {left:var(--pv-inset)}
+  }
+  /* The reading theme, including paper and mint, owns the panel color.
+     Use margins inside its columns so the text and book spreads never reflow. */
+  .reader :is(.rd-side,.rd-shelf) {
+    --lg-panel-color:var(--panel);
+    --pv-art-pad:15px;
+    min-width:0;
+    margin:calc(var(--top) + 8px) var(--pv-inset) var(--pv-inset);
+    padding:0 var(--pv-art-pad) 20px;
+    scroll-padding-top:58px;
+  }
+  .reader .rd-info {padding-top:var(--pv-art-pad);gap:12px}
+  .reader .rd-cover {align-self:start}
+  .reader .rd-info h2 {font-size:17px;overflow-wrap:anywhere}
+  .reader .rd-links :is(a,button) {
+    min-height:36px;padding:6px;border:0;font-size:13px;color:var(--accent);background:var(--wash);
+  }
+  .reader .rd-links :is(a,button):hover {background:color-mix(in srgb,var(--accent) 20%,transparent)}
+  .reader:not(.rd-zen) .rd-body {scroll-padding-top:calc(var(--top) + 8px)}
+  .reader :is(.rd-tabs,.rd-shelf-title) {
+    margin-inline:calc(-1 * var(--pv-art-pad));
+    padding:var(--pv-art-pad) var(--pv-art-pad) 9px;
+    background:linear-gradient(var(--panel) 82%,color-mix(in srgb,var(--panel) 96%,transparent));
+    border-bottom:1px solid var(--line);
+  }
+  .reader .rd-tabs button, .reader .rd-bar button, .reader .rd-links :is(a,button) {border-radius:20px}
+  .reader .rd-tabs {margin-top:10px;margin-bottom:5px}
+  .reader .glass-series-tabs {
+    --lg-segment-ink:var(--ink);
+    --lg-segment-fill:color-mix(in srgb,var(--ink) 18%,transparent);
+  }
+  @media (prefers-reduced-transparency:reduce), (prefers-contrast:more), (forced-colors:active) {
+    .reader .glass-series-tabs {
+      --lg-segment-track:var(--panel);
+      --lg-segment-fill:color-mix(in srgb,var(--ink) 18%,var(--panel));
+    }
+  }
+  .reader .rd-tabs .lg-segment button {line-height:1.35;min-height:38px;border:0;padding:5px;background:none}
+  .reader .rd-tabs .lg-segment [aria-pressed=true] {color:var(--ink)}
+  .reader #rdToc button {min-height:42px;font-size:14px}
+  .reader #rdToc button[aria-current] {color:var(--accent);font-weight:600}
+  .reader :is(#rdToc button,.rd-place) {border-radius:calc(var(--pv-panel-radius) - var(--pv-art-pad))}
+  .reader .rd-shelf-title {padding-left:21px}
+  .reader #rdFold {width:38px;height:38px;padding:0;border-radius:50%}
+  .reader .rd-bookmark {padding-block:6px}
+  .reader .rd-place {font-size:14px}
+  .reader .rd-place span {font-size:13px;line-height:1.5}
+  .reader .rd-bookmark > div button {border-radius:18px;min-height:32px;color:var(--accent)}
+  @media (max-width:880px) {
+    .reader :is(.rd-side,.rd-shelf) {--pv-inset:9px}
+    .reader:is(.rd-open,.rd-marked).rd-quiet .rd-bar:not(:has(:focus-visible)) {opacity:1}
+    .reader:is(.rd-open,.rd-marked).rd-quiet .rd-bar:not(:has(:focus-visible)) button {pointer-events:auto}
+  }
+  #viewPopover .switch {justify-content:space-between}
+  #viewPopover .switch-text {flex:1}
+  #viewPopover .pop-foot {padding-top:3px}
+  @media (max-width: 970px) {
+    :scope[data-glass-appearance] {--pv-ui:1}
+    .toolbar.lg-toolbar {
+      --lg-tool-height:44px;--lg-tool-inset:10px;--pv-scope-pad:12px;
+      gap:7px;padding:10px var(--pv-scope-pad) 9px;
+    }
+    .toolbar .filter-switch .lg-switch {--lg-scale:1}
+    .toolbar .account-avatar {max-width:36px;max-height:36px}
+    .toolbar .filters {gap:7px;flex-wrap:wrap}
+    .toolbar .meta {gap:6px}
+    .toolbar .search-box {min-width:90px}
+    .toolbar .scope-bar {gap:5px}
+    .side-left,.side-right {
+      --pv-compact:1;
+      position:absolute;top:0;bottom:var(--pv-inset);z-index:4;
+    }
+    .lightbox {--pv-compact:1}
+    .side-left {--entrance:-14px;left:10px;width:min(290px,88vw)}
+    .side-right {--entrance:14px;right:10px;width:min(335px,88vw)}
+    body[data-glass-drawer] .app-body::before {
+      content:"";position:absolute;inset:0;z-index:3;
+      background:light-dark(#1324490c,#0002);border-radius:var(--pv-panel-radius);
+    }
+    @media (prefers-reduced-motion:no-preference) {
+      .side:not(.collapsed) {animation:glass-drawer-appear 190ms cubic-bezier(.2,.7,.2,1)}
+      /* The anchor already follows the translation. */
+      .app-body > .lg-panel-optics {animation:glass-viewer-appear 190ms cubic-bezier(.2,.7,.2,1)}
+    }
+    /* On a short landscape screen leave the drawer toggles above the
+       overlay. Hide covered controls without moving the virtual grid. */
+    @media (height < 540px) {
+      body[data-glass-drawer] .toolbar {z-index:2}
+      body[data-glass-drawer] .toolbar .filters {visibility:hidden}
+      @media (width <= 840px) {
+        body[data-glass-drawer] .toolbar .scope-bar {visibility:hidden}
+      }
+      body[data-glass-drawer] .app-body::before,.side-left,.side-right {
+        top:calc(64px - var(--glass-overlap,64px));
+      }
+      @media (width > 570px) {
+        .side-left:not(.collapsed) {
+          display:grid;
+          width:min(540px,90vw);
+          grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+          grid-template-rows:auto minmax(0,1fr) auto;
+          column-gap:6px;
+        }
+        .side-left .side-list {grid-area:1/2/-1/3;margin-block:8px 15px;border-left:1px solid var(--line)}
+      }
+    }
+  }
+  @media (max-width: 840px) {
+    /* Give the horizontal scroller a full-width viewport and vertical
+       room for a lift. Keep the extra padding clear of adjacent taps. */
+    .toolbar .scope-bar {
+      order:2;flex:1 0 100vw;max-width:100vw;
+      overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain;
+      padding:28px max(14px,calc(var(--pv-scope-pad) + 2px));
+      margin:-28px calc(-1 * var(--pv-scope-pad));
+      pointer-events:none;
+    }
+    .toolbar .scope-bar > :is(.sc-group,button) {pointer-events:auto}
+    .toolbar .scope-bar .sc-group {flex-shrink:0}
+    .toolbar .meta {flex:1;min-width:0;justify-content:flex-end}
+    .toolbar .meta .account-menu {margin-right:auto}
+    .toolbar .account-btn {max-width:32vw}
+    .toolbar .meta .queue-state {max-width:22vw}
+    .toolbar .filters {min-width:0}
+  }
+  @media (max-width: 760px) {
+    .lightbox {--tray:min(34vh,290px)}
+    .lightbox .lb-panel,.lightbox .lb-pages {inset:auto 7px 7px;height:var(--tray);width:auto}
+    /* On phones a fixed media bar can leave just one line of metadata.
+       Use the full tray as one scroll view, including when rotated. */
+    .lightbox .lb-panel {overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scroll-padding-block:20px}
+    .lightbox .lb-panel-body {flex:none;overflow:visible;min-width:0;padding:14px}
+    .lightbox .lb-panel .trans-seg.lg-segment {--pv-trans-inset:14px}
+    .lightbox .media-box {padding-bottom:22px}
+    .lightbox .media-box :is(.media-seg,.media-actions) {margin-inline:calc(27px - var(--pv-panel-pad))}
+    .lightbox .media-info {font-size:12px}
+    .lightbox .lb-pages:not(:empty) {right:auto;width:min(32vw,180px)}
+    .lightbox .lb-pages:not(:has(.lb-tabs)) {--pv-art-pad:8px}
+    .lightbox .lb-pages:not(:empty)+.lb-panel {left:calc(min(32vw,180px) + 11px)}
+    .lightbox:has(.lb-panel-body>*,.lb-pages:not(:empty)) .lb-stage {bottom:calc(var(--tray) + 12px)}
+    .lightbox:has(.lb-panel-body>*,.lb-pages:not(:empty)) :is(.lb-prev,.lb-next) {top:calc(50% - var(--tray)/2)}
+    .lightbox .lb-prev {left:10px}
+    .lightbox .lb-next {right:10px}
+  }
+  @media (max-width: 570px) {
+    .toolbar.lg-toolbar {
+      display:grid;
+      grid-template-columns:repeat(2,var(--ctl-h)) minmax(0,1fr) repeat(2,var(--ctl-h)) 56px;
+      gap:7px;
+      --pv-scope-pad:10px;
+    }
+    .toolbar #btnLeft {grid-area:1 / 1}
+    .toolbar .meta {grid-area:1 / 2 / 2 / -1}
+    .toolbar .scope-bar {grid-area:2 / 1 / 3 / -1}
+    .toolbar .filters {display:contents}
+    .toolbar .filter-pill {grid-area:3 / 1 / 4 / 3;min-width:0;margin-inline-end:-14px}
+    .toolbar .filter-pill.lg-tool > button:first-child {width:36px}
+    .toolbar .filter-switch .lg-switch {--lg-scale:.875}
+    .toolbar .glass-search-pair {grid-area:3 / 3 / 4 / -1;margin-inline-start:8px}
+    .glass-search-pair:has(> .filter-row:not([hidden])) {grid-template-columns:100% minmax(0,1fr);column-gap:0}
+    .glass-search-pair:has(> .filter-row:not([hidden])) > .search-box {visibility:hidden}
+    .toolbar .glass-search-pair .search-suggest {
+      left:auto;right:0;width:min(430px,calc(100vw - 20px));
+    }
+    .toolbar .lg-picker {grid-area:4 / 1 / 5 / 4;min-width:0}
+    .toolbar .filters .lg-picker .lg-picker-button:not([data-lg-icon]) {padding-inline:10px;max-width:100%;width:100%;font-size:12px}
+    .toolbar .lg-picker-button [data-glass-content] {gap:4px}
+    .toolbar #btnReshuffle {grid-area:4 / 4}
+    .toolbar #btnView {grid-area:4 / 5}
+    .toolbar #btnConfig {grid-area:4 / 6;--lg-tool-inset:5px}
+    .toolbar .meta .account-btn {font-size:12px}
+    .toolbar .meta :is(.queue-state,#counter) {font-size:11px}
+    .app-body {--pv-inset:7px;padding-inline:5px}
+    #viewPopover.lg-menu,#accountPop.lg-menu {padding:17px;gap:9px}
+    #viewPopover .lg-segment {margin-inline:11px}
+    #viewPopover .lg-segment button {padding-inline:2px}
+    #viewPopover .seg-ratio button {font-size:10.5px}
+  }
+  @media (max-width: 359px) {
+    .toolbar.lg-toolbar {--pv-scope-pad:6px;gap:5px}
+    .toolbar .meta {gap:4px}
+    .toolbar .meta .account-btn {padding-right:6px}
+    .toolbar .lg-picker .lg-picker-button {padding-inline:6px;font-size:11px}
+    #viewPopover.lg-menu,#accountPop.lg-menu {padding:14px}
+    #viewPopover .lg-segment {margin-inline:14px}
+  }
+}
+@scope (:root[data-glass-appearance]) {
+  .toolbar > .lg-scroll-edge {--lg-edge-extra:14px}
+  .toolbar[data-over-art] :is(#counter,.queue-state:not(:empty)) {
+    border-radius:20px;
+    background:var(--wash);
+    box-shadow:0 0 0 5px var(--wash);
+    color:var(--text);
+  }
+  .filter-row {position:relative}
+  :scope[data-glass-appearance=dark] .toolbar .meta :is(#counter,.queue-state:not(:empty)) {
+    justify-self:center;
+    padding-inline:.68em;
+    line-height:1.8;
+    border-radius:999px;
+    font-weight:500;
+    font-variant-numeric:tabular-nums;
+    transition:background-color 160ms ease,color 160ms ease;
+  }
+  :scope[data-glass-appearance=dark] .toolbar .meta #counter {
+    color:color-mix(in srgb,var(--text) 65%,var(--muted));
+  }
+  :scope[data-glass-appearance=dark] .toolbar[data-over-art] .meta :is(#counter,.queue-state:not(:empty)) {
+    background-color:color-mix(in srgb,var(--bg) calc(74% - 12% * var(--lg-clear) + 24% * var(--lg-dense)),transparent);
+    box-shadow:none;
+    color:var(--text);
+  }
+  .grid-wrap {
+    anchor-name:--pv-grid;
+    --overlap:var(--glass-overlap,0px);
+    margin-top:calc(-1 * var(--overlap));
+    padding-top:var(--overlap);
+    scroll-padding-top:var(--overlap);
+  }
+  .app-body .grid-wrap {padding-inline:0}
+  /* Keep :has() local to the three status rows. Testing body
+     makes a virtual row insertion invalidate the toolbar and the grid. */
+  #gridNotices {
+    position:absolute;
+    position-anchor:--pv-grid;
+    top:6px;
+    left:calc(anchor(left) + 14px);
+    right:calc(anchor(right) + 14px);
+    max-width:760px;
+    margin-inline:auto;
+    max-height:calc(100% - var(--pv-inset) - 12px);
+    overflow:auto;
+    scrollbar-width:thin;
+    container-type:inline-size;
+    z-index:4;
+    --lg-scale:max(1,var(--pv-compact));
+  }
+  #gridNotices:not(:has(> :not([hidden]))),body[data-glass-drawer] #gridNotices {display:none}
+  #gridNotices:not(:has(> :is(.guard-banner,.convert-banner):not([hidden]))) {
+    max-width:calc(288px * var(--lg-scale));
+  }
+  #gridNotices > :is(.guard-banner,.pacer-banner) {
+    --notice-ink:var(--accent);
+    gap:10px;
+    padding:11px 14px 11px 17px;
+    color:var(--text);
+    border:0;
+    background:none;
+    font-size:round(nearest,13px * var(--lg-scale),1px);
+    line-height:1.45;
+    overflow-wrap:anywhere;
+  }
+  #gridNotices > :not([hidden]) ~ :not([hidden]) {border-top:1px solid var(--line)}
+  #gridNotices > .guard-banner:not(.warn) {--notice-ink:var(--danger)}
+  #gridNotices > .guard-banner.warn {--notice-ink:var(--warn)}
+  #gridNotices > .convert-banner {--notice-ink:light-dark(#006c63,#6de4cf)}
+  #gridNotices :is(.guard-icon,.pacer-icon) {font-size:19px;opacity:1;color:var(--notice-ink)}
+  #gridNotices :is(b,.left) {font-weight:620;color:var(--notice-ink)}
+  #gridNotices .muted {color:var(--muted);opacity:1}
+  #gridNotices .banner-fill {
+    background:color-mix(in srgb,var(--notice-ink) 10%,transparent);
+    border-bottom:3px solid var(--notice-ink);
+  }
+  #gridNotices .lg-action {
+    min-height:36px;
+    padding:.4em .85em;
+    font-weight:550;
+    color:var(--notice-ink);
+    background:color-mix(in srgb,var(--notice-ink) 12%,transparent);
+  }
+  #gridNotices > #pacerBanner {gap:8px;padding:6px 6px 6px 16px}
+  #gridNotices #pacerText {display:flex;align-items:center;gap:8px;white-space:nowrap}
+  #gridNotices #pacerText b {color:var(--text)}
+  #gridNotices #pacerSkip {min-height:36px}
+  @container (max-width:300px) {
+    #gridNotices > #pacerBanner {gap:6px;padding-left:13px}
+    #gridNotices #pacerText {gap:6px}
+  }
+  @container (max-width:480px) {
+    #gridNotices > :is(.guard-banner,.convert-banner):not([hidden]) {
+      display:grid;
+      grid-template-columns:auto minmax(0,1fr);
+      align-items:start;
+      gap:6px 9px;
+    }
+    #gridNotices .lg-action {grid-column:2;justify-self:end;min-height:40px}
+  }
+  @media (max-width:570px) {
+    .toolbar .scope-bar {mask-image:linear-gradient(to right,black calc(100% - 12px),transparent)}
+    .toolbar .sc-save {margin-right:12px}
+  }
+}
+/* Both directions are measured from the original midpoint. Change the
+   material under the ink without fading a button or filtering the grid. */
+@scope (:root[data-glass-appearance]) {
+  :scope {
+    --wash:color-mix(in srgb,
+      color-mix(in srgb,light-dark(#ffffffb5,#222431ba) calc(100% - 48% * var(--lg-clear)),transparent),
+      var(--panel) calc(98% * var(--lg-dense)));
+  }
+  #viewPopover :is(.pop-label,.glass-tint-scale,.glass-tint-hint) {
+    color:color-mix(in srgb,var(--muted),var(--text) calc(85% * var(--lg-clear)));
+  }
+  :is(#glassScaleField,#glassTintField,#glassBlurField,#glassEdgeField) {gap:4px;flex:none}
+  #glassEdgeField .pop-label:not(:first-child) {margin-top:6px}
+  .glass-tint-preview {
+    position:relative;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    gap:8px;
+    height:76px;
+    padding:0 14px;
+    border-radius:18px;
+    corner-shape:superellipse(1.6);
+    background:
+      radial-gradient(ellipse 40% 114% at 7% 125%,#7166d4 0 67%,transparent 68%),
+      radial-gradient(ellipse 56% 122% at 42% 125%,#234da7 0 55%,transparent 56%),
+      radial-gradient(circle at 68% 22%,#fff6c0 0 11px,transparent 12px),
+      linear-gradient(156deg,#9076c5,#fd9f93 53%,#ffd780 67%,#30a8b0 67.5%,#204b89);
+    pointer-events:none;
+  }
+  .glass-tint-preview {--lg-scale:1}
+  .glass-tint-sample:first-child {width:min(170px, calc(100% - 52px));justify-content:start}
+  .glass-tint-sample:first-child .lg-button-label {justify-content:start}
+  .glass-tint-scale {
+    display:grid;
+    grid-template-columns:20px minmax(0,1fr) 20px;
+    align-items:center;
+    gap:10px;
+    color:var(--muted);
+    direction:ltr;
+  }
+  :is(.glass-tint-sample,.glass-tint-scale) svg {
+    width:20px;
+    height:20px;
+    fill:none;
+    stroke:currentColor;
+    stroke-width:1.8;
+    stroke-linecap:round;
+    stroke-linejoin:round;
+  }
+  .glass-tint-hint {font-size:var(--pv-caption);line-height:1.35;color:var(--muted);margin-top:-1px}
+  @media (max-height:760px) {
+    .glass-tint-preview {height:62px}
+  }
+  @media (forced-colors:active) {
+    .glass-tint-preview {display:none}
+  }
+}
